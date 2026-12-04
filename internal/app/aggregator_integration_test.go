@@ -1,0 +1,141 @@
+//go:build integration
+
+package app
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/M-amir1998/StreamForge/internal/config"
+	"github.com/M-amir1998/StreamForge/internal/state"
+	"github.com/M-amir1998/StreamForge/internal/state/postgres/pgtest"
+	"github.com/M-amir1998/StreamForge/internal/state/statetest"
+)
+
+// serve ingest → Kafka → serve processor → Kafka → serve aggregator →
+// PostgreSQL, all through the real service entry points. The batch is
+// submitted twice (a client retry): windows must count every event once.
+func TestIngestProcessorAggregatorKafkaPostgres(t *testing.T) {
+	b := os.Getenv("SF_KAFKA_BROKERS")
+	if b == "" {
+		t.Skip("SF_KAFKA_BROKERS not set; run scripts/test/integration.sh")
+	}
+	db := pgtest.FreshDB(t, "app")
+	brokers := strings.Split(b, ",")
+	run := time.Now().UnixNano()
+	tenant := fmt.Sprintf("tenant-agg-%d", run%1_000_000_000)
+	dir := t.TempDir()
+	sum := sha256.Sum256([]byte("tok"))
+	tf := filepath.Join(dir, "tokens.json")
+	if err := os.WriteFile(tf, []byte(`[{"token_sha256":"`+hex.EncodeToString(sum[:])+`","subject":"t","tenant_id":"`+tenant+`","scopes":["ingest"]}]`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	icfg := config.DefaultIngest()
+	icfg.Broker.Brokers, icfg.TokensFile = brokers, tf
+	icfg.HTTPAddr, icfg.GRPCAddr, icfg.AdminAddr = freeAddr(t), "", freeAddr(t)
+	pcfg := config.DefaultProcessor()
+	pcfg.Broker.Brokers, pcfg.AdminAddr = brokers, freeAddr(t)
+	pcfg.Consumer.Group = fmt.Sprintf("it-processor-%d", run)
+	pcfg.Consumer.CommitInterval = config.Duration{Duration: 100 * time.Millisecond}
+	acfg := config.DefaultAggregator()
+	acfg.Broker.Brokers, acfg.AdminAddr = brokers, freeAddr(t)
+	acfg.Consumer.Group = fmt.Sprintf("it-aggregator-%d", run)
+	acfg.Consumer.CommitInterval = config.Duration{Duration: 100 * time.Millisecond}
+	acfg.Postgres.DSN, acfg.Postgres.Password = db.DSN, db.Password
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 3)
+	go func() { done <- RunIngest(ctx, icfg, slog.New(slog.DiscardHandler)) }()
+	waitReady(t, "http://"+icfg.AdminAddr+"/readyz")
+	go func() { done <- RunProcessor(ctx, pcfg, slog.New(slog.DiscardHandler)) }()
+	waitReady(t, "http://"+pcfg.AdminAddr+"/readyz")
+	go func() { done <- RunAggregator(ctx, acfg, slog.New(slog.DiscardHandler)) }()
+	waitReady(t, "http://"+acfg.AdminAddr+"/readyz")
+	defer func() {
+		cancel()
+		for range 3 {
+			if err := <-done; err != nil {
+				t.Error(err)
+			}
+		}
+	}()
+
+	// Event times inside one known minute, in the recent past (accepted by the time policy).
+	minute := time.Now().UTC().Truncate(time.Minute).Add(-2 * time.Minute)
+	o := statetest.NewOracle(time.Minute)
+	var events []string
+	for i := range 30 {
+		id := fmt.Sprintf("agg-%d-%d", run, i)
+		host := fmt.Sprintf("h%d", i%3)
+		at := minute.Add(time.Duration(i) * time.Second)
+		events = append(events, fmt.Sprintf(`{"event_id":%q,"source_id":"dev-%d","event_type":"infra.health","schema_version":1,"event_time":%q,"payload":{"host":%q,"cpu_pct":%d,"mem_pct":1,"healthy":%v}}`,
+			id, i%3, at.Format(time.RFC3339Nano), host, i, i%4 != 0))
+		unhealthy := int64(0)
+		if i%4 == 0 {
+			unhealthy = 1_000_000
+		}
+		o.Add(state.Contribution{TenantID: tenant, EventID: id, SemanticHash: "x", AggregationKey: "infra.health|" + host, EventTime: at,
+			Metrics: []state.Metric{{Name: "cpu_pct", Micro: int64(i) * 1_000_000}, {Name: "mem_pct", Micro: 1_000_000}, {Name: "unhealthy", Micro: unhealthy}}})
+	}
+	body := `{"events":[` + strings.Join(events, ",") + `]}`
+	for range 2 { // the second submission is a client retry of the same batch
+		req, _ := http.NewRequest(http.MethodPost, "http://"+icfg.HTTPAddr+"/v1/events/batch", strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer tok")
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusAccepted {
+			t.Fatalf("batch status %d", resp.StatusCode)
+		}
+	}
+
+	store := pgtest.Open(t, db) // reads the database the aggregator writes
+	deadline := time.Now().Add(90 * time.Second)
+	for {
+		n, err := store.InboxCount(context.Background(), acfg.StateStage)
+		ws, _ := store.Windows(context.Background(), acfg.StateStage, tenant, 0)
+		var count int64
+		for _, w := range ws {
+			if w.Key.Metric == "cpu_pct" {
+				count += w.Count
+			}
+		}
+		if err == nil && count >= 30 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("aggregator applied %d of 30 events (inbox %d, err %v)", count, n, err)
+		}
+		time.Sleep(200 * time.Millisecond) // polling durable state written by another service
+	}
+	o.Check(t, store, acfg.StateStage, tenant)
+
+	resp, err := http.Get("http://" + acfg.AdminAddr + "/status")
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	var st struct {
+		StateStage string           `json:"state_stage"`
+		Stats      map[string]int64 `json:"stats"`
+	}
+	if err := json.Unmarshal(raw, &st); err != nil || st.StateStage != acfg.StateStage || st.Stats["applied"] < 30 || st.Stats["duplicates"] < 30 {
+		t.Fatalf("status: %s (%v)", raw, err)
+	}
+	t.Logf("serve aggregator: 60 submissions (30 unique), applied %d, duplicates %d, windows equal the oracle", st.Stats["applied"], st.Stats["duplicates"])
+}

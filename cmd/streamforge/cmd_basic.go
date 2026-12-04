@@ -33,7 +33,7 @@ func runDoctor(ctx context.Context, args []string, stdout, stderr io.Writer) err
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	res := doctor.Run(ctx, doctor.Options{Root: *root, ReserveBytes: *reserve << 30, Ports: []int{8080, 8090, 9181, 9092, 5432}})
+	res := doctor.Run(ctx, doctor.Options{Root: *root, ReserveBytes: *reserve << 30, Ports: []int{8080, 8090, 9181, 9182, 9183, 9092, 5432}})
 	failed := false
 	if *asJSON {
 		if err := json.NewEncoder(stdout).Encode(res); err != nil {

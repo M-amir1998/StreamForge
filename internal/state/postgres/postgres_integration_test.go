@@ -1,0 +1,340 @@
+//go:build integration
+
+package postgres_test
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"testing/fstest"
+	"time"
+
+	"github.com/M-amir1998/StreamForge/internal/broker"
+	"github.com/M-amir1998/StreamForge/internal/state"
+	"github.com/M-amir1998/StreamForge/internal/state/postgres"
+	"github.com/M-amir1998/StreamForge/internal/state/postgres/pgtest"
+	"github.com/M-amir1998/StreamForge/internal/state/statetest"
+)
+
+// These tests need PostgreSQL: scripts/test/integration.sh starts one and
+// sets SF_POSTGRES_DSN and SF_POSTGRES_PASSWORD_FILE. Every test works in its
+// own freshly created database, which it drops afterwards. (The tests are in
+// package postgres_test so they can share package pgtest with other packages.)
+
+var (
+	baseConfig   = pgtest.Base
+	withDatabase = pgtest.WithDatabase
+	adminExec    = pgtest.Exec
+	freshDB      = pgtest.FreshDB
+	openStore    = pgtest.Open
+)
+
+func TestPostgresContract(t *testing.T) {
+	s := openStore(t, freshDB(t, "contract"))
+	statetest.Run(t, func(*testing.T) state.Store { return s })
+}
+
+func TestMigrateEmptyRepeatedAndConcurrent(t *testing.T) {
+	cfg := freshDB(t, "migrate")
+	ctx := context.Background()
+	s, err := postgres.Open(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	// Four migrators race on an empty database: exactly one applies 0001.
+	var wg sync.WaitGroup
+	var total atomic.Int64
+	errs := make(chan error, 4)
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			got, err := postgres.Migrate(ctx, s.Pool(), postgres.Migrations())
+			if err != nil {
+				errs <- err
+			}
+			total.Add(int64(len(got)))
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent migrate: %v", err)
+	}
+	ms, _ := postgres.LoadMigrations(postgres.Migrations())
+	if total.Load() != int64(len(ms)) {
+		t.Fatalf("applied %d migrations in total, want %d", total.Load(), len(ms))
+	}
+	if again, err := postgres.Migrate(ctx, s.Pool(), postgres.Migrations()); err != nil || len(again) != 0 {
+		t.Fatalf("repeat: %v %v", again, err)
+	}
+	var n int
+	if err := s.Pool().QueryRow(ctx, `SELECT count(*) FROM information_schema.tables WHERE table_name LIKE 'sf\_%'`).Scan(&n); err != nil || n != 6 {
+		t.Fatalf("tables: %d %v", n, err)
+	}
+}
+
+func TestMigrateDetectsEditedMigration(t *testing.T) {
+	s := openStore(t, freshDB(t, "tamper"))
+	b, _ := fs.ReadFile(postgres.Migrations(), "0001_state.sql")
+	tampered := fstest.MapFS{"0001_state.sql": {Data: append(b, []byte("\n-- edited\n")...)}}
+	if _, err := postgres.Migrate(context.Background(), s.Pool(), tampered); !errors.Is(err, postgres.ErrChecksum) {
+		t.Fatalf("want postgres.ErrChecksum, got %v", err)
+	}
+}
+
+func TestFailingMigrationRollsBack(t *testing.T) {
+	s := openStore(t, freshDB(t, "failmig"))
+	ctx := context.Background()
+	b, _ := fs.ReadFile(postgres.Migrations(), "0001_state.sql")
+	bad := fstest.MapFS{
+		"0001_state.sql":  {Data: b},
+		"0002_broken.sql": {Data: []byte("CREATE TABLE sf_half_done (a int);\nSELECT 1/0;\n")},
+	}
+	if _, err := postgres.Migrate(ctx, s.Pool(), bad); err == nil {
+		t.Fatal("broken migration succeeded")
+	}
+	var exists bool
+	_ = s.Pool().QueryRow(ctx, `SELECT to_regclass('sf_half_done') IS NOT NULL`).Scan(&exists)
+	var recorded int
+	_ = s.Pool().QueryRow(ctx, `SELECT count(*) FROM sf_schema_migrations WHERE version = 2`).Scan(&recorded)
+	if exists || recorded != 0 {
+		t.Fatalf("partial migration left behind: table %v, recorded %d", exists, recorded)
+	}
+	fixed := fstest.MapFS{"0001_state.sql": {Data: b}, "0002_broken.sql": {Data: []byte("CREATE TABLE sf_half_done (a int);\n")}}
+	if got, err := postgres.Migrate(ctx, s.Pool(), fixed); err != nil || len(got) != 1 || got[0] != 2 {
+		t.Fatalf("fixed migration: %v %v", got, err)
+	}
+}
+
+var tp0 = broker.TopicPartition{Topic: "sf.events.normalized", Partition: 0}
+
+// A record the database rejects after earlier statements of the same
+// transaction succeeded: nothing of the batch may remain.
+func TestDatabaseErrorRollsBackWholeTransaction(t *testing.T) {
+	cfg := freshDB(t, "rollback")
+	cfg.SkipValidation = true
+	s := openStore(t, cfg)
+	ctx := context.Background()
+	ep, err := s.Acquire(ctx, "agg", tp0, "a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC)
+	good := statetest.C("t1", "good", "k", at, 0)
+	// NUL is valid in a Go string but not in PostgreSQL text. The aggregation
+	// key is not stored in the inbox, so the inbox insert succeeds and the
+	// window upsert fails.
+	bad := statetest.C("t1", "bad", "k\x00", at, 1)
+	_, err = s.Apply(ctx, state.Batch{Stage: "agg", Partition: tp0, Epoch: ep, WindowSize: time.Minute,
+		Contributions: []state.Contribution{good, bad}, NextOffset: 2})
+	if !errors.Is(err, state.ErrData) || !strings.Contains(err.Error(), "22021") {
+		t.Fatalf("want ErrData with SQLSTATE 22021 (invalid byte sequence), got %v", err)
+	}
+	if n, _ := s.InboxCount(ctx, "agg"); n != 0 {
+		t.Fatalf("inbox rows survived rollback: %d", n)
+	}
+	if _, err := s.Progress(ctx, "agg", tp0); !errors.Is(err, state.ErrNotFound) {
+		t.Fatalf("progress survived rollback: %v", err)
+	}
+	if ws, _ := s.Windows(ctx, "agg", "t1", 0); len(ws) != 0 {
+		t.Fatalf("windows survived rollback: %d", len(ws))
+	}
+	// The connection pool is healthy afterwards.
+	if r, err := s.Apply(ctx, state.Batch{Stage: "agg", Partition: tp0, Epoch: ep, WindowSize: time.Minute,
+		Contributions: []state.Contribution{good}, NextOffset: 1}); err != nil || r.Applied != 1 {
+		t.Fatalf("after rollback: %+v %v", r, err)
+	}
+}
+
+// An old owner keeps writing while a new owner acquires the partition. Once
+// Acquire has returned, no transaction of the old owner may commit.
+func TestFencingUnderConcurrentOwners(t *testing.T) {
+	s := openStore(t, freshDB(t, "fence"))
+	ctx := context.Background()
+	epA, err := s.Acquire(ctx, "agg", tp0, "a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	type attempt struct {
+		start time.Time
+		err   error
+	}
+	var mu sync.Mutex
+	var attempts []attempt
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; ; i++ {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			c := statetest.C("t1", fmt.Sprintf("a%d", i), "k", time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC), int64(i))
+			start := time.Now()
+			_, err := s.Apply(ctx, state.Batch{Stage: "agg", Partition: tp0, Epoch: epA, WindowSize: time.Minute,
+				Contributions: []state.Contribution{c}, NextOffset: int64(i + 1)})
+			mu.Lock()
+			attempts = append(attempts, attempt{start, err})
+			mu.Unlock()
+		}
+	}()
+	time.Sleep(200 * time.Millisecond)
+	epB, err := s.Acquire(ctx, "agg", tp0, "b")
+	acquired := time.Now()
+	if err != nil || epB <= epA {
+		t.Fatalf("acquire: %d %v", epB, err)
+	}
+	time.Sleep(200 * time.Millisecond)
+	close(stop)
+	<-done
+	var ok, fenced, okAfter int
+	for _, a := range attempts {
+		switch {
+		case a.err == nil:
+			ok++
+			if a.start.After(acquired) {
+				okAfter++
+			}
+		case errors.Is(a.err, state.ErrFenced):
+			fenced++
+		default:
+			t.Fatalf("unexpected error: %v", a.err)
+		}
+	}
+	if ok == 0 || fenced == 0 || okAfter != 0 {
+		t.Fatalf("ok %d fenced %d ok-after-acquire %d", ok, fenced, okAfter)
+	}
+	var et, it time.Time
+	if err := s.Pool().QueryRow(ctx, `SELECT event_time, ingested_at FROM sf_inbox WHERE stage = 'agg' LIMIT 1`).Scan(&et, &it); err != nil || !it.Equal(et.Add(time.Second)) {
+		t.Fatalf("event and ingestion time not stored separately: %v %v %v", et, it, err)
+	}
+	if n, _ := s.InboxCount(ctx, "agg"); n != int64(ok) {
+		t.Fatalf("inbox %d != successful applies %d", n, ok)
+	}
+	t.Logf("old owner: %d committed before the takeover, %d fenced after", ok, fenced)
+}
+
+// TestExplainPlans seeds synthetic data and records the plans of the hot
+// statements. It asserts index use and writes the plans when SF_RESULTS_DIR
+// is set.
+func TestExplainPlans(t *testing.T) {
+	s := openStore(t, freshDB(t, "explain"))
+	ctx := context.Background()
+	ep, _ := s.Acquire(ctx, "agg", tp0, "a")
+	at := time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC)
+	const total, per = 20_000, 1_000
+	for b := 0; b < total/per; b++ {
+		var cs []state.Contribution
+		for i := range per {
+			n := b*per + i
+			cs = append(cs, statetest.C(fmt.Sprintf("tenant-%d", n%8), fmt.Sprintf("e%06d", n), fmt.Sprintf("dev-%d", n%50),
+				at.Add(time.Duration(n)*time.Second), int64(n)))
+		}
+		if _, err := s.Apply(ctx, state.Batch{Stage: "agg", Partition: tp0, Epoch: ep, WindowSize: time.Minute, Contributions: cs, NextOffset: int64((b + 1) * per)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := s.Pool().Exec(ctx, "ANALYZE"); err != nil {
+		t.Fatal(err)
+	}
+	plans := map[string]string{
+		"inbox_lookup": `EXPLAIN (ANALYZE, BUFFERS, COSTS OFF, TIMING OFF, SUMMARY OFF)
+			SELECT i.tenant_id, i.event_id, i.semantic_hash FROM sf_inbox i
+			JOIN unnest(ARRAY['tenant-1','tenant-2']::text[], ARRAY['e000001','e000002']::text[]) AS u(t, e) ON i.tenant_id = u.t AND i.event_id = u.e
+			WHERE i.stage = 'agg'`,
+		"windows_query": `EXPLAIN (ANALYZE, BUFFERS, COSTS OFF, TIMING OFF, SUMMARY OFF)
+			SELECT aggregation_key, metric, window_start FROM sf_window_state WHERE stage = 'agg' AND tenant_id = 'tenant-3'
+			ORDER BY aggregation_key COLLATE "C", metric COLLATE "C", window_size_ms, window_start LIMIT 100`,
+	}
+	var out strings.Builder
+	fmt.Fprintf(&out, "# EXPLAIN on synthetic data: %d inbox rows, 8 tenants, 50 keys, 1-minute windows\n", total)
+	for _, name := range []string{"inbox_lookup", "windows_query"} {
+		rows, err := s.Pool().Query(ctx, plans[name])
+		if err != nil {
+			t.Fatal(err)
+		}
+		var lines []string
+		for rows.Next() {
+			var l string
+			_ = rows.Scan(&l)
+			lines = append(lines, l)
+		}
+		rows.Close()
+		plan := strings.Join(lines, "\n")
+		fmt.Fprintf(&out, "\n## %s\n\n%s\n", name, plan)
+		if strings.Contains(plan, "Seq Scan on sf_inbox") {
+			t.Fatalf("%s scans the inbox sequentially:\n%s", name, plan)
+		}
+	}
+	t.Log(out.String())
+	if dir := os.Getenv("SF_RESULTS_DIR"); dir != "" {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "explain-state.txt"), []byte(out.String()), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// TestDurability runs in two phases around a database restart
+// (scripts/test/integration.sh durability): "write" commits known state in a
+// dedicated database, "read" verifies it after the restart and drops the
+// database.
+func TestDurability(t *testing.T) {
+	phase := os.Getenv("SF_PG_DURABILITY")
+	if phase == "" {
+		t.Skip("SF_PG_DURABILITY not set; run scripts/test/integration.sh durability")
+	}
+	base := baseConfig(t)
+	const db = "sf_it_durability"
+	cfg := base
+	cfg.DSN = withDatabase(base.DSN, db)
+	ctx := context.Background()
+	at := time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC)
+	o := statetest.NewOracle(time.Minute)
+	var cs []state.Contribution
+	for i := range 500 {
+		c := statetest.C("t1", fmt.Sprintf("d%04d", i), fmt.Sprintf("k%d", i%5), at.Add(time.Duration(i)*time.Second), int64(i),
+			state.Metric{Name: "v", Micro: int64(i*333_333 - 50_000_000)})
+		cs = append(cs, c)
+		o.Add(c)
+	}
+	switch phase {
+	case "write":
+		adminExec(t, base, "DROP DATABASE IF EXISTS "+db+" WITH (FORCE)")
+		adminExec(t, base, "CREATE DATABASE "+db)
+		s := openStore(t, cfg)
+		ep, err := s.Acquire(ctx, "agg", tp0, "a")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.Apply(ctx, state.Batch{Stage: "agg", Partition: tp0, Epoch: ep, WindowSize: time.Minute, Contributions: cs, NextOffset: 500}); err != nil {
+			t.Fatal(err)
+		}
+	case "read":
+		t.Cleanup(func() { adminExec(t, base, "DROP DATABASE IF EXISTS "+db+" WITH (FORCE)") })
+		s := openStore(t, cfg)
+		o.Check(t, s, "agg", "t1")
+		p, err := s.Progress(ctx, "agg", tp0)
+		if err != nil || p.NextOffset != 500 {
+			t.Fatalf("progress after restart: %+v %v", p, err)
+		}
+		n, _ := s.InboxCount(ctx, "agg")
+		ws, _ := s.Windows(ctx, "agg", "t1", 0)
+		t.Logf("durability read phase: %d inbox rows, %d windows, next offset %d match the oracle", n, len(ws), p.NextOffset)
+	default:
+		t.Fatalf("unknown phase %q", phase)
+	}
+}

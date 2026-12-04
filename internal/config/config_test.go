@@ -85,3 +85,30 @@ func TestSecretsOnlyFromFiles(t *testing.T) {
 		t.Fatalf("not redacted: %s", out)
 	}
 }
+
+func TestAggregatorConfig(t *testing.T) {
+	c := DefaultAggregator()
+	if err := c.Validate(); err != nil {
+		t.Fatalf("defaults: %v", err)
+	}
+	for name, mut := range map[string]func(*Aggregator){
+		"lanes":      func(c *Aggregator) { c.Consumer.Lanes = 2 },
+		"tx timeout": func(c *Aggregator) { c.Postgres.TxTimeout = c.Consumer.DrainTimeout },
+		"lock":       func(c *Aggregator) { c.Postgres.LockTimeout = c.Postgres.TxTimeout },
+		"window":     func(c *Aggregator) { c.WindowSize = Duration{1500 * time.Millisecond} },
+		"dsn":        func(c *Aggregator) { c.Postgres.DSN = "" },
+		"stage":      func(c *Aggregator) { c.StateStage = "" },
+		"max conns":  func(c *Aggregator) { c.Postgres.MaxConns = 0 },
+	} {
+		c := DefaultAggregator()
+		mut(&c)
+		if c.Validate() == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+	// The password never comes from the file or the plain variable.
+	var a Aggregator = DefaultAggregator()
+	if err := Load("", &a, env(map[string]string{"SF_POSTGRES_PASSWORD": "x"})); err == nil {
+		t.Fatal("inline password accepted")
+	}
+}

@@ -22,6 +22,8 @@ moved up when adopted (and verified) in their milestone.
 | github.com/twmb/franz-go (kgo, kerr) | v1.22.4 | BSD-3-Clause | Kafka producer / consumer-group client |
 | github.com/twmb/franz-go/pkg/kadm | v1.20.1 | BSD-3-Clause | topic provisioning, offsets, lag |
 | github.com/twmb/franz-go/pkg/kmsg | v1.15.3 | BSD-3-Clause | commit response inspection |
+| github.com/jackc/pgx/v5 (pgx, pgxpool, pgconn) | v5.13.0 | MIT | PostgreSQL driver and bounded pool for the state store |
+| github.com/jackc/puddle/v2 (indirect) | v2.2.3 | MIT | pgxpool resource pool |
 | golang.org/x/net (indirect) | v0.62.0 | BSD-3-Clause | raised from the gRPC default to clear govulncheck findings |
 
 ## Container images in use
@@ -29,6 +31,7 @@ moved up when adopted (and verified) in their milestone.
 | Image | Tag | Size on disk | License |
 |-------|-----|--------------|---------|
 | apache/kafka (KRaft) | 4.4.0 | 705 MB | Apache-2.0 |
+| postgres | 18.7-alpine (`sha256:0115267ab5a509022df9319c77be365cef335adb71556c75f60f5360ee247e71`) | 434 MB | PostgreSQL License |
 | golang (race tests only) | 1.27.4-bookworm | 1.25 GB | BSD-3-Clause + Debian |
 
 ## Tools (separate `tools/go.mod`, invoked with `go tool -modfile=tools/go.mod`)
@@ -49,11 +52,9 @@ tool dependency footprint small.
 
 | Module / image | Version | License |
 |----------------|---------|---------|
-| github.com/jackc/pgx/v5 | v5.13.0 | MIT |
 | github.com/ClickHouse/clickhouse-go/v2 | v2.52.0 | Apache-2.0 |
 | github.com/prometheus/client_golang | v1.25.0 | Apache-2.0 |
 | go.opentelemetry.io/otel (+sdk) | v1.48.0 | Apache-2.0 |
-| postgres image | 18.x alpine | PostgreSQL License |
 | clickhouse/clickhouse-server image | 26.8 (LTS) alpine | Apache-2.0 |
 
 ## Broker choice

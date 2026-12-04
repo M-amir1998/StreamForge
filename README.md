@@ -34,6 +34,7 @@ It is not a Kafka clone and not a Flink replacement.
 | Sample producer clients (`streamforge send`): retry with jitter, stable IDs | implemented |
 | Consumer runtime: partition sessions, key-ordered lanes, contiguous-prefix commits, pause/resume watermarks, drain-and-commit on revoke and shutdown ([consumer runtime](docs/architecture/consumer-runtime.md)); `serve processor` | implemented, unit + race + Kafka integration tested |
 | Reliability: producer-buffer admission backpressure, fail-closed in-place retries, dead-letter fallback for refused effects, crash-point and overload tests ([reliability](docs/architecture/reliability.md)) | implemented, synthetic in-process tested |
+| Durable aggregation state in PostgreSQL 18: deduplicating inbox with conflict detection, exact fixed-point tumbling-window accumulators, monotonic partition progress and ownership-epoch fencing in one transaction per batch; offsets committed only after the database commit; forward-only checksummed migrations ([state](docs/architecture/state.md)); `serve aggregator` | implemented, tested against PostgreSQL 18.7 and Kafka 4.4 (crash replay, zombie owner, restart durability) |
 | Kafka transport (franz-go): acks=all idempotent producer, murmur2 key placement verified against the real broker, cooperative consumer groups with manual commits, topic provisioning with bounded retention ([local stack](docs/development/local-stack.md)) | implemented, integration tested against Kafka 4.4 KRaft |
 
 Everything else in the [implementation plan](docs/development/IMPLEMENTATION_PLAN.md) is planned.
@@ -57,12 +58,15 @@ Race detector: `scripts/test/race.sh` (runs inside `golang:1.27.4-bookworm`; cgo
 ## Local stack (Docker)
 
 ```bash
-docker compose --profile core up -d          # Kafka 4.4 KRaft on 127.0.0.1:9092 (1 GiB limit)
+scripts/dev/pg-password.sh                   # once: local PostgreSQL password in tmp/ (gitignored)
+docker compose --profile core --profile state up -d   # Kafka 4.4 (1 GiB) + PostgreSQL 18 (512 MiB), loopback only
 streamforge auth gen-token -tenant tenant-a -scopes ingest   # follow the printed instructions
 SF_TOKENS_FILE=tmp/tokens.json go run ./cmd/streamforge serve ingest
 go run ./cmd/streamforge serve processor -config configs/local/processor.json   # raw → normalized/DLQ
-scripts/test/integration.sh                  # isolated stack on :19092, tests, then removed
-docker compose --profile core down -v        # deletes only this project's volumes
+SF_POSTGRES_PASSWORD_FILE=tmp/pg-password \
+  go run ./cmd/streamforge serve aggregator -config configs/local/aggregator.json  # normalized → windows
+scripts/test/integration.sh                  # isolated stack (:19092, :15432), tests, durability check, then removed
+docker compose --profile core --profile state down -v   # deletes only this project's volumes
 ```
 
 See [docs/development/local-stack.md](docs/development/local-stack.md) for limits and disk bounds.

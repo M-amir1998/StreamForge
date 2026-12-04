@@ -31,6 +31,17 @@ All notable changes are recorded here. The project has not made a release yet.
   effects the broker refuses permanently (with an original-less fallback) and fails closed on infrastructure errors;
   dead letters record runtime attempts; runtime exposes per-partition status (queue depth, oldest pending age,
   failure state) at the processor's `GET /status`; crash-point, overload, DLQ-outage and leak tests in `internal/e2e`.
+- Durable state (`internal/state`, `internal/state/postgres`): PostgreSQL 18 store with deduplicating inbox
+  (first writer wins, conflicts recorded), exact `numeric(38,6)` tumbling-window accumulators, monotonic
+  partition progress and ownership-epoch fencing in one READ COMMITTED transaction per batch; embedded
+  forward-only migrations with advisory locking and checksums; in-memory fake and a shared contract suite.
+- Aggregator (`internal/aggregator`, `serve aggregator`, `configs/local/aggregator.json`): normalized events →
+  windows; dead letters for invalid records, identity conflicts and records the database rejects (isolated per
+  record); fails closed on database or DLQ outages.
+- Consumer runtime `Sessions` hook: per-assignment session start (retried, fail closed) and end, session value in
+  handler contexts, permanent stop of fenced sessions.
+- Compose `state` profile (PostgreSQL 18.7, 512 MiB, loopback, password as compose secret from a gitignored file),
+  `scripts/dev/pg-password.sh`; integration script runs PostgreSQL tests and a restart-durability check.
 - Local quality gate scripts, containerized race tests, fuzz smoke runner, Jenkinsfile.
 
 ### Security

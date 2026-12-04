@@ -129,6 +129,94 @@ func (c *Processor) Validate() error {
 	return c.Pipeline.Validate()
 }
 
+// Postgres configures the state database. The password is accepted only
+// from SF_POSTGRES_PASSWORD_FILE (a mounted secret); a DSN carrying a
+// password is refused at startup.
+type Postgres struct {
+	DSN      string `json:"dsn" env:"SF_POSTGRES_DSN"`
+	Password string `json:"-" env:"SF_POSTGRES_PASSWORD" secret:"true"`
+	MaxConns int32  `json:"max_conns" env:"SF_POSTGRES_MAX_CONNS"`
+	// TxTimeout bounds one state transaction; LockTimeout bounds a row-lock wait.
+	TxTimeout   Duration `json:"tx_timeout" env:"SF_POSTGRES_TX_TIMEOUT"`
+	LockTimeout Duration `json:"lock_timeout" env:"SF_POSTGRES_LOCK_TIMEOUT"`
+	// Migrate applies pending forward-only migrations at startup.
+	Migrate bool `json:"migrate" env:"SF_POSTGRES_MIGRATE"`
+}
+
+// Validate checks database settings.
+func (p *Postgres) Validate() error {
+	if p.DSN == "" {
+		return errors.New("config: postgres.dsn (SF_POSTGRES_DSN) is required")
+	}
+	if p.MaxConns < 1 || p.MaxConns > 100 {
+		return errors.New("config: postgres.max_conns must be in [1,100]")
+	}
+	if p.TxTimeout.Duration <= 0 || p.LockTimeout.Duration <= 0 || p.LockTimeout.Duration >= p.TxTimeout.Duration {
+		return errors.New("config: postgres timeouts must satisfy 0 < lock_timeout < tx_timeout")
+	}
+	return nil
+}
+
+// Aggregator configures the window aggregation service.
+type Aggregator struct {
+	Common
+	Broker   Broker   `json:"broker"`
+	Consumer Consumer `json:"consumer"`
+	Postgres Postgres `json:"postgres"`
+	// StateStage namespaces durable state and carries the aggregation
+	// version: changing the window definition requires a new stage.
+	StateStage string   `json:"state_stage" env:"SF_AGG_STATE_STAGE"`
+	WindowSize Duration `json:"window_size" env:"SF_AGG_WINDOW_SIZE"`
+}
+
+// DefaultAggregator returns the aggregator defaults.
+func DefaultAggregator() Aggregator {
+	return Aggregator{
+		Common: DefaultCommon("127.0.0.1:9183"), Broker: DefaultBroker(),
+		// One lane per partition: batches of a partition serialize on its
+		// ownership row anyway, and larger batches amortize transactions.
+		Consumer: Consumer{Group: "sf-aggregator", MaxPoll: 1000, Lanes: 1, MaxBatch: 500, HighWatermark: 5000, LowWatermark: 2500,
+			CommitInterval: Duration{time.Second}, DrainTimeout: Duration{10 * time.Second}},
+		Postgres: Postgres{DSN: "postgres://streamforge@127.0.0.1:5432/streamforge?sslmode=disable", MaxConns: 8,
+			TxTimeout: Duration{5 * time.Second}, LockTimeout: Duration{2 * time.Second}, Migrate: true},
+		StateStage: "agg.v1", WindowSize: Duration{time.Minute},
+	}
+}
+
+// Validate checks the aggregator configuration.
+func (c *Aggregator) Validate() error {
+	if err := c.ValidateCommon(); err != nil {
+		return err
+	}
+	if err := c.Broker.Validate(); err != nil {
+		return err
+	}
+	if err := c.Consumer.Validate(); err != nil {
+		return err
+	}
+	if err := c.Postgres.Validate(); err != nil {
+		return err
+	}
+	// One lane per partition: batches of a partition must apply in offset
+	// order, or durable partition progress (GREATEST) could pass offsets
+	// another lane has not applied yet.
+	if c.Consumer.Lanes != 1 {
+		return errors.New("config: aggregator consumer.lanes must be 1")
+	}
+	// A transaction in flight at revoke must finish inside the drain bound.
+	if c.Postgres.TxTimeout.Duration >= c.Consumer.DrainTimeout.Duration {
+		return errors.New("config: postgres.tx_timeout must be below consumer.drain_timeout")
+	}
+	if c.StateStage == "" || len(c.StateStage) > 128 {
+		return errors.New("config: state_stage must be 1..128 bytes")
+	}
+	w := c.WindowSize.Duration
+	if w < time.Second || w > 7*24*time.Hour || w%time.Second != 0 {
+		return errors.New("config: window_size must be whole seconds in [1s,7d]")
+	}
+	return nil
+}
+
 // Ingest configures the ingestion gateway.
 type Ingest struct {
 	Common

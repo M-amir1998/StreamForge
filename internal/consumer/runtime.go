@@ -45,6 +45,42 @@ type Handler interface {
 	Handle(ctx context.Context, tp broker.TopicPartition, recs []*broker.Record) (int, error)
 }
 
+// Sessions is an optional Handler extension for handlers that keep
+// per-partition-session state, such as a fencing epoch acquired from an
+// external store.
+//
+// StartSession runs when a partition is assigned, before any record of the
+// session is dispatched; its value is attached to every handler context of
+// the session (see SessionValue). It is retried up to
+// Config.SessionStartAttempts times; if it still fails, the runtime fails
+// closed: Run stops consuming and returns the error, so no record is handled
+// without a session.
+//
+// EndSession runs once per started session after it ended (drained and
+// committed, or abandoned on loss).
+//
+// A handler error wrapping ErrFenced ends the session's processing for good:
+// it is not retried, later records are not handled (counted as Fenced), the
+// partition stays paused and only the prefix completed before the fence is
+// committed. The group's next rebalance assigns the partition elsewhere.
+type Sessions interface {
+	StartSession(ctx context.Context, tp broker.TopicPartition) (any, error)
+	EndSession(tp broker.TopicPartition, v any)
+}
+
+// ErrFenced reports that another owner superseded this session (handlers wrap it).
+var ErrFenced = errors.New("consumer: partition session fenced by a newer owner")
+
+type sessionKey struct{}
+
+// SessionValue returns the value StartSession produced for the session of ctx.
+func SessionValue(ctx context.Context) any { return ctx.Value(sessionKey{}) }
+
+// WithSessionValue attaches a session value (for handler tests and custom drivers).
+func WithSessionValue(ctx context.Context, v any) context.Context {
+	return context.WithValue(ctx, sessionKey{}, v)
+}
+
 // HandlerFunc adapts a function to Handler.
 type HandlerFunc func(ctx context.Context, tp broker.TopicPartition, recs []*broker.Record) (int, error)
 
@@ -64,6 +100,9 @@ type Config struct {
 	CommitInterval time.Duration // periodic commit interval (default 1s)
 	DrainTimeout   time.Duration // bound for in-flight work on revoke/shutdown (default 10s)
 	CommitTimeout  time.Duration // bound for one commit (default 10s)
+	// SessionStartAttempts bounds Sessions.StartSession attempts per
+	// assignment (default 3); each attempt is bounded by CommitTimeout.
+	SessionStartAttempts int
 	// Retry shapes the backoff between handler attempts. Attempts are not
 	// limited: a partition keeps retrying (and stays paused once full) until
 	// the handler succeeds or the partition is revoked. Poison records must be
@@ -100,6 +139,9 @@ func (c Config) withDefaults() Config {
 	if c.CommitTimeout <= 0 {
 		c.CommitTimeout = 10 * time.Second
 	}
+	if c.SessionStartAttempts <= 0 {
+		c.SessionStartAttempts = 3
+	}
 	if c.Logger == nil {
 		c.Logger = slog.New(slog.DiscardHandler)
 	}
@@ -125,6 +167,7 @@ func (c Config) Validate(rebalanceTimeout time.Duration) error {
 type Stats struct {
 	Polled, Dispatched, Duplicates, NotOwned, Handled, HandlerErrors, Retries      atomic.Int64
 	Commits, CommitErrors, Pauses, Resumes, Assigned, Revoked, Lost, DrainTimeouts atomic.Int64
+	SessionStartErrors, FencedSessions, Fenced                                     atomic.Int64
 }
 
 // Factory joins the group with the runtime as listener.
@@ -146,6 +189,10 @@ type Runtime struct {
 
 	commitMu sync.Mutex // serializes commit computation + call + bookkeeping
 
+	sessions Sessions // h, if it implements Sessions
+	fatalMu  sync.Mutex
+	fatal    error
+
 	Stats Stats
 }
 
@@ -154,7 +201,23 @@ type consumerBox struct{ c broker.GroupConsumer }
 // New returns a runtime. Call Run to join the group.
 func New(cfg Config, h Handler, f Factory) *Runtime {
 	cfg = cfg.withDefaults()
-	return &Runtime{cfg: cfg, h: h, factory: f, log: cfg.Logger, parts: map[broker.TopicPartition]*part{}}
+	rt := &Runtime{cfg: cfg, h: h, factory: f, log: cfg.Logger, parts: map[broker.TopicPartition]*part{}}
+	rt.sessions, _ = h.(Sessions)
+	return rt
+}
+
+func (rt *Runtime) setFatal(err error) {
+	rt.fatalMu.Lock()
+	defer rt.fatalMu.Unlock()
+	if rt.fatal == nil {
+		rt.fatal = err
+	}
+}
+
+func (rt *Runtime) fatalErr() error {
+	rt.fatalMu.Lock()
+	defer rt.fatalMu.Unlock()
+	return rt.fatal
 }
 
 // part is one partition session.
@@ -171,6 +234,9 @@ type part struct {
 	lanes    [][]*broker.Record
 	trk      *tracker
 	stopping bool
+	fenced   bool // guarded by mu
+	sessVal  any
+	ended    sync.Once
 
 	lastCommitted atomic.Int64 // written under Runtime.commitMu
 	paused        atomic.Bool  // written by the poll loop only
@@ -217,6 +283,7 @@ type PartitionStatus struct {
 	Paused        bool       `json:"paused"`
 	Committed     int64      `json:"committed"`
 	Committable   int64      `json:"committable"`
+	Fenced        bool       `json:"fenced,omitempty"`
 	FailingSince  *time.Time `json:"failing_since,omitempty"`
 	Attempts      int        `json:"attempts,omitempty"`
 	LastError     string     `json:"last_error,omitempty"`
@@ -231,7 +298,7 @@ func (rt *Runtime) Status() []PartitionStatus {
 		p.mu.Lock()
 		st := PartitionStatus{Topic: p.tp.Topic, Partition: p.tp.Partition, Session: p.session, Pending: p.trk.pending(),
 			Paused: p.paused.Load(), Committed: p.lastCommitted.Load(), Committable: p.trk.committable(),
-			Attempts: p.attempts, LastError: p.lastErr}
+			Attempts: p.attempts, LastError: p.lastErr, Fenced: p.fenced}
 		if t, ok := p.trk.oldest(); ok {
 			st.OldestPending = now.Sub(t).Round(time.Millisecond).String()
 		}
@@ -293,6 +360,12 @@ func (rt *Runtime) Run(ctx context.Context) error {
 			}
 			rt.log.Warn("poll error", "err", err)
 		}
+		if err := rt.fatalErr(); err != nil {
+			// Fail closed: records of this poll are not dispatched; nothing
+			// beyond already handled work is committed.
+			runErr = err
+			break
+		}
 		rt.dispatch(f.Records)
 		if time.Since(lastCommit) >= rt.cfg.CommitInterval {
 			rt.commit(ctx, rt.liveParts(), false)
@@ -315,6 +388,12 @@ func (rt *Runtime) flowControl(c broker.GroupConsumer) {
 	for _, p := range rt.liveParts() {
 		n := p.pendingCount()
 		switch {
+		case p.isFenced():
+			if !p.paused.Load() {
+				p.fresh = false
+				p.paused.Store(true)
+				pause = append(pause, p.tp)
+			}
 		case p.fresh:
 			// A partition revoked while paused may come back paused (the
 			// Kafka client keeps its paused set); every session starts resumed.
@@ -391,6 +470,12 @@ func (p *part) enqueue(recs []*broker.Record, rt *Runtime) bool {
 	if p.stopping {
 		return false
 	}
+	if p.fenced {
+		// Another owner superseded this session: nothing more is handled or
+		// committed here; the new owner processes these records.
+		rt.Stats.Fenced.Add(int64(len(recs)))
+		return true
+	}
 	now := time.Now()
 	for _, r := range recs {
 		if !p.trk.add(r.Offset, now) {
@@ -403,6 +488,12 @@ func (p *part) enqueue(recs []*broker.Record, rt *Runtime) bool {
 	}
 	p.cond.Broadcast()
 	return true
+}
+
+func (p *part) isFenced() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.fenced
 }
 
 func (p *part) pendingCount() int {
@@ -441,10 +532,10 @@ func (p *part) isStopping() bool {
 func (rt *Runtime) lane(p *part, i int) {
 	for {
 		p.mu.Lock()
-		for len(p.lanes[i]) == 0 && !p.stopping {
+		for len(p.lanes[i]) == 0 && !p.stopping && !p.fenced {
 			p.cond.Wait()
 		}
-		if p.stopping {
+		if p.stopping || p.fenced {
 			p.mu.Unlock()
 			return
 		}
@@ -478,6 +569,20 @@ func (rt *Runtime) lane(p *part, i int) {
 			if err == nil {
 				err = errors.New("handler returned a short count without an error")
 			}
+			if errors.Is(err, ErrFenced) {
+				p.mu.Lock()
+				newly := !p.fenced
+				p.fenced = true
+				p.lastErr = truncate(err.Error(), 300)
+				p.lanes = make([][]*broker.Record, len(p.lanes)) // queued records are not handled
+				p.cond.Broadcast()
+				p.mu.Unlock()
+				if newly {
+					rt.Stats.FencedSessions.Add(1)
+					rt.log.Warn("partition session fenced by a newer owner; stopping it", "partition", p.tp.String(), "session", p.session)
+				}
+				return
+			}
 			if first.IsZero() {
 				first = time.Now()
 			}
@@ -507,8 +612,21 @@ func (rt *Runtime) lane(p *part, i int) {
 }
 
 // OnAssigned starts a session per newly owned partition.
-func (rt *Runtime) OnAssigned(_ context.Context, a broker.Assignment) {
+func (rt *Runtime) OnAssigned(ctx context.Context, a broker.Assignment) {
 	for _, tp := range a.TopicPartitions() {
+		if rt.fatalErr() != nil {
+			return
+		}
+		var sv any
+		if rt.sessions != nil {
+			v, err := rt.startSession(ctx, tp)
+			if err != nil {
+				rt.setFatal(fmt.Errorf("consumer: start session for %s: %w", tp, err))
+				rt.log.Error("cannot start partition session; stopping (fail closed)", "partition", tp.String(), "err", err)
+				return
+			}
+			sv = v
+		}
 		rt.mu.Lock()
 		if old := rt.parts[tp]; old != nil {
 			// Defensive: a second assignment without revoke ends the old session.
@@ -519,7 +637,7 @@ func (rt *Runtime) OnAssigned(_ context.Context, a broker.Assignment) {
 		}
 		rt.session++
 		p := &part{tp: tp, session: rt.session, stopC: make(chan struct{}), done: make(chan struct{}),
-			lanes: make([][]*broker.Record, rt.cfg.Lanes), trk: newTracker(), fresh: true}
+			lanes: make([][]*broker.Record, rt.cfg.Lanes), trk: newTracker(), fresh: true, sessVal: sv}
 		p.lastCommitted.Store(-1)
 		p.cond = sync.NewCond(&p.mu)
 		parent := rt.hctx
@@ -527,6 +645,9 @@ func (rt *Runtime) OnAssigned(_ context.Context, a broker.Assignment) {
 			parent = context.Background()
 		}
 		p.ctx, p.cancel = context.WithCancel(parent)
+		if rt.sessions != nil {
+			p.ctx = context.WithValue(p.ctx, sessionKey{}, sv)
+		}
 		rt.parts[tp] = p
 		rt.mu.Unlock()
 		var wg sync.WaitGroup
@@ -538,6 +659,34 @@ func (rt *Runtime) OnAssigned(_ context.Context, a broker.Assignment) {
 		rt.Stats.Assigned.Add(1)
 		rt.log.Info("partition assigned", "partition", tp.String(), "session", p.session)
 	}
+}
+
+func (rt *Runtime) startSession(ctx context.Context, tp broker.TopicPartition) (any, error) {
+	parent := context.WithoutCancel(ctx)
+	var err error
+	for attempt := 1; attempt <= rt.cfg.SessionStartAttempts; attempt++ {
+		sctx, cancel := context.WithTimeout(parent, rt.cfg.CommitTimeout)
+		var v any
+		v, err = rt.sessions.StartSession(sctx, tp)
+		cancel()
+		if err == nil {
+			return v, nil
+		}
+		rt.Stats.SessionStartErrors.Add(1)
+		if attempt < rt.cfg.SessionStartAttempts {
+			d := rt.cfg.Retry.Backoff(attempt, rand.Float64) //nolint:gosec // jitter only
+			rt.log.Warn("start session failed; retrying", "partition", tp.String(), "attempt", attempt, "backoff", d, "err", err)
+			time.Sleep(d)
+		}
+	}
+	return nil, err
+}
+
+func (rt *Runtime) endSession(p *part) {
+	if rt.sessions == nil {
+		return
+	}
+	p.ended.Do(func() { rt.sessions.EndSession(p.tp, p.sessVal) })
 }
 
 // OnRevoked drains and commits the revoked partitions while still owned.
@@ -556,6 +705,7 @@ func (rt *Runtime) OnLost(_ context.Context, a broker.Assignment) {
 	for _, p := range ps {
 		p.stop()
 		p.cancel()
+		rt.endSession(p)
 		rt.log.Warn("partition lost; uncommitted work will be redone by the next owner", "partition", p.tp.String())
 	}
 }
@@ -618,6 +768,7 @@ func (rt *Runtime) release(ctx context.Context, ps []*part, commit bool) {
 	}
 	for _, p := range ps {
 		p.cancel()
+		rt.endSession(p)
 	}
 }
 

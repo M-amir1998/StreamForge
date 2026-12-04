@@ -101,6 +101,26 @@ The delivery guarantee is **at-least-once**. Work done after the last commit, wh
 stragglers, lost sessions or crashes, is redone. Effects therefore carry deterministic IDs, and
 downstream state deduplicates by identity (PostgreSQL inbox, milestone 8).
 
+## Partition sessions with external state (`Sessions`)
+
+A handler that keeps per-session state implements `consumer.Sessions`. The aggregator uses it to
+take a fencing epoch from PostgreSQL.
+
+- **StartSession** runs in `OnAssigned` before any record of the new session is dispatched. Its
+  value is attached to every handler context of the session (`consumer.SessionValue`). It is
+  retried `SessionStartAttempts` times (default 3, each bounded by `CommitTimeout`).
+- **If StartSession still fails**, the runtime fails closed: `Run` stops polling and returns the
+  error. The records of that poll are not dispatched, so nothing is handled without a session.
+- **EndSession** runs exactly once per started session after it was released (drained and
+  committed) or lost.
+- **A handler error wrapping `consumer.ErrFenced`** ends the session's processing for good:
+  - no retries;
+  - queued and later records are not handled (counted in `Stats.Fenced`);
+  - the partition is paused;
+  - only the prefix completed before the fence is committed.
+
+  `/status` shows `fenced: true` for that partition until the next rebalance moves it.
+
 ## Configuration
 
 | Setting | Default | Notes |

@@ -2,7 +2,9 @@
 # Every port binds to 127.0.0.1. Resource and disk limits are deliberate; see
 # docs/development/local-stack.md.
 #
+#   scripts/dev/pg-password.sh               # once: generate tmp/pg-password (gitignored)
 #   docker compose --profile core up -d      # Kafka only
+#   docker compose --profile core --profile state up -d   # Kafka + PostgreSQL
 #   docker compose --profile core down       # keep volumes
 #   docker compose --profile core down -v    # also delete this project's volumes
 name: ${SF_COMPOSE_PROJECT:-streamforge}
@@ -60,5 +62,59 @@ services:
       retries: 12
       start_period: 20s
 
+  postgres:
+    profiles: ["state"]
+    image: postgres:18.7-alpine@sha256:0115267ab5a509022df9319c77be365cef335adb71556c75f60f5360ee247e71
+    hostname: postgres
+    restart: "no"
+    mem_limit: 512m
+    cpus: 1.0
+    shm_size: 128m
+    logging: *logging
+    ports:
+      - "127.0.0.1:${SF_POSTGRES_HOST_PORT:-5432}:5432"
+    environment:
+      POSTGRES_USER: streamforge
+      POSTGRES_DB: streamforge
+      # The password is a compose secret read from a gitignored file; it is
+      # never in this file, the environment of other services or the image.
+      POSTGRES_PASSWORD_FILE: /run/secrets/pg-password
+      POSTGRES_INITDB_ARGS: "--auth-host=scram-sha-256"
+    # Small, explicit bounds (see docs/development/local-stack.md).
+    command:
+      - postgres
+      - -c
+      - shared_buffers=64MB
+      - -c
+      - max_connections=40
+      - -c
+      - work_mem=4MB
+      - -c
+      - maintenance_work_mem=32MB
+      - -c
+      - max_wal_size=256MB
+      - -c
+      - min_wal_size=64MB
+      - -c
+      - wal_keep_size=0
+      - -c
+      - log_min_duration_statement=500
+    secrets:
+      - pg-password
+    volumes:
+      # PostgreSQL 18 images keep PGDATA under /var/lib/postgresql/18/docker.
+      - pg-data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U streamforge -d streamforge -h 127.0.0.1"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 10s
+
+secrets:
+  pg-password:
+    file: ${SF_POSTGRES_PASSWORD_FILE:-./tmp/pg-password}
+
 volumes:
   kafka-data:
+  pg-data:

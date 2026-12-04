@@ -13,8 +13,9 @@ Last updated: 2026-12-04. This file is the recovery point for resumed sessions: 
 | 4 | REST + gRPC ingress, auth, rate limits | done, pushed | 028d466 |
 | 5 | Kafka transport (franz-go, KRaft compose, integration tests) | done, pushed | a0ed128 |
 | 6 | Consumer runtime: ownership, contiguous commits, rebalance, `serve processor` | done, pushed | 67f495c |
-| 7 | Backpressure, fail-closed retries, DLQ fallback, crash/overload tests | done | `feat(reliability): add backpressure and durable dead-letter handling` |
-| 8–18 | see docs/development/IMPLEMENTATION_PLAN.md | planned | — |
+| 7 | Backpressure, fail-closed retries, DLQ fallback, crash/overload tests | done, pushed | 491cf53 |
+| 8 | PostgreSQL state: inbox, exact windows, progress, fencing, migrations, `serve aggregator` | done | `feat(state): persist idempotent processing and window state` |
+| 9–18 | see docs/development/IMPLEMENTATION_PLAN.md | planned | — |
 
 Each pushed SHA was verified with `git ls-remote origin main` after the push.
 
@@ -32,7 +33,7 @@ Each pushed SHA was verified with `git ls-remote origin main` after the push.
 
 go-build cache 2 GiB, module cache 2 GiB, local service data 3 GiB, results 1 GiB, tmp 256 MiB,
 free-disk reserve 30 GiB. Docker images are outside these areas and are tracked separately:
-`golang:1.27.4-bookworm` 1.25 GB, `apache/kafka:4.4.0` 705 MB.
+`golang:1.27.4-bookworm` 1.25 GB, `apache/kafka:4.4.0` 705 MB, `postgres:18.7-alpine` 434 MB.
 
 ### Disk-reserve exception (agent decision, open to veto)
 
@@ -54,6 +55,9 @@ could continue; the user may veto it:
 | M4/M5 idle baseline | 28.47 GB |
 | after M5 integration run (stack removed with its volume) | 29.83 GB |
 | after M6 integration and race runs (stack removed) | 29.00 GB |
+| M8, before the `postgres:18.7-alpine` pull | 30.90 GB |
+| M8, after the pull (434 MB image) | 30.90 GB (fluctuation of the host dominates the image size) |
+| M8, after the full integration lifecycle (stack and volumes removed) | 29.10 GB (27,750 MiB) |
 
 ## Validation evidence (milestone 1)
 
@@ -154,6 +158,33 @@ All rows are synthetic in-process runs on the memory broker (`internal/e2e`, `in
 | DLQ outage: commit never passes the failing record, retry rate bounded (no hot loop), `/status` shows `failing_since`, exactly one dead letter per bad record after recovery | pass |
 | shutdown with all partitions paused and a stalled sink: bounded by drain timeout, no goroutine leak | pass |
 | race: `internal/e2e`, `consumer`, `processor`, `ingress`, 5 consecutive runs | pass |
+
+## Validation evidence (milestone 8)
+
+Real PostgreSQL 18.7 (alpine, digest-pinned) and Kafka 4.4.0 in compose project `streamforge-it`
+(ports 15432 and 19092). Peak memory in 1-second `docker stats` samples during the integration tests:
+PostgreSQL 84 MiB of 512 MiB, Kafka 541 MiB of 1 GiB. The PostgreSQL volume held 160 MiB (64 MiB WAL)
+after the suite. Rows marked "in-process" use the memory broker.
+
+| Check | Result |
+|-------|--------|
+| store contract (`internal/state/statetest`, 11 cases) against the in-memory fake **and** PostgreSQL: replay no-op, in-batch and cross-batch duplicates/conflicts, tenant isolation, fencing, monotonic progress, exact decimals at ±(1e12 − 1e-6), half-open window boundaries, whole-batch rejection, byte ordering, 4 concurrent partitions sharing windows | pass on both |
+| ambiguous commit (committed, error reported) then retry: state counted once | pass (fake); real-database equivalent: replay of a committed batch, contract case 1 |
+| migrations: empty database, repeated (no-op), 4 concurrent migrators (applied exactly once), edited file refused (`ErrChecksum`), failing migration leaves no table and no record, fixed migration then applies | pass |
+| database error after earlier statements of the transaction (NUL byte in a text column; the test asserts SQLSTATE 22021 in the error): inbox, windows and progress unchanged; `ErrData`; pool healthy afterwards | pass |
+| old owner keeps writing during a takeover: 45 transactions committed before, 101 fenced after, 0 committed after `Acquire` returned; inbox rows = committed transactions | pass |
+| EXPLAIN (ANALYZE, BUFFERS), 20,000 inbox rows: inbox lookup is an index scan on the primary key; windows query uses the primary key with an in-memory top-N sort | pass (plans in docs/architecture/state.md) |
+| restart durability: 500 contributions committed, `docker compose restart postgres`, 500 inbox rows, 45 windows and next offset 500 equal the oracle | pass |
+| backup/restore (`integration.sh backup`): 500 contributions, `pg_dump -Fc` (≈ 39 KB), drop database, `pg_restore` into a new one, state equals the oracle | pass |
+| event time and ingestion time stored separately in the inbox (`event_time`, `ingested_at`) | pass |
+| real services: `serve ingest` → Kafka → `serve processor` → Kafka → `serve aggregator` → PostgreSQL, batch of 30 submitted twice (client retry): windows equal the oracle, `/status` reports applied and duplicates | pass |
+| runtime `Sessions`: start before dispatch / end after release across a rebalance (starts = ends), start retried, start failure fails closed (nothing handled or committed), fenced session stops (no retry, nothing after the fence handled, commit = 150, paused) | pass |
+| aggregator unit tests: dead letters for invalid records, conflicts, database-rejected records (isolated per record, progress covers the batch); dead letter refused as too large → republished without the original; fail closed on store and DLQ outages; ambiguous commit; fencing | pass |
+| config: aggregator refuses `consumer.lanes != 1` (progress must not pass unapplied offsets), tx timeout ≥ drain timeout, inline password | pass |
+| e2e in-process + PostgreSQL: rebalance with 10 % upstream duplicates and 3 conflicts; crash after state commit before offset commit; zombie owner's stalled transaction fenced after the takeover; windows equal an independent integer oracle | pass on both stores; **mutation check**: disabling inbox dedupe fails all three |
+| real Kafka + PostgreSQL crash replay: 1,650 records (1,500 unique); member 1 committed state then stopped committing offsets; member 2 replayed, skipped 1,179 duplicates, windows equal the oracle | pass |
+| race: unit suite; consumer/e2e/aggregator/state ×10 (×3 again after the final changes); integration packages (state, e2e, consumer, kafka) ×2, then once more on the final code including `internal/app`, inside the compose network | pass |
+| bugs found: `ParseDecimal` accepted `--1` (now digits only); tests: empty partition with 11 keys, cleanup closure captured the repointed DSN | fixed |
 
 ## Blockers / notes
 

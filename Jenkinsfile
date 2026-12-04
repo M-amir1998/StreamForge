@@ -81,7 +81,7 @@ pipeline {
       steps {
         sh 'scripts/test/integration.sh'
         // Integration tests again under the race detector, inside the compose network.
-        sh 'scripts/test/integration.sh up; rc=0; SF_RACE_TAGS=integration SF_RACE_NETWORK=streamforge-it_default scripts/test/race.sh ./internal/broker/... ./internal/consumer/ ./internal/app/ || rc=$?; scripts/test/integration.sh down; exit $rc'
+        sh 'scripts/test/integration.sh up; rc=0; SF_RACE_TAGS=integration SF_RACE_NETWORK=streamforge-it_default scripts/test/race.sh ./internal/broker/... ./internal/consumer/ ./internal/app/ ./internal/state/... ./internal/e2e/ || rc=$?; scripts/test/integration.sh down; exit $rc'
       }
     }
     stage('Analytics (ClickHouse)') {
