@@ -1,6 +1,9 @@
 package consumer
 
-import "sort"
+import (
+	"sort"
+	"time"
+)
 
 // tracker computes the contiguous committable prefix of one partition
 // session. Offsets are registered in dispatch order (strictly increasing,
@@ -13,23 +16,33 @@ import "sort"
 type tracker struct {
 	offs []int64 // pending window, increasing
 	done []bool
-	head int   // first pending index in offs/done
-	last int64 // last registered offset, -1 if none
-	next int64 // commit point (offset+1 of last contiguous completion), -1 if none
+	at   []time.Time // dispatch time per entry
+	head int         // first pending index in offs/done
+	last int64       // last registered offset, -1 if none
+	next int64       // commit point (offset+1 of last contiguous completion), -1 if none
 }
 
 func newTracker() *tracker { return &tracker{last: -1, next: -1} }
 
 // add registers a dispatched offset. It returns false for an offset at or
 // below the last registered one (a duplicate delivery within the session).
-func (t *tracker) add(off int64) bool {
+func (t *tracker) add(off int64, now time.Time) bool {
 	if off <= t.last {
 		return false
 	}
 	t.last = off
 	t.offs = append(t.offs, off)
 	t.done = append(t.done, false)
+	t.at = append(t.at, now)
 	return true
+}
+
+// oldest returns the dispatch time of the oldest not-yet-committable record.
+func (t *tracker) oldest() (time.Time, bool) {
+	if t.head == len(t.offs) {
+		return time.Time{}, false
+	}
+	return t.at[t.head], true
 }
 
 // complete marks a registered offset as durably handled.
@@ -48,7 +61,8 @@ func (t *tracker) complete(off int64) {
 	if t.head > 1024 && t.head*2 > len(t.offs) {
 		n := copy(t.offs, t.offs[t.head:])
 		copy(t.done, t.done[t.head:])
-		t.offs, t.done, t.head = t.offs[:n], t.done[:n], 0
+		copy(t.at, t.at[t.head:])
+		t.offs, t.done, t.at, t.head = t.offs[:n], t.done[:n], t.at[:n], 0
 	}
 }
 

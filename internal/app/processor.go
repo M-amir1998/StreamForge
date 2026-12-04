@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -65,7 +66,21 @@ func RunProcessor(ctx context.Context, cfg config.Processor, log *slog.Logger) e
 
 	health := lifecycle.NewHealth()
 	health.AddCheck("broker", tr.Ping)
-	admin := ingress.NewServer(cfg.AdminAddr, lifecycle.AdminMux(health, MetricsHandler(), cfg.EnablePprof))
+	mux := lifecycle.AdminMux(health, MetricsHandler(), cfg.EnablePprof)
+	// Per-partition queue depth, oldest pending age, pause and failure state.
+	mux.HandleFunc("GET /status", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"group": cfg.Consumer.Group, "partitions": rt.Status(),
+			"stats": map[string]int64{
+				"handled": rt.Stats.Handled.Load(), "handler_errors": rt.Stats.HandlerErrors.Load(), "commits": rt.Stats.Commits.Load(),
+				"commit_errors": rt.Stats.CommitErrors.Load(), "pauses": rt.Stats.Pauses.Load(), "not_owned": rt.Stats.NotOwned.Load(),
+				"accepted": proc.Stats.Accepted.Load(), "filtered": proc.Stats.Filtered.Load(), "rejected": proc.Stats.Rejected.Load(),
+				"terminal": proc.Stats.Terminal.Load(), "quarantined": proc.Stats.Quarantined.Load(), "output_rejected": proc.Stats.OutputRejected.Load(),
+			},
+		})
+	})
+	admin := ingress.NewServer(cfg.AdminAddr, mux)
 	g, gctx := errgroup.WithContext(ctx)
 	g.Go(func() error {
 		log.Info("listening", "listener", "admin", "addr", cfg.AdminAddr)

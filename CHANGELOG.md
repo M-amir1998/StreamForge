@@ -27,6 +27,10 @@ All notable changes are recorded here. The project has not made a release yet.
   `configs/local/processor.json`.
 - Kafka adapter uses `BlockRebalanceOnPoll` so callbacks never interleave with dispatch; topic provisioning waits
   until created topics are visible.
+- Reliability: ingest rejects with Retry-After when the producer buffer is near capacity; processor dead-letters
+  effects the broker refuses permanently (with an original-less fallback) and fails closed on infrastructure errors;
+  dead letters record runtime attempts; runtime exposes per-partition status (queue depth, oldest pending age,
+  failure state) at the processor's `GET /status`; crash-point, overload, DLQ-outage and leak tests in `internal/e2e`.
 - Local quality gate scripts, containerized race tests, fuzz smoke runner, Jenkinsfile.
 
 ### Security

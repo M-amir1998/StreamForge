@@ -1,12 +1,17 @@
 # Next steps
 
-1. Milestone 7: backpressure and reliability. Covers:
-   - handler error classification (retryable vs terminal) in the processor;
-   - DLQ records with attempt counts;
-   - bounded retry budgets before DLQ for terminal-classified infrastructure errors;
-   - ingest-side backpressure when the producer buffer is full (429 with Retry-After);
-   - consumer lag exposure on the admin endpoint;
-   - failure tests with the memory broker's fault injection: produce errors, lost acks, commit errors.
+1. Milestone 8: PostgreSQL durability. Covers:
+   - `postgres:18.7-alpine` in compose under a `state` profile. Measure free disk before and after
+     the pull and record it in PROJECT_STATUS.
+   - pgx v5.
+   - Embedded, versioned SQL migrations.
+   - An inbox/dedup table keyed by (tenant, stage version, event_id) with semantic hash, storing
+     conflicts.
+   - Window state accumulators updated in the same transaction.
+   - Partition ownership fencing: a per-partition epoch row, locked and compared in every
+     transaction.
+   - Offset commit only after the DB commit.
+   - Crash and rollback tests against real PostgreSQL.
 
 Resume commands:
 

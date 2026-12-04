@@ -3,6 +3,7 @@ package consumer
 import (
 	"math/rand/v2"
 	"testing"
+	"time"
 )
 
 func TestTrackerContiguousPrefix(t *testing.T) {
@@ -11,11 +12,11 @@ func TestTrackerContiguousPrefix(t *testing.T) {
 		t.Fatal("empty tracker committable")
 	}
 	for _, o := range []int64{10, 11, 13, 20} { // gaps are legal Kafka offsets
-		if !tr.add(o) {
+		if !tr.add(o, time.Time{}) {
 			t.Fatalf("add %d", o)
 		}
 	}
-	if tr.add(13) || tr.add(5) {
+	if tr.add(13, time.Time{}) || tr.add(5, time.Time{}) {
 		t.Fatal("duplicate or older offset accepted")
 	}
 	tr.complete(11)
@@ -53,7 +54,7 @@ func TestTrackerRandomOrder(t *testing.T) {
 		for i := range offs {
 			o += 1 + int64(rng.IntN(3))
 			offs[i] = o
-			tr.add(o)
+			tr.add(o, time.Time{})
 		}
 		done := make([]bool, n)
 		k, want := 0, int64(-1)

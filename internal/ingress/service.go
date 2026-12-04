@@ -81,7 +81,7 @@ type Config struct {
 
 // Stats are cumulative counters, by outcome.
 type Stats struct {
-	Accepted, Rejected, Unknown, RateLimited, Overloaded atomic.Int64
+	Accepted, Rejected, Unknown, RateLimited, Overloaded, Backpressured atomic.Int64
 }
 
 // Service is safe for concurrent use.
@@ -146,6 +146,15 @@ func (s *Service) Submit(ctx context.Context, p auth.Principal, subs []*event.Su
 	default:
 		s.Stats.Overloaded.Add(1)
 		return nil, &RequestError{Code: CodeOverloaded, Detail: "too many requests in flight", RetryAfter: 200 * time.Millisecond}
+	}
+	// Producer backpressure: when the client buffer is nearly full the broker
+	// is slower than admission; reject now (429 + Retry-After) rather than
+	// letting the request wait out its publish deadline.
+	if br, ok := s.producer.(broker.BufferReporter); ok {
+		if c := br.BufferCapacity(); c > 0 && br.Buffered()+int64(len(subs)) > c*9/10 {
+			s.Stats.Backpressured.Add(1)
+			return nil, &RequestError{Code: CodeOverloaded, Detail: "producer buffer near capacity; broker is slower than admission", RetryAfter: 500 * time.Millisecond}
+		}
 	}
 	if s.limiter != nil {
 		if wait, err := s.limiter.Allow(p.TenantID, float64(len(subs))); err != nil {

@@ -123,7 +123,7 @@ func (c Config) Validate(rebalanceTimeout time.Duration) error {
 
 // Stats are cumulative counters.
 type Stats struct {
-	Polled, Dispatched, Duplicates, NotOwned, Handled, HandlerErrors, Retries atomic.Int64
+	Polled, Dispatched, Duplicates, NotOwned, Handled, HandlerErrors, Retries      atomic.Int64
 	Commits, CommitErrors, Pauses, Resumes, Assigned, Revoked, Lost, DrainTimeouts atomic.Int64
 }
 
@@ -172,10 +172,83 @@ type part struct {
 	trk      *tracker
 	stopping bool
 
-	lastCommitted int64 // guarded by Runtime.commitMu
-	paused        bool  // poll loop only
-	fresh         bool  // poll loop only: not yet resumed
+	lastCommitted atomic.Int64 // written under Runtime.commitMu
+	paused        atomic.Bool  // written by the poll loop only
+	fresh         bool         // poll loop only: not yet resumed
 	stopOnce      sync.Once
+
+	// failure state of the lane that is currently retrying (guarded by mu)
+	failingSince time.Time
+	attempts     int
+	lastErr      string
+}
+
+// attemptInfo is attached to handler contexts.
+type attemptInfo struct {
+	n            int
+	firstFailure time.Time
+}
+
+type attemptKey struct{}
+
+// Attempt returns the 1-based attempt number of the current handler call and
+// the time of the first failed attempt (zero on the first attempt). Handlers
+// use it for DLQ attempt counts and logs.
+func Attempt(ctx context.Context) (int, time.Time) {
+	if a, ok := ctx.Value(attemptKey{}).(attemptInfo); ok {
+		return a.n, a.firstFailure
+	}
+	return 1, time.Time{}
+}
+
+// WithAttempt returns a context carrying attempt information, as the runtime
+// passes it to handlers (for handler tests and custom drivers).
+func WithAttempt(ctx context.Context, n int, firstFailure time.Time) context.Context {
+	return context.WithValue(ctx, attemptKey{}, attemptInfo{n: n, firstFailure: firstFailure})
+}
+
+// PartitionStatus is a point-in-time view of one partition session.
+type PartitionStatus struct {
+	Topic         string     `json:"topic"`
+	Partition     int32      `json:"partition"`
+	Session       uint64     `json:"session"`
+	Pending       int        `json:"pending"`
+	OldestPending string     `json:"oldest_pending_age,omitempty"`
+	Paused        bool       `json:"paused"`
+	Committed     int64      `json:"committed"`
+	Committable   int64      `json:"committable"`
+	FailingSince  *time.Time `json:"failing_since,omitempty"`
+	Attempts      int        `json:"attempts,omitempty"`
+	LastError     string     `json:"last_error,omitempty"`
+}
+
+// Status reports every live partition session (queue depth, oldest queued
+// age, pause state, commit progress and failure state).
+func (rt *Runtime) Status() []PartitionStatus {
+	now := time.Now()
+	out := []PartitionStatus{}
+	for _, p := range rt.liveParts() {
+		p.mu.Lock()
+		st := PartitionStatus{Topic: p.tp.Topic, Partition: p.tp.Partition, Session: p.session, Pending: p.trk.pending(),
+			Paused: p.paused.Load(), Committed: p.lastCommitted.Load(), Committable: p.trk.committable(),
+			Attempts: p.attempts, LastError: p.lastErr}
+		if t, ok := p.trk.oldest(); ok {
+			st.OldestPending = now.Sub(t).Round(time.Millisecond).String()
+		}
+		if !p.failingSince.IsZero() {
+			fs := p.failingSince
+			st.FailingSince = &fs
+		}
+		p.mu.Unlock()
+		out = append(out, st)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Topic != out[j].Topic {
+			return out[i].Topic < out[j].Topic
+		}
+		return out[i].Partition < out[j].Partition
+	})
+	return out
 }
 
 // Assignment returns the partitions with a live session (for tests and status).
@@ -245,13 +318,14 @@ func (rt *Runtime) flowControl(c broker.GroupConsumer) {
 		case p.fresh:
 			// A partition revoked while paused may come back paused (the
 			// Kafka client keeps its paused set); every session starts resumed.
-			p.fresh, p.paused = false, false
+			p.fresh = false
+			p.paused.Store(false)
 			resume = append(resume, p.tp)
-		case !p.paused && n >= rt.cfg.HighWatermark:
-			p.paused = true
+		case !p.paused.Load() && n >= rt.cfg.HighWatermark:
+			p.paused.Store(true)
 			pause = append(pause, p.tp)
-		case p.paused && n <= rt.cfg.LowWatermark:
-			p.paused = false
+		case p.paused.Load() && n <= rt.cfg.LowWatermark:
+			p.paused.Store(false)
 			resume = append(resume, p.tp)
 		}
 	}
@@ -317,8 +391,9 @@ func (p *part) enqueue(recs []*broker.Record, rt *Runtime) bool {
 	if p.stopping {
 		return false
 	}
+	now := time.Now()
 	for _, r := range recs {
-		if !p.trk.add(r.Offset) {
+		if !p.trk.add(r.Offset, now) {
 			rt.Stats.Duplicates.Add(1)
 			continue
 		}
@@ -378,8 +453,10 @@ func (rt *Runtime) lane(p *part, i int) {
 		p.lanes[i] = p.lanes[i][n:]
 		p.mu.Unlock()
 
+		var first time.Time
 		for attempt := 1; len(batch) > 0; attempt++ {
-			handled, err := rt.h.Handle(p.ctx, p.tp, batch)
+			actx := context.WithValue(p.ctx, attemptKey{}, attemptInfo{n: attempt, firstFailure: first})
+			handled, err := rt.h.Handle(actx, p.tp, batch)
 			handled = max(0, min(handled, len(batch)))
 			if handled > 0 {
 				p.mu.Lock()
@@ -391,11 +468,22 @@ func (rt *Runtime) lane(p *part, i int) {
 				batch = batch[handled:]
 			}
 			if len(batch) == 0 {
+				if !first.IsZero() {
+					p.mu.Lock()
+					p.failingSince, p.attempts, p.lastErr = time.Time{}, 0, ""
+					p.mu.Unlock()
+				}
 				break
 			}
 			if err == nil {
 				err = errors.New("handler returned a short count without an error")
 			}
+			if first.IsZero() {
+				first = time.Now()
+			}
+			p.mu.Lock()
+			p.failingSince, p.attempts, p.lastErr = first, attempt, truncate(err.Error(), 300)
+			p.mu.Unlock()
 			rt.Stats.HandlerErrors.Add(1)
 			// Draining means finishing the current attempt, not retrying.
 			if p.isStopping() || p.ctx.Err() != nil {
@@ -431,7 +519,8 @@ func (rt *Runtime) OnAssigned(_ context.Context, a broker.Assignment) {
 		}
 		rt.session++
 		p := &part{tp: tp, session: rt.session, stopC: make(chan struct{}), done: make(chan struct{}),
-			lanes: make([][]*broker.Record, rt.cfg.Lanes), trk: newTracker(), lastCommitted: -1, fresh: true}
+			lanes: make([][]*broker.Record, rt.cfg.Lanes), trk: newTracker(), fresh: true}
+		p.lastCommitted.Store(-1)
 		p.cond = sync.NewCond(&p.mu)
 		parent := rt.hctx
 		if parent == nil {
@@ -546,7 +635,7 @@ func (rt *Runtime) commit(ctx context.Context, ps []*part, final bool) {
 		if !final && p.isStopping() {
 			continue // its revoke path commits it
 		}
-		if next := p.committable(); next > p.lastCommitted {
+		if next := p.committable(); next > p.lastCommitted.Load() {
 			offsets[p.tp] = next
 		}
 	}
@@ -567,9 +656,16 @@ func (rt *Runtime) commit(ctx context.Context, ps []*part, final bool) {
 	rt.Stats.Commits.Add(1)
 	for _, p := range ps {
 		if off, ok := offsets[p.tp]; ok {
-			p.lastCommitted = off
+			p.lastCommitted.Store(off)
 		}
 	}
+}
+
+func truncate(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return s[:n] + "…"
 }
 
 var _ broker.GroupListener = (*Runtime)(nil)

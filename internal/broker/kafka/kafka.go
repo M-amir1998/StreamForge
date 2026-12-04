@@ -65,7 +65,8 @@ func (c Config) common() []kgo.Opt {
 
 // Producer publishes with acks=all.
 type Producer struct {
-	cl *kgo.Client
+	cl       *kgo.Client
+	capacity int64
 }
 
 // NewProducer connects a producer. It does not create topics: auto topic
@@ -91,8 +92,14 @@ func NewProducer(cfg Config) (*Producer, error) {
 	if err != nil {
 		return nil, fmt.Errorf("kafka: producer: %w", err)
 	}
-	return &Producer{cl: cl}, nil
+	return &Producer{cl: cl, capacity: int64(cfg.MaxBufferedRecords)}, nil
 }
+
+// Buffered implements broker.BufferReporter.
+func (p *Producer) Buffered() int64 { return p.cl.BufferedProduceRecords() }
+
+// BufferCapacity implements broker.BufferReporter (0 = franz-go default, unreported).
+func (p *Producer) BufferCapacity() int64 { return p.capacity }
 
 // Ping checks that at least one broker answers.
 func (p *Producer) Ping(ctx context.Context) error { return p.cl.Ping(ctx) }

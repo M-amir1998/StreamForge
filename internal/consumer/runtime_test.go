@@ -54,7 +54,7 @@ func produce(t *testing.T, b *memory.Broker, from, n, keys int) {
 type recorder struct {
 	mu      sync.Mutex
 	handled map[broker.TopicPartition]map[int64]int
-	keyLast map[string]int64 // per (partition,key) last handled offset
+	keyLast map[string]int64                      // per (partition,key) last handled offset
 	active  map[broker.TopicPartition]map[int]int // member -> in-flight handles
 	overlap atomic.Bool
 	reorder atomic.Bool

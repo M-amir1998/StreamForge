@@ -12,8 +12,9 @@ Last updated: 2026-12-04. This file is the recovery point for resumed sessions: 
 | 3 | Native pipeline + deterministic broker | done, pushed | 79fad53 |
 | 4 | REST + gRPC ingress, auth, rate limits | done, pushed | 028d466 |
 | 5 | Kafka transport (franz-go, KRaft compose, integration tests) | done, pushed | a0ed128 |
-| 6 | Consumer runtime: ownership, contiguous commits, rebalance, `serve processor` | done | `feat(consumer): enforce partition ownership and safe offset commits` |
-| 7–18 | see docs/development/IMPLEMENTATION_PLAN.md | planned | — |
+| 6 | Consumer runtime: ownership, contiguous commits, rebalance, `serve processor` | done, pushed | 67f495c |
+| 7 | Backpressure, fail-closed retries, DLQ fallback, crash/overload tests | done | `feat(reliability): add backpressure and durable dead-letter handling` |
+| 8–18 | see docs/development/IMPLEMENTATION_PLAN.md | planned | — |
 
 Each pushed SHA was verified with `git ls-remote origin main` after the push.
 
@@ -136,6 +137,23 @@ studies), consumer runtime with bounded queues and pause/resume under load (M6/M
 | real Kafka end to end: `serve ingest` → `sf.raw.v1` → `serve processor` → `sf.normalized.v1` (20 events, key and lineage checked) | pass |
 | all integration tests under `-race` inside the compose network, 3 consecutive runs | pass |
 | bug found by the race run: `EnsureTopics` returned before a created topic was visible (KRaft creates asynchronously) | fixed: waits for metadata with a leader per partition |
+
+## Validation evidence (milestone 7)
+
+All rows are synthetic in-process runs on the memory broker (`internal/e2e`, `internal/processor`,
+`internal/ingress`). They are behavioral tests, not benchmarks.
+
+| Check | Result |
+|-------|--------|
+| ingest producer-buffer backpressure: reject at 90 % of capacity with Retry-After, before rate limiting; accept again after drain | pass |
+| permanent effect rejection (too large) → dead letter `output_rejected`; oversized dead letter → republished without original | pass |
+| DLQ unavailable → batch prefix only, failed record not handled (fail closed); recovery completes it | pass |
+| dead letters carry runtime attempt count and first-failure time | pass |
+| crash before effect / after effect before commit / after commit, then takeover: nothing lost; duplicate only after-effect-before-commit | pass |
+| overload: 8 clients vs 20k/s tenant limit and a slow sink: 16,000 accepted, ~6,000 requests rejected with Retry-After, max pending/partition 249 ≤ bound 250, broker lag ≈ 10,300, drained in ≈ 2.5 s, accepted = processed exactly | pass |
+| DLQ outage: commit never passes the failing record, retry rate bounded (no hot loop), `/status` shows `failing_since`, exactly one dead letter per bad record after recovery | pass |
+| shutdown with all partitions paused and a stalled sink: bounded by drain timeout, no goroutine leak | pass |
+| race: `internal/e2e`, `consumer`, `processor`, `ingress`, 5 consecutive runs | pass |
 
 ## Blockers / notes
 

@@ -72,6 +72,14 @@ type Producer interface {
 	Close()
 }
 
+// BufferReporter is implemented by producers with a bounded client-side
+// buffer, so admission can reject explicitly before the buffer is full
+// instead of letting requests wait for their publish deadline.
+type BufferReporter interface {
+	Buffered() int64
+	BufferCapacity() int64
+}
+
 // Assignment maps topics to partitions.
 type Assignment map[string][]int32
 

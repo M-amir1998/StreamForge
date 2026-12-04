@@ -33,6 +33,7 @@ It is not a Kafka clone and not a Flink replacement.
 | Ingestion gateway: REST + gRPC, bearer-token auth with scopes, tenant from principal, per-tenant/global rate limits, bounded bodies/batches/in-flight work, explicit accepted/rejected/unknown outcomes ([ingestion](docs/architecture/ingestion.md), [OpenAPI](api/openapi/streamforge.v1.yaml)) | implemented, integration tested against Kafka 4.4 |
 | Sample producer clients (`streamforge send`): retry with jitter, stable IDs | implemented |
 | Consumer runtime: partition sessions, key-ordered lanes, contiguous-prefix commits, pause/resume watermarks, drain-and-commit on revoke and shutdown ([consumer runtime](docs/architecture/consumer-runtime.md)); `serve processor` | implemented, unit + race + Kafka integration tested |
+| Reliability: producer-buffer admission backpressure, fail-closed in-place retries, dead-letter fallback for refused effects, crash-point and overload tests ([reliability](docs/architecture/reliability.md)) | implemented, synthetic in-process tested |
 | Kafka transport (franz-go): acks=all idempotent producer, murmur2 key placement verified against the real broker, cooperative consumer groups with manual commits, topic provisioning with bounded retention ([local stack](docs/development/local-stack.md)) | implemented, integration tested against Kafka 4.4 KRaft |
 
 Everything else in the [implementation plan](docs/development/IMPLEMENTATION_PLAN.md) is planned.
