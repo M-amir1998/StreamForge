@@ -86,13 +86,14 @@ func (a Assignment) TopicPartitions() []TopicPartition {
 	return out
 }
 
-// GroupListener receives partition ownership changes. In the memory broker
-// callbacks run on the goroutine that calls Poll; in the Kafka adapter they run
-// on the client's group-management goroutine and may run concurrently with
-// Poll. Both guarantee that once OnRevoked returns, later Polls return no
-// records of the revoked partitions, and that commits made inside OnRevoked
-// are valid. Callers must therefore drop already-polled work for revoked
-// partitions themselves.
+// GroupListener receives partition ownership changes. Both implementations
+// run callbacks only while the member is inside Poll or Close (the memory
+// broker on the calling goroutine, the Kafka adapter on franz-go's group
+// goroutine with rebalances gated on polls). Records returned by a Poll are
+// therefore owned until the next Poll/Close call, and the caller can dispatch
+// and commit them without racing a revocation. Commits made inside OnRevoked
+// are valid; after it returns, Polls return no records of the revoked
+// partitions.
 type GroupListener interface {
 	// OnAssigned is called when partitions are newly owned.
 	OnAssigned(ctx context.Context, a Assignment)
@@ -110,8 +111,9 @@ type Fetch struct {
 }
 
 // GroupConsumer is a consumer-group member with manual offset commits.
-// It is not safe for concurrent use except Commit, which may be called from
-// other goroutines (the Kafka adapter serializes internally).
+// It is not safe for concurrent use except Commit, which may also be called
+// from listener callbacks. Poll must be called regularly: pending rebalances
+// proceed only inside Poll or Close.
 type GroupConsumer interface {
 	// Poll waits for records from owned, unpaused partitions, or until ctx is done.
 	Poll(ctx context.Context, max int) (Fetch, error)

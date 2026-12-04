@@ -1,0 +1,31 @@
+{
+  "log_level": "info",
+  "admin_addr": "127.0.0.1:9182",
+  "broker": {
+    "kind": "kafka",
+    "brokers": [
+      "127.0.0.1:9092"
+    ],
+    "client_id": "streamforge-processor",
+    "partitions": 4,
+    "produce_timeout": "5s",
+    "max_buffered_records": 10000,
+    "session_timeout": "15s",
+    "rebalance_timeout": "45s"
+  },
+  "consumer": {
+    "group": "sf-processor",
+    "max_poll": 500,
+    "lanes": 4,
+    "max_batch": 100,
+    "high_watermark": 2000,
+    "low_watermark": 1000,
+    "commit_interval": "1s",
+    "drain_timeout": "10s"
+  },
+  "pipeline": {
+    "version": "v1"
+  },
+  "max_future_skew": "5m",
+  "max_past_age": "720h"
+}

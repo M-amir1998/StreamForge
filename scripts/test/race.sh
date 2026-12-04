@@ -8,11 +8,10 @@ cd "$(dirname "$0")/../.."
 IMAGE="${SF_GO_IMAGE:-golang:1.27.4-bookworm}"
 PKGS="${*:-./...}"
 SRC="$(pwd -W 2>/dev/null || pwd)"
-MSYS_NO_PATHCONV=1 docker run --rm \
-  --name "streamforge-race-$$" \
-  --memory 3g --cpus 4 \
-  -v "$SRC:/src" -w /src \
-  -v streamforge-gomod:/go/pkg/mod \
-  -v streamforge-gocache:/root/.cache/go-build \
-  -e GOTOOLCHAIN=local -e GOFLAGS=-mod=readonly -e CGO_ENABLED=1 \
-  "$IMAGE" go test -race -count=1 $PKGS
+# Optional: SF_RACE_COUNT (default 1), SF_RACE_TAGS (e.g. integration),
+# SF_RACE_NETWORK + SF_RACE_KAFKA (join a compose network to reach a broker).
+EXTRA=()
+if [[ -n "${SF_RACE_NETWORK:-}" ]]; then
+  EXTRA+=(--network "$SF_RACE_NETWORK" -e "SF_KAFKA_BROKERS=${SF_RACE_KAFKA:-kafka:19093}")
+fi
+MSYS_NO_PATHCONV=1 docker run --rm   --name "streamforge-race-$$"   --memory 3g --cpus 4   -v "$SRC:/src" -w /src   -v streamforge-gomod:/go/pkg/mod   -v streamforge-gocache:/root/.cache/go-build   -e GOTOOLCHAIN=local -e GOFLAGS=-mod=readonly -e CGO_ENABLED=1   "${EXTRA[@]}"   "$IMAGE" go test -race -count="${SF_RACE_COUNT:-1}" -tags "${SF_RACE_TAGS:-}" -timeout 15m $PKGS

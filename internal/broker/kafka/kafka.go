@@ -173,11 +173,16 @@ type Consumer struct {
 	gen   int64 // incremented on every assignment change (diagnostics)
 }
 
-// NewConsumer joins group and subscribes to topicNames. Listener callbacks run
-// on franz-go's group-management goroutine and MAY run concurrently with Poll;
-// once OnRevoked returns, Poll no longer returns records of the revoked
-// partitions (records already returned by an earlier Poll may still be in the
-// caller's hands, so the caller must drop work for revoked partitions).
+// NewConsumer joins group and subscribes to topicNames.
+//
+// The client uses BlockRebalanceOnPoll: records returned by Poll keep
+// rebalances blocked until the next Poll or Close call, and polls wait while a
+// rebalance callback runs. Listener callbacks therefore run on franz-go's
+// group goroutine but only while the caller is inside Poll or Close — never
+// between a Poll's return and the next call — which matches the memory broker
+// and lets the caller dispatch and commit polled records without racing a
+// revocation. The caller must call Poll regularly (well within the rebalance
+// timeout) so pending rebalances are not starved.
 func NewConsumer(cfg Config, group string, topicNames []string, l broker.GroupListener) (*Consumer, error) {
 	if len(cfg.Brokers) == 0 {
 		return nil, errors.New("kafka: no brokers configured")
@@ -194,6 +199,7 @@ func NewConsumer(cfg Config, group string, topicNames []string, l broker.GroupLi
 		kgo.ConsumerGroup(group),
 		kgo.ConsumeTopics(topicNames...),
 		kgo.DisableAutoCommit(),
+		kgo.BlockRebalanceOnPoll(),
 		kgo.Balancers(kgo.CooperativeStickyBalancer()),
 		kgo.ConsumeResetOffset(reset),
 		kgo.OnPartitionsAssigned(func(ctx context.Context, _ *kgo.Client, m map[string][]int32) {
@@ -267,6 +273,9 @@ func (c *Consumer) Owns(tp broker.TopicPartition) bool {
 
 // Poll returns up to max records from owned, unpaused partitions.
 func (c *Consumer) Poll(ctx context.Context, maxRecords int) (broker.Fetch, error) {
+	// The previous poll's records have been dispatched by now: let any
+	// pending rebalance proceed (it runs while PollRecords waits).
+	c.cl.AllowRebalance()
 	fs := c.cl.PollRecords(ctx, maxRecords)
 	if fs.IsClientClosed() {
 		return broker.Fetch{}, broker.ErrClosed
@@ -360,6 +369,7 @@ func toMap(tps []broker.TopicPartition) map[string][]int32 {
 // Close leaves the group (running OnRevoked for owned partitions so the
 // listener can commit) and closes the client.
 func (c *Consumer) Close(ctx context.Context) error {
+	c.cl.AllowRebalance() // leaving runs OnRevoked, which waits for released polls
 	err := c.cl.LeaveGroupContext(ctx)
 	c.cl.Close()
 	if err != nil && !errors.Is(err, kgo.ErrClientClosed) {

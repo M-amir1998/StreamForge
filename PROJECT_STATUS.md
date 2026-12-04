@@ -11,8 +11,9 @@ Last updated: 2026-12-04. This file is the recovery point for resumed sessions: 
 | 2 | Event contracts | done, pushed | c2ac9ca |
 | 3 | Native pipeline + deterministic broker | done, pushed | 79fad53 |
 | 4 | REST + gRPC ingress, auth, rate limits | done, pushed | 028d466 |
-| 5 | Kafka transport (franz-go, KRaft compose, integration tests) | done | `feat(broker): integrate Kafka-compatible event transport` |
-| 6–18 | see docs/development/IMPLEMENTATION_PLAN.md | planned | — |
+| 5 | Kafka transport (franz-go, KRaft compose, integration tests) | done, pushed | a0ed128 |
+| 6 | Consumer runtime: ownership, contiguous commits, rebalance, `serve processor` | done | `feat(consumer): enforce partition ownership and safe offset commits` |
+| 7–18 | see docs/development/IMPLEMENTATION_PLAN.md | planned | — |
 
 Each pushed SHA was verified with `git ls-remote origin main` after the push.
 
@@ -51,6 +52,7 @@ could continue; the user may veto it:
 |------|-----------|
 | M4/M5 idle baseline | 28.47 GB |
 | after M5 integration run (stack removed with its volume) | 29.83 GB |
+| after M6 integration and race runs (stack removed) | 29.00 GB |
 
 ## Validation evidence (milestone 1)
 
@@ -110,10 +112,30 @@ Real broker: `apache/kafka:4.4.0`, single KRaft node in compose project `streamf
 | second member joins: cooperative rebalance revokes exactly the moved partitions from member 1, commit inside `OnRevoked` succeeds | pass |
 | `serve ingest` against Kafka: topics provisioned with spec configs, 202 means the event is in `sf.raw.v1` with the token's tenant | pass |
 | full unit suite + `scripts/check.sh` | pass |
-| race tests (`scripts/test/race.sh`) | pass |
+| race tests (`scripts/test/race.sh`) for the unit suite | pass (for the Kafka package this covered only its unit tests; the real-broker tests ran under `-race` in milestone 6, see below) |
 
 Not yet covered (later milestones): broker restart / leader loss during produce (M15 failure
 studies), consumer runtime with bounded queues and pause/resume under load (M6/M7).
+
+## Validation evidence (milestone 6)
+
+| Check | Result |
+|-------|--------|
+| tracker: gaps, duplicates, out-of-order completion; random-order property (50 rounds × ~3000 offsets) | pass |
+| runtime on memory broker: key order across 4 lanes, every record handled exactly once without failures | pass |
+| commit safety: a wrapper verifies at **every** commit that all lower offsets were handled | pass (all runtime tests) |
+| handler failures: retries with backoff, commit point held at the failing offset | pass |
+| backpressure: dispatched ≤ high watermark + max poll while the handler is blocked; pause then resume | pass |
+| two members, join + leave under load: no partition handled by two members at once, all 4500 records handled | pass |
+| shutdown with a stuck handler: drain timeout, handler cancelled, only the completed prefix (5) committed | pass |
+| lost session (expired membership): no commit, rejoin, work redone, final commit at log end | pass |
+| scripted consumer: revoke + reassign inside one poll keeps the new session's records, resume per session, monotonic commits | pass |
+| consumer tests under `-race`, 20 consecutive runs | pass |
+| real Kafka: two runtimes rebalance under load (6 partitions, 4500 records): no overlap, committed = end, `NotOwned` = 0 | pass |
+| real Kafka: pause → revoke → reassign resumes the partition | pass; **mutation check**: removing the new-session `Resume` makes it time out |
+| real Kafka end to end: `serve ingest` → `sf.raw.v1` → `serve processor` → `sf.normalized.v1` (20 events, key and lineage checked) | pass |
+| all integration tests under `-race` inside the compose network, 3 consecutive runs | pass |
+| bug found by the race run: `EnsureTopics` returned before a created topic was visible (KRaft creates asynchronously) | fixed: waits for metadata with a leader per partition |
 
 ## Blockers / notes
 

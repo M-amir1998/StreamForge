@@ -32,6 +32,7 @@ It is not a Kafka clone and not a Flink replacement.
 
 | Ingestion gateway: REST + gRPC, bearer-token auth with scopes, tenant from principal, per-tenant/global rate limits, bounded bodies/batches/in-flight work, explicit accepted/rejected/unknown outcomes ([ingestion](docs/architecture/ingestion.md), [OpenAPI](api/openapi/streamforge.v1.yaml)) | implemented, integration tested against Kafka 4.4 |
 | Sample producer clients (`streamforge send`): retry with jitter, stable IDs | implemented |
+| Consumer runtime: partition sessions, key-ordered lanes, contiguous-prefix commits, pause/resume watermarks, drain-and-commit on revoke and shutdown ([consumer runtime](docs/architecture/consumer-runtime.md)); `serve processor` | implemented, unit + race + Kafka integration tested |
 | Kafka transport (franz-go): acks=all idempotent producer, murmur2 key placement verified against the real broker, cooperative consumer groups with manual commits, topic provisioning with bounded retention ([local stack](docs/development/local-stack.md)) | implemented, integration tested against Kafka 4.4 KRaft |
 
 Everything else in the [implementation plan](docs/development/IMPLEMENTATION_PLAN.md) is planned.
@@ -58,6 +59,7 @@ Race detector: `scripts/test/race.sh` (runs inside `golang:1.27.4-bookworm`; cgo
 docker compose --profile core up -d          # Kafka 4.4 KRaft on 127.0.0.1:9092 (1 GiB limit)
 streamforge auth gen-token -tenant tenant-a -scopes ingest   # follow the printed instructions
 SF_TOKENS_FILE=tmp/tokens.json go run ./cmd/streamforge serve ingest
+go run ./cmd/streamforge serve processor -config configs/local/processor.json   # raw → normalized/DLQ
 scripts/test/integration.sh                  # isolated stack on :19092, tests, then removed
 docker compose --profile core down -v        # deletes only this project's volumes
 ```

@@ -10,7 +10,9 @@
     "client_id": "streamforge-ingest",
     "partitions": 4,
     "produce_timeout": "5s",
-    "max_buffered_records": 10000
+    "max_buffered_records": 10000,
+    "session_timeout": "15s",
+    "rebalance_timeout": "45s"
   },
   "max_batch_events": 500,
   "max_batch_bytes": 4194304,

@@ -21,6 +21,12 @@ All notable changes are recorded here. The project has not made a release yet.
   fencing), kadm topic provisioning with retention/segment configs and no repartitioning, lag.
 - `compose.yaml` with a loopback-only, memory-limited Kafka 4.4.0 KRaft node; `scripts/test/integration.sh`
   runs real-broker tests in an isolated compose project and removes its volume afterwards.
+- Consumer runtime (`internal/consumer`): per-assignment partition sessions, key-hashed lanes, contiguous-prefix
+  offset tracker, serialized monotonic commits, watermark pause/resume (resume on every new session), bounded
+  drain-and-commit on revoke and shutdown, lost-session abandonment; `serve processor` service and
+  `configs/local/processor.json`.
+- Kafka adapter uses `BlockRebalanceOnPoll` so callbacks never interleave with dispatch; topic provisioning waits
+  until created topics are visible.
 - Local quality gate scripts, containerized race tests, fuzz smoke runner, Jenkinsfile.
 
 ### Security

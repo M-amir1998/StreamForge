@@ -78,7 +78,8 @@ func kafkaConfig(cfg config.Broker, log *slog.Logger) kafka.Config {
 	return kafka.Config{
 		Brokers: cfg.Brokers, ClientID: cfg.ClientID,
 		ProduceTimeout: cfg.ProduceTimeout.Duration, MaxBufferedRecords: cfg.MaxBufferedRecords,
-		Logger: log,
+		SessionTimeout: cfg.SessionTimeout.Duration, RebalanceTimeout: cfg.RebalanceTimeout.Duration,
+		FetchMaxWait: 250 * time.Millisecond, Logger: log,
 	}
 }
 

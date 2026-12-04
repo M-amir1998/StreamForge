@@ -1,10 +1,12 @@
 # Next steps
 
-1. Milestone 6: consumer runtime over `broker.GroupConsumer` — bounded per-partition queues, worker
-   pool, pause/resume on a full queue, contiguous-prefix commit tracking, revocation-safe dispatch
-   (records polled before a revoke are dropped and refetched from the committed offset), drain with a
-   bound in `OnRevoked`, graceful shutdown; `serve processor` with the Kafka transport; tests on the
-   memory broker (deterministic) and real Kafka (integration tag).
+1. Milestone 7: backpressure and reliability. Covers:
+   - handler error classification (retryable vs terminal) in the processor;
+   - DLQ records with attempt counts;
+   - bounded retry budgets before DLQ for terminal-classified infrastructure errors;
+   - ingest-side backpressure when the producer buffer is full (429 with Retry-After);
+   - consumer lag exposure on the admin endpoint;
+   - failure tests with the memory broker's fault injection: produce errors, lost acks, commit errors.
 
 Resume commands:
 

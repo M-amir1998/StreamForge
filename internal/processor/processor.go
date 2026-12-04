@@ -154,3 +154,11 @@ func (p *Processor) effect(in *broker.Record, o pipeline.Outcome) (*broker.Recor
 		return nil, fmt.Errorf("unexpected disposition %s", o.Disposition)
 	}
 }
+
+// Handle adapts the processor to the consumer runtime's Handler interface.
+// It is safe for concurrent use by several lanes (the pipeline is immutable,
+// stats are atomic and the producer is concurrency-safe).
+func (p *Processor) Handle(ctx context.Context, _ broker.TopicPartition, recs []*broker.Record) (int, error) {
+	res, err := p.HandleBatch(ctx, recs)
+	return res.Handled, err
+}

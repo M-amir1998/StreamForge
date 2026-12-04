@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"time"
 
 	"github.com/twmb/franz-go/pkg/kadm"
 	"github.com/twmb/franz-go/pkg/kerr"
@@ -60,8 +61,11 @@ func TopicConfigs(s topics.Spec) map[string]*string {
 var ErrPartitionMismatch = errors.New("kafka: existing topic partition count differs from spec")
 
 // EnsureTopics creates missing topics with their configs. Existing topics are
-// left untouched apart from a partition-count check.
+// left untouched apart from a partition-count check. Topic creation is
+// asynchronous in KRaft: it returns only once every created topic is visible
+// in metadata with a leader for each partition (bounded by ctx).
 func (a *Admin) EnsureTopics(ctx context.Context, specs []topics.Spec) error {
+	var created []topics.Spec
 	for _, s := range specs {
 		if err := s.Validate(); err != nil {
 			return err
@@ -73,6 +77,7 @@ func (a *Admin) EnsureTopics(ctx context.Context, specs []topics.Spec) error {
 		r := resp[s.Name]
 		switch {
 		case r.Err == nil:
+			created = append(created, s)
 			continue
 		case errors.Is(r.Err, kerr.TopicAlreadyExists):
 			td, err := a.adm.ListTopics(ctx, s.Name)
@@ -90,7 +95,38 @@ func (a *Admin) EnsureTopics(ctx context.Context, specs []topics.Spec) error {
 			return fmt.Errorf("kafka: create topic %s: %w (%s)", s.Name, r.Err, r.ErrMessage)
 		}
 	}
+	for _, s := range created {
+		if err := a.waitReady(ctx, s); err != nil {
+			return err
+		}
+	}
 	return nil
+}
+
+func (a *Admin) waitReady(ctx context.Context, s topics.Spec) error {
+	t := time.NewTicker(50 * time.Millisecond)
+	defer t.Stop()
+	for {
+		td, err := a.adm.ListTopics(ctx, s.Name)
+		if err == nil {
+			if d, ok := td[s.Name]; ok && d.Err == nil && int32(len(d.Partitions)) == s.Partitions { //nolint:gosec // bounded
+				ready := true
+				for _, p := range d.Partitions {
+					if p.Err != nil || p.Leader < 0 {
+						ready = false
+					}
+				}
+				if ready {
+					return nil
+				}
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("kafka: topic %s not ready: %w", s.Name, ctx.Err())
+		case <-t.C:
+		}
+	}
 }
 
 // DescribeConfigs returns the explicitly-set (non-default) config values of a topic.

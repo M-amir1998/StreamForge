@@ -1,0 +1,575 @@
+// Package consumer is StreamForge's partition-aware consumer runtime.
+//
+// Guarantees:
+//   - Ownership: work is dispatched only for partitions the member owns. Each
+//     assignment starts a new partition session with its own workers and
+//     offset tracker; revocation ends it.
+//   - Safe commits: an offset is committed only after every record before it
+//     in the session was durably handled (contiguous prefix), even though
+//     lanes complete out of order. Commits are serialized and monotonic.
+//   - Ordering: within a partition, records with the same key are handled in
+//     offset order (lanes are chosen by key hash). With Lanes=1 the whole
+//     partition is handled in order.
+//   - Bounded memory: when a partition's pending records reach the high
+//     watermark its fetching is paused (never blocking the poll loop and never
+//     dropping records); it resumes at the low watermark. The bound per
+//     partition is HighWatermark + MaxPoll records.
+//   - Rebalance: OnRevoked stops dispatch, lets in-flight handler attempts
+//     finish within DrainTimeout, then commits the completed prefix while the
+//     partition is still owned. Work after that point is redone by the next
+//     owner (at-least-once; downstream effects are idempotent).
+//   - Shutdown: the same drain-and-commit runs for all partitions before the
+//     member leaves the group.
+package consumer
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"hash/fnv"
+	"log/slog"
+	"math/rand/v2"
+	"sort"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/M-amir1998/StreamForge/internal/broker"
+	"github.com/M-amir1998/StreamForge/internal/retry"
+)
+
+// Handler processes records of one partition. recs are in offset order and
+// all belong to tp (and to one lane). It returns how many records, from the
+// start, were durably handled; the rest are retried with backoff.
+type Handler interface {
+	Handle(ctx context.Context, tp broker.TopicPartition, recs []*broker.Record) (int, error)
+}
+
+// HandlerFunc adapts a function to Handler.
+type HandlerFunc func(ctx context.Context, tp broker.TopicPartition, recs []*broker.Record) (int, error)
+
+// Handle implements Handler.
+func (f HandlerFunc) Handle(ctx context.Context, tp broker.TopicPartition, recs []*broker.Record) (int, error) {
+	return f(ctx, tp, recs)
+}
+
+// Config bounds the runtime.
+type Config struct {
+	MaxPoll        int           // records per Poll (default 500)
+	PollWait       time.Duration // max time inside one Poll (default 250ms)
+	Lanes          int           // concurrent lanes per partition (default 1)
+	MaxBatch       int           // records per Handle call (default 100)
+	HighWatermark  int           // pending records per partition that pause fetching (default 2000)
+	LowWatermark   int           // resume at or below (default HighWatermark/2)
+	CommitInterval time.Duration // periodic commit interval (default 1s)
+	DrainTimeout   time.Duration // bound for in-flight work on revoke/shutdown (default 10s)
+	CommitTimeout  time.Duration // bound for one commit (default 10s)
+	// Retry shapes the backoff between handler attempts. Attempts are not
+	// limited: a partition keeps retrying (and stays paused once full) until
+	// the handler succeeds or the partition is revoked. Poison records must be
+	// turned into DLQ effects by the handler, not by giving up here.
+	Retry  retry.Policy
+	Logger *slog.Logger
+}
+
+func (c Config) withDefaults() Config {
+	if c.MaxPoll <= 0 {
+		c.MaxPoll = 500
+	}
+	if c.PollWait <= 0 {
+		c.PollWait = 250 * time.Millisecond
+	}
+	if c.Lanes <= 0 {
+		c.Lanes = 1
+	}
+	if c.MaxBatch <= 0 {
+		c.MaxBatch = 100
+	}
+	if c.HighWatermark <= 0 {
+		c.HighWatermark = 2000
+	}
+	if c.LowWatermark <= 0 || c.LowWatermark >= c.HighWatermark {
+		c.LowWatermark = c.HighWatermark / 2
+	}
+	if c.CommitInterval <= 0 {
+		c.CommitInterval = time.Second
+	}
+	if c.DrainTimeout <= 0 {
+		c.DrainTimeout = 10 * time.Second
+	}
+	if c.CommitTimeout <= 0 {
+		c.CommitTimeout = 10 * time.Second
+	}
+	if c.Logger == nil {
+		c.Logger = slog.New(slog.DiscardHandler)
+	}
+	return c
+}
+
+// Validate checks the configuration against the group's rebalance timeout
+// (pass 0 when unknown): draining plus the final commit must fit inside it,
+// or the member is evicted while still draining.
+func (c Config) Validate(rebalanceTimeout time.Duration) error {
+	c = c.withDefaults()
+	if c.Lanes > 64 || c.MaxBatch > 10000 || c.MaxPoll > 100000 {
+		return errors.New("consumer: lanes/max_batch/max_poll out of range")
+	}
+	if rebalanceTimeout > 0 && c.DrainTimeout+c.CommitTimeout >= rebalanceTimeout {
+		return fmt.Errorf("consumer: drain_timeout+commit_timeout (%s) must be below the rebalance timeout (%s)",
+			c.DrainTimeout+c.CommitTimeout, rebalanceTimeout)
+	}
+	return nil
+}
+
+// Stats are cumulative counters.
+type Stats struct {
+	Polled, Dispatched, Duplicates, NotOwned, Handled, HandlerErrors, Retries atomic.Int64
+	Commits, CommitErrors, Pauses, Resumes, Assigned, Revoked, Lost, DrainTimeouts atomic.Int64
+}
+
+// Factory joins the group with the runtime as listener.
+type Factory func(l broker.GroupListener) (broker.GroupConsumer, error)
+
+// Runtime runs one consumer-group member.
+type Runtime struct {
+	cfg     Config
+	h       Handler
+	factory Factory
+	log     *slog.Logger
+
+	consumer atomic.Pointer[consumerBox]
+	hctx     context.Context // parent of partition contexts; outlives Run's ctx until drained
+
+	mu      sync.Mutex
+	parts   map[broker.TopicPartition]*part
+	session uint64
+
+	commitMu sync.Mutex // serializes commit computation + call + bookkeeping
+
+	Stats Stats
+}
+
+type consumerBox struct{ c broker.GroupConsumer }
+
+// New returns a runtime. Call Run to join the group.
+func New(cfg Config, h Handler, f Factory) *Runtime {
+	cfg = cfg.withDefaults()
+	return &Runtime{cfg: cfg, h: h, factory: f, log: cfg.Logger, parts: map[broker.TopicPartition]*part{}}
+}
+
+// part is one partition session.
+type part struct {
+	tp      broker.TopicPartition
+	session uint64
+	ctx     context.Context
+	cancel  context.CancelFunc
+	stopC   chan struct{}
+	done    chan struct{}
+
+	mu       sync.Mutex
+	cond     *sync.Cond
+	lanes    [][]*broker.Record
+	trk      *tracker
+	stopping bool
+
+	lastCommitted int64 // guarded by Runtime.commitMu
+	paused        bool  // poll loop only
+	fresh         bool  // poll loop only: not yet resumed
+	stopOnce      sync.Once
+}
+
+// Assignment returns the partitions with a live session (for tests and status).
+func (rt *Runtime) Assignment() []broker.TopicPartition {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	out := make([]broker.TopicPartition, 0, len(rt.parts))
+	for tp := range rt.parts {
+		out = append(out, tp)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Topic != out[j].Topic {
+			return out[i].Topic < out[j].Topic
+		}
+		return out[i].Partition < out[j].Partition
+	})
+	return out
+}
+
+// Run joins the group and processes records until ctx is done or the consumer
+// fails. On return all partitions were drained, committed and released.
+func (rt *Runtime) Run(ctx context.Context) error {
+	hctx, hcancel := context.WithCancel(context.WithoutCancel(ctx))
+	defer hcancel()
+	rt.hctx = hctx
+	c, err := rt.factory(rt)
+	if err != nil {
+		return err
+	}
+	rt.consumer.Store(&consumerBox{c})
+	var runErr error
+	lastCommit := time.Now()
+	for ctx.Err() == nil {
+		rt.flowControl(c)
+		pctx, cancel := context.WithTimeout(ctx, rt.cfg.PollWait)
+		f, err := c.Poll(pctx, rt.cfg.MaxPoll)
+		cancel()
+		if err != nil && ctx.Err() == nil && !errors.Is(err, context.DeadlineExceeded) {
+			if errors.Is(err, broker.ErrClosed) {
+				runErr = err
+				break
+			}
+			rt.log.Warn("poll error", "err", err)
+		}
+		rt.dispatch(f.Records)
+		if time.Since(lastCommit) >= rt.cfg.CommitInterval {
+			rt.commit(ctx, rt.liveParts(), false)
+			lastCommit = time.Now()
+		}
+	}
+	// Shutdown: drain and commit everything while still a member, then leave.
+	sctx, scancel := context.WithTimeout(context.WithoutCancel(ctx), rt.cfg.DrainTimeout+rt.cfg.CommitTimeout+5*time.Second)
+	defer scancel()
+	rt.release(sctx, rt.detachAll(), true)
+	if err := c.Close(sctx); err != nil && runErr == nil {
+		runErr = err
+	}
+	return runErr
+}
+
+// flowControl pauses full partitions and resumes drained or new ones.
+func (rt *Runtime) flowControl(c broker.GroupConsumer) {
+	var pause, resume []broker.TopicPartition
+	for _, p := range rt.liveParts() {
+		n := p.pendingCount()
+		switch {
+		case p.fresh:
+			// A partition revoked while paused may come back paused (the
+			// Kafka client keeps its paused set); every session starts resumed.
+			p.fresh, p.paused = false, false
+			resume = append(resume, p.tp)
+		case !p.paused && n >= rt.cfg.HighWatermark:
+			p.paused = true
+			pause = append(pause, p.tp)
+		case p.paused && n <= rt.cfg.LowWatermark:
+			p.paused = false
+			resume = append(resume, p.tp)
+		}
+	}
+	if len(pause) > 0 {
+		c.Pause(pause...)
+		rt.Stats.Pauses.Add(int64(len(pause)))
+	}
+	if len(resume) > 0 {
+		c.Resume(resume...)
+		rt.Stats.Resumes.Add(int64(len(resume)))
+	}
+}
+
+func (rt *Runtime) liveParts() []*part {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	out := make([]*part, 0, len(rt.parts))
+	for _, p := range rt.parts {
+		out = append(out, p)
+	}
+	return out
+}
+
+// dispatch hands polled records to their partition sessions. Records of an
+// owned partition are never dropped (there is no seek: a dropped record would
+// be skipped for good once a later offset is committed).
+func (rt *Runtime) dispatch(recs []*broker.Record) {
+	if len(recs) == 0 {
+		return
+	}
+	rt.Stats.Polled.Add(int64(len(recs)))
+	for i := 0; i < len(recs); {
+		tp := broker.TopicPartition{Topic: recs[i].Topic, Partition: recs[i].Partition}
+		j := i
+		for j < len(recs) && recs[j].Topic == tp.Topic && recs[j].Partition == tp.Partition {
+			j++
+		}
+		rt.mu.Lock()
+		p := rt.parts[tp]
+		rt.mu.Unlock()
+		if p == nil || !p.enqueue(recs[i:j], rt) {
+			// Not owned: impossible with either broker's callback guarantees;
+			// counted so a violation is visible rather than silent.
+			rt.Stats.NotOwned.Add(int64(j - i))
+			rt.log.Error("records for a partition without a live session", "partition", tp.String(), "records", j-i)
+		}
+		i = j
+	}
+}
+
+func laneOf(key []byte, lanes int) int {
+	if lanes == 1 {
+		return 0
+	}
+	h := fnv.New32a()
+	_, _ = h.Write(key)
+	return int(h.Sum32() % uint32(lanes)) //nolint:gosec // lanes <= 64
+}
+
+func (p *part) enqueue(recs []*broker.Record, rt *Runtime) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.stopping {
+		return false
+	}
+	for _, r := range recs {
+		if !p.trk.add(r.Offset) {
+			rt.Stats.Duplicates.Add(1)
+			continue
+		}
+		l := laneOf(r.Key, len(p.lanes))
+		p.lanes[l] = append(p.lanes[l], r)
+		rt.Stats.Dispatched.Add(1)
+	}
+	p.cond.Broadcast()
+	return true
+}
+
+func (p *part) pendingCount() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.trk.pending()
+}
+
+func (p *part) committable() int64 {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.trk.committable()
+}
+
+// stop ends dispatch and wakes idle or backing-off lanes. Idempotent.
+func (p *part) stop() {
+	p.stopOnce.Do(func() {
+		p.mu.Lock()
+		p.stopping = true
+		p.cond.Broadcast()
+		p.mu.Unlock()
+		close(p.stopC)
+	})
+}
+
+func (p *part) isStopping() bool {
+	select {
+	case <-p.stopC:
+		return true
+	default:
+		return false
+	}
+}
+
+// lane handles one lane of a partition session.
+func (rt *Runtime) lane(p *part, i int) {
+	for {
+		p.mu.Lock()
+		for len(p.lanes[i]) == 0 && !p.stopping {
+			p.cond.Wait()
+		}
+		if p.stopping {
+			p.mu.Unlock()
+			return
+		}
+		n := min(len(p.lanes[i]), rt.cfg.MaxBatch)
+		batch := p.lanes[i][:n:n]
+		p.lanes[i] = p.lanes[i][n:]
+		p.mu.Unlock()
+
+		for attempt := 1; len(batch) > 0; attempt++ {
+			handled, err := rt.h.Handle(p.ctx, p.tp, batch)
+			handled = max(0, min(handled, len(batch)))
+			if handled > 0 {
+				p.mu.Lock()
+				for _, r := range batch[:handled] {
+					p.trk.complete(r.Offset)
+				}
+				p.mu.Unlock()
+				rt.Stats.Handled.Add(int64(handled))
+				batch = batch[handled:]
+			}
+			if len(batch) == 0 {
+				break
+			}
+			if err == nil {
+				err = errors.New("handler returned a short count without an error")
+			}
+			rt.Stats.HandlerErrors.Add(1)
+			// Draining means finishing the current attempt, not retrying.
+			if p.isStopping() || p.ctx.Err() != nil {
+				return
+			}
+			d := rt.cfg.Retry.Backoff(attempt, rand.Float64) //nolint:gosec // jitter only
+			rt.log.Warn("handler failed; retrying", "partition", p.tp.String(), "offset", batch[0].Offset, "attempt", attempt, "backoff", d, "err", err)
+			t := time.NewTimer(d)
+			select {
+			case <-t.C:
+			case <-p.stopC:
+				t.Stop()
+				return
+			case <-p.ctx.Done():
+				t.Stop()
+				return
+			}
+			rt.Stats.Retries.Add(1)
+		}
+	}
+}
+
+// OnAssigned starts a session per newly owned partition.
+func (rt *Runtime) OnAssigned(_ context.Context, a broker.Assignment) {
+	for _, tp := range a.TopicPartitions() {
+		rt.mu.Lock()
+		if old := rt.parts[tp]; old != nil {
+			// Defensive: a second assignment without revoke ends the old session.
+			delete(rt.parts, tp)
+			rt.mu.Unlock()
+			rt.release(context.Background(), []*part{old}, false)
+			rt.mu.Lock()
+		}
+		rt.session++
+		p := &part{tp: tp, session: rt.session, stopC: make(chan struct{}), done: make(chan struct{}),
+			lanes: make([][]*broker.Record, rt.cfg.Lanes), trk: newTracker(), lastCommitted: -1, fresh: true}
+		p.cond = sync.NewCond(&p.mu)
+		parent := rt.hctx
+		if parent == nil {
+			parent = context.Background()
+		}
+		p.ctx, p.cancel = context.WithCancel(parent)
+		rt.parts[tp] = p
+		rt.mu.Unlock()
+		var wg sync.WaitGroup
+		for i := range rt.cfg.Lanes {
+			wg.Add(1)
+			go func() { defer wg.Done(); rt.lane(p, i) }()
+		}
+		go func() { wg.Wait(); close(p.done) }()
+		rt.Stats.Assigned.Add(1)
+		rt.log.Info("partition assigned", "partition", tp.String(), "session", p.session)
+	}
+}
+
+// OnRevoked drains and commits the revoked partitions while still owned.
+func (rt *Runtime) OnRevoked(ctx context.Context, a broker.Assignment) {
+	ps := rt.detach(a)
+	rt.Stats.Revoked.Add(int64(len(ps)))
+	// The callback context may be a short poll deadline (memory broker); the
+	// drain and commit carry their own bounds.
+	rt.release(context.WithoutCancel(ctx), ps, true)
+}
+
+// OnLost abandons partitions without committing: ownership is already gone.
+func (rt *Runtime) OnLost(_ context.Context, a broker.Assignment) {
+	ps := rt.detach(a)
+	rt.Stats.Lost.Add(int64(len(ps)))
+	for _, p := range ps {
+		p.stop()
+		p.cancel()
+		rt.log.Warn("partition lost; uncommitted work will be redone by the next owner", "partition", p.tp.String())
+	}
+}
+
+// detach removes sessions from the live set; each session is detached at most
+// once, which makes revoke, lost, shutdown and Close-triggered revokes idempotent.
+func (rt *Runtime) detach(a broker.Assignment) []*part {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	var out []*part
+	for _, tp := range a.TopicPartitions() {
+		if p := rt.parts[tp]; p != nil {
+			delete(rt.parts, tp)
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+func (rt *Runtime) detachAll() []*part {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	out := make([]*part, 0, len(rt.parts))
+	for tp, p := range rt.parts {
+		delete(rt.parts, tp)
+		out = append(out, p)
+	}
+	return out
+}
+
+// release stops sessions, waits up to DrainTimeout for in-flight attempts,
+// cancels stragglers, and optionally commits the completed prefixes.
+func (rt *Runtime) release(ctx context.Context, ps []*part, commit bool) {
+	if len(ps) == 0 {
+		return
+	}
+	for _, p := range ps {
+		p.stop()
+	}
+	timer := time.NewTimer(rt.cfg.DrainTimeout)
+	defer timer.Stop()
+	for _, p := range ps {
+		select {
+		case <-p.done:
+		case <-timer.C:
+			// Fire once for all: cancel every remaining session.
+			rt.Stats.DrainTimeouts.Add(1)
+			for _, q := range ps {
+				q.cancel()
+			}
+			rt.log.Warn("drain timeout; cancelling in-flight handlers", "timeout", rt.cfg.DrainTimeout)
+		case <-ctx.Done():
+			for _, q := range ps {
+				q.cancel()
+			}
+		}
+	}
+	if commit {
+		rt.commit(ctx, ps, true)
+	}
+	for _, p := range ps {
+		p.cancel()
+	}
+}
+
+// commit stores each session's contiguous prefix if it advanced. Holding
+// commitMu across compute, call and bookkeeping keeps commits monotonic.
+func (rt *Runtime) commit(ctx context.Context, ps []*part, final bool) {
+	box := rt.consumer.Load()
+	if box == nil || len(ps) == 0 {
+		return
+	}
+	rt.commitMu.Lock()
+	defer rt.commitMu.Unlock()
+	offsets := map[broker.TopicPartition]int64{}
+	for _, p := range ps {
+		if !final && p.isStopping() {
+			continue // its revoke path commits it
+		}
+		if next := p.committable(); next > p.lastCommitted {
+			offsets[p.tp] = next
+		}
+	}
+	if len(offsets) == 0 {
+		return
+	}
+	cctx, cancel := context.WithTimeout(ctx, rt.cfg.CommitTimeout)
+	defer cancel()
+	if err := box.c.Commit(cctx, offsets); err != nil {
+		rt.Stats.CommitErrors.Add(1)
+		lvl := slog.LevelWarn
+		if !final && (errors.Is(err, broker.ErrStaleGeneration) || errors.Is(err, broker.ErrNotOwner)) {
+			lvl = slog.LevelDebug // a rebalance is in progress; retried next tick or on revoke
+		}
+		rt.log.Log(ctx, lvl, "commit failed", "final", final, "partitions", len(offsets), "err", err)
+		return
+	}
+	rt.Stats.Commits.Add(1)
+	for _, p := range ps {
+		if off, ok := offsets[p.tp]; ok {
+			p.lastCommitted = off
+		}
+	}
+}
+
+var _ broker.GroupListener = (*Runtime)(nil)
