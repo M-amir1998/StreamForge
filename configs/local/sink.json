@@ -29,5 +29,11 @@
     "tx_timeout": "5s",
     "lock_timeout": "2s",
     "migrate": true
+  },
+  "prune": {
+    "enabled": true,
+    "after": "24h",
+    "every": "1m",
+    "batch": 10000
   }
 }

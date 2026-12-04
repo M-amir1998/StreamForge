@@ -30,16 +30,19 @@ var errUsage = errors.New("usage error")
 
 func commands() map[string]command {
 	return map[string]command{
-		"version":   {"print build metadata", runVersion},
-		"doctor":    {"run read-only environment checks", runDoctor},
-		"storage":   {"storage status | clean [--dry-run|--yes]", runStorage},
-		"schema":    {"schema list | validate [-tenant t] file.json...", runSchema},
-		"demo":      {"demo native [-events n -seed s ...] (in-process pipeline demo)", runDemo},
-		"serve":     {"serve ingest|processor|aggregator|sink [-config file] (run a service)", runServe},
-		"auth":      {"auth gen-token -tenant t -scopes ingest,query,admin", runAuth},
-		"send":      {"send synthetic events with the sample client (SF_TOKEN)", runSend},
-		"state":     {"state watermarks | end-of-input [-stage s] [-yes] | outbox (aggregation state and outbox backlog)", runState},
-		"analytics": {"analytics reconcile [-strict] | latest -tenant t | counts (analytics projection)", runAnalytics},
+		"version":    {"print build metadata", runVersion},
+		"doctor":     {"run read-only environment checks", runDoctor},
+		"storage":    {"storage status | clean [--dry-run|--yes]", runStorage},
+		"schema":     {"schema list | validate [-tenant t] file.json...", runSchema},
+		"demo":       {"demo native [-events n -seed s ...] (in-process pipeline demo)", runDemo},
+		"serve":      {"serve ingest|processor|aggregator|sink|query [-config file] (run a service)", runServe},
+		"auth":       {"auth gen-token -tenant t -scopes ingest,query,admin", runAuth},
+		"send":       {"send synthetic events with the sample client (SF_TOKEN)", runSend},
+		"state":      {"state watermarks | end-of-input [-stage s] [-yes] | outbox (aggregation state and outbox backlog)", runState},
+		"analytics":  {"analytics reconcile [-strict] | latest -tenant t | counts (analytics projection)", runAnalytics},
+		"dlq":        {"dlq list | replay [-execute -reason r] (dead letters; admin token)", runDLQ},
+		"accounting": {"accounting -outcomes file [-settle d] [-strict] (what happened to every event ID; admin token)", runAccounting},
+		"query":      {"query windows|timeseries|summary|events|pipeline-status [k=v...] [-all] (sample analytics API client; SF_TOKEN)", runQueryClient},
 	}
 }
 

@@ -51,13 +51,15 @@ func TestMigrationSetsAreIndependent(t *testing.T) {
 		_ = applied
 	}
 	var n int
-	if err := s.Pool().QueryRow(ctx, `SELECT count(*) FROM sf_analytics.schema_migrations`).Scan(&n); err != nil || n != 1 {
+	if err := s.Pool().QueryRow(ctx, `SELECT count(*) FROM sf_analytics.schema_migrations`).Scan(&n); err != nil || n != 2 {
 		t.Fatalf("projection bookkeeping %d %v", n, err)
 	}
 }
 
-// The window index supplies the latest-revision query's order (no sort of
-// the tenant's revisions).
+// The latest-revision statement reads the window index in order (no sort of
+// the tenant's revisions), and on a later page the keyset bounds that scan
+// (an index condition, not a filter over rows read from the tenant's first
+// window), in custom and generic plans alike.
 func TestLatestUsesTheWindowIndex(t *testing.T) {
 	ctx := context.Background()
 	db := pgtest.FreshDB(t, "projplan")
@@ -74,38 +76,78 @@ func TestLatestUsesTheWindowIndex(t *testing.T) {
 	if _, err := p.Insert(ctx, projtest.Rows(recs)); err != nil {
 		t.Fatal(err)
 	}
+	// Two tenants alone hold the whole table, so scanning it and sorting is
+	// a fair choice. Copies of t1's revisions under 80 more tenants give it
+	// about 1% of the table, as with many tenants.
+	rows, err := s.Pool().Query(ctx, `SELECT column_name FROM information_schema.columns
+		WHERE table_schema = 'sf_analytics' AND table_name = 'aggregate_revisions' ORDER BY ordinal_position`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cols, exprs []string
+	for rows.Next() {
+		var c string
+		if err := rows.Scan(&c); err != nil {
+			t.Fatal(err)
+		}
+		cols = append(cols, c)
+		switch c {
+		case "output_id":
+			exprs = append(exprs, "md5(output_id || g::text)")
+		case "tenant_id":
+			exprs = append(exprs, "'bulk' || g::text")
+		default:
+			exprs = append(exprs, c)
+		}
+	}
+	if err := rows.Err(); err != nil || len(cols) == 0 {
+		t.Fatalf("columns %v %v", cols, err)
+	}
+	if _, err := s.Pool().Exec(ctx, `INSERT INTO sf_analytics.aggregate_revisions (`+strings.Join(cols, ", ")+`)
+		SELECT `+strings.Join(exprs, ", ")+` FROM sf_analytics.aggregate_revisions, generate_series(1, 80) g WHERE tenant_id = 't1'`); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := s.Pool().Exec(ctx, `ANALYZE sf_analytics.aggregate_revisions`); err != nil {
 		t.Fatal(err)
 	}
-	// Two tenants hold half the table each, so a sequential scan is a fair
-	// choice here; with it disabled the plan shows whether the index
-	// supplies the DISTINCT ON order by itself (no Sort node). With many
-	// tenants the planner picks the index on its own.
-	tx, err := s.Pool().Begin(ctx)
-	if err != nil {
-		t.Fatal(err)
+	// plan explains the statement Latest runs for q, prepared as its cached
+	// prepared statement would be.
+	plan := func(q analytics.Query, mode string, settings ...string) string {
+		query, args := pgproj.LatestStatement(q)
+		return pgtest.ExplainPrepared(t, s.Pool(), query, args, mode, settings...)
 	}
-	defer func() { _ = tx.Rollback(ctx) }()
-	if _, err := tx.Exec(ctx, `SET LOCAL enable_seqscan = off`); err != nil {
-		t.Fatal(err)
+	ordered := func(plan string) bool {
+		return strings.Contains(plan, "Index Scan using aggregate_revisions_window") && !strings.Contains(plan, "Sort")
 	}
-	rows, err := tx.Query(ctx, `EXPLAIN (COSTS OFF)
-		SELECT DISTINCT ON (aggregation_key COLLATE "C", metric COLLATE "C", window_size_ms, window_start) output_id
-		FROM sf_analytics.aggregate_revisions WHERE stage = 'proj' AND tenant_id = 't1'
-		ORDER BY aggregation_key COLLATE "C", metric COLLATE "C", window_size_ms, window_start, revision DESC`)
-	if err != nil {
-		t.Fatal(err)
+	first, err := p.Latest(ctx, analytics.Query{Stage: "proj", TenantID: "t1", Limit: 100})
+	if err != nil || len(first) != 100 {
+		t.Fatalf("first page: %d %v", len(first), err)
 	}
-	plan := ""
-	for rows.Next() {
-		var line string
-		if err := rows.Scan(&line); err != nil {
-			t.Fatal(err)
+	page1 := analytics.Query{Stage: "proj", TenantID: "t1", Limit: 101}
+	page2 := page1
+	page2.After = analytics.CursorOf(first[99])
+	for _, c := range []struct {
+		name string
+		q    analytics.Query
+		mode string
+	}{
+		{"first page", page1, "force_custom_plan"},
+		{"first page, generic plan", page1, "force_generic_plan"},
+		{"later page", page2, "force_custom_plan"},
+		{"later page, generic plan", page2, "force_generic_plan"},
+	} {
+		got := plan(c.q, c.mode)
+		t.Logf("%s:\n%s", c.name, got)
+		if !ordered(got) || (c.q.After != nil && !pgtest.KeysetInIndexCond(got)) {
+			t.Fatalf("%s does not read the window index in order, bounded by the keyset:\n%s", c.name, got)
 		}
-		plan += line + "\n"
 	}
-	t.Logf("%d revisions; plan:\n%s", len(recs), plan)
-	if !strings.Contains(plan, "aggregate_revisions_window") || strings.Contains(plan, "Sort") {
-		t.Fatalf("latest-revision query does not read the window index in order:\n%s", plan)
+	// Unbounded reads (timeseries, summary) take the whole tenant; scanning
+	// another way and sorting is then a cost choice. With the alternatives
+	// disabled the plan shows the index still supplies the order by itself
+	// (its column order and collations match the statement).
+	full := plan(analytics.Query{Stage: "proj", TenantID: "t1"}, "force_custom_plan", `SET LOCAL enable_seqscan = off`, `SET LOCAL enable_bitmapscan = off`)
+	if !ordered(full) {
+		t.Fatalf("the window index does not supply the latest-revision order:\n%s", full)
 	}
 }

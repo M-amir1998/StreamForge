@@ -304,6 +304,18 @@ type StreamMark struct {
 	OpenWindows int64
 }
 
+// InboxEntry is the metadata of one applied identity: no payload, no
+// metric values.
+type InboxEntry struct {
+	EventID         string
+	EventTime       time.Time // producer clock
+	IngestedAt      time.Time // gateway clock
+	ProcessedAt     time.Time // when the stage applied it
+	SourceTopic     string
+	SourcePartition int32
+	SourceOffset    int64
+}
+
 // Progress is a partition's durable processing position.
 type Progress struct {
 	NextOffset    int64

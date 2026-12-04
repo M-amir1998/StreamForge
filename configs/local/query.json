@@ -1,0 +1,33 @@
+{
+  "log_level": "info",
+  "admin_addr": "127.0.0.1:9185",
+  "shutdown_timeout": "20s",
+  "http_addr": "127.0.0.1:8081",
+  "tokens_file": "tmp/tokens.json",
+  "stage": "agg.v2",
+  "state": {
+    "dsn": "postgres://streamforge@127.0.0.1:5432/streamforge?sslmode=disable",
+    "max_conns": 4,
+    "tx_timeout": "5s",
+    "lock_timeout": "2s",
+    "migrate": false
+  },
+  "postgres": {
+    "dsn": "postgres://streamforge@127.0.0.1:5432/streamforge?sslmode=disable",
+    "max_conns": 4,
+    "tx_timeout": "5s",
+    "lock_timeout": "2s",
+    "migrate": false
+  },
+  "limits": {
+    "max_rows": 1000,
+    "default_rows": 100,
+    "max_range": "744h0m0s",
+    "max_points": 1500,
+    "max_scan": 50000,
+    "max_keys": 1000,
+    "max_response_bytes": 4194304,
+    "timeout": "3s",
+    "max_concurrent": 16
+  }
+}

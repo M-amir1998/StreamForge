@@ -489,3 +489,73 @@ func TestWatermarksSurviveRestart(t *testing.T) {
 		t.Fatalf("windows after restart: %+v", ws)
 	}
 }
+
+// A page of a tenant's windows (the query API's state backend) reads the
+// primary key in byte order (migration 0005), and on a later page the keyset
+// bounds that scan, in custom and generic plans alike.
+func TestWindowsAfterUsesThePrimaryKey(t *testing.T) {
+	ctx := context.Background()
+	s := openStore(t, freshDB(t, "windowplan"))
+	// 81 tenants of 1,200 windows each: one tenant is about 1% of the table.
+	if _, err := s.Pool().Exec(ctx, `
+		INSERT INTO sf_window_state (tenant_id, stage, aggregation_key, metric, window_size_ms, window_start, window_end,
+		                             partition, event_type, entity, count, sum, min, max, revision)
+		SELECT 't' || tn, 'plan', 'k' || k, m, 60000, ts, ts + interval '1 minute', 0, 'reading', 'device', 1, 1, 1, 1, 1
+		FROM generate_series(0, 80) tn, generate_series(0, 29) k, unnest(ARRAY['cpu_pct', 'mem_pct']) m,
+		     generate_series(timestamptz '2026-03-01 00:00:00Z', timestamptz '2026-03-01 00:19:00Z', interval '1 minute') ts`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Pool().Exec(ctx, `ANALYZE sf_window_state`); err != nil {
+		t.Fatal(err)
+	}
+	first, err := s.WindowsAfter(ctx, "plan", "t7", nil, 100)
+	if err != nil || len(first) != 100 {
+		t.Fatalf("first page: %d %v", len(first), err)
+	}
+	after := first[99].Key
+	ordered := func(plan string) bool {
+		return strings.Contains(plan, "Index Scan using sf_window_state_pkey") && !strings.Contains(plan, "Sort")
+	}
+	for _, c := range []struct {
+		name  string
+		after *state.WindowKey
+		mode  string
+	}{
+		{"first page", nil, "force_custom_plan"},
+		{"first page, generic plan", nil, "force_generic_plan"},
+		{"later page", &after, "force_custom_plan"},
+		{"later page, generic plan", &after, "force_generic_plan"},
+	} {
+		query, args := postgres.WindowsAfterStatement("plan", "t7", c.after, 101)
+		plan := pgtest.ExplainPrepared(t, s.Pool(), query, args, c.mode)
+		t.Logf("%s:\n%s", c.name, plan)
+		if !ordered(plan) || (c.after != nil && !pgtest.KeysetInIndexCond(plan)) {
+			t.Fatalf("%s does not read the primary key in order, bounded by the keyset:\n%s", c.name, plan)
+		}
+	}
+	// The pages, end to end, are the tenant's windows in byte order.
+	var all []state.Window
+	var cur *state.WindowKey
+	for {
+		page, err := s.WindowsAfter(ctx, "plan", "t7", cur, 250)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(page) == 0 {
+			break
+		}
+		all = append(all, page...)
+		k := page[len(page)-1].Key
+		cur = &k
+	}
+	if len(all) != 1200 {
+		t.Fatalf("paged %d windows, want 1200", len(all))
+	}
+	for i := 1; i < len(all); i++ {
+		a, b := all[i-1].Key, all[i].Key
+		if !(a.AggregationKey < b.AggregationKey || a.AggregationKey == b.AggregationKey && (a.Metric < b.Metric ||
+			a.Metric == b.Metric && a.Start.Before(b.Start))) {
+			t.Fatalf("windows %d and %d out of order: %+v %+v", i-1, i, a, b)
+		}
+	}
+}

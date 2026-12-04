@@ -1039,6 +1039,105 @@ func Run(t *testing.T, open Open) {
 		}
 	})
 
+	t.Run("WindowsAfterPagesInKeyOrder", func(t *testing.T) {
+		s, stage, ep := setup(t)
+		var cs []state.Contribution
+		for i := range 30 {
+			cs = append(cs, C("t1", fmt.Sprintf("e%d", i), fmt.Sprintf("k%d", i%4), base.Add(time.Duration(i)*time.Minute), int64(i)))
+		}
+		cs = append(cs, C("t2", "x", "k0", base, 30))
+		mustApply(t, s, batch(stage, ep, 31, cs...))
+		pager, ok := s.(interface {
+			WindowsAfter(ctx context.Context, stage, tenant string, after *state.WindowKey, limit int) ([]state.Window, error)
+		})
+		if !ok {
+			t.Skip("store has no WindowsAfter")
+		}
+		full, _ := s.Windows(ctx, stage, "t1", 0)
+		var paged []state.Window
+		var after *state.WindowKey
+		for {
+			ws, err := pager.WindowsAfter(ctx, stage, "t1", after, 4)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(ws) == 0 {
+				break
+			}
+			paged = append(paged, ws...)
+			k := ws[len(ws)-1].Key
+			after = &k
+		}
+		if len(full) != 30 || len(paged) != len(full) {
+			t.Fatalf("paged %d of %d windows", len(paged), len(full))
+		}
+		for i := range full {
+			if full[i].Key != paged[i].Key {
+				t.Fatalf("page order differs at %d: %+v vs %+v", i, full[i].Key, paged[i].Key)
+			}
+		}
+	})
+
+	t.Run("EventsPageInByteOrder", func(t *testing.T) {
+		s, stage, ep := setup(t)
+		// Mixed case and punctuation: byte order differs from most
+		// linguistic collations ("B" < "a", "_" between them).
+		ids := []string{"a-2", "B-1", "a_1", "Z", "a-10", "b", "_x", "A"}
+		var cs []state.Contribution
+		for i, id := range ids {
+			cs = append(cs, C("t1", id, "k", base.Add(time.Duration(i)*time.Second), int64(i)))
+		}
+		cs = append(cs, C("t2", "a-3", "k", base, int64(len(ids))))
+		mustApply(t, s, batch(stage, ep, int64(len(ids)+1), cs...))
+		ev, ok := s.(interface {
+			Events(ctx context.Context, stage, tenant, after string, limit int) ([]state.InboxEntry, error)
+		})
+		if !ok {
+			t.Skip("store has no Events")
+		}
+		var got []string
+		after := ""
+		for {
+			es, err := ev.Events(ctx, stage, "t1", after, 3)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(es) == 0 {
+				break
+			}
+			for _, e := range es {
+				if e.SourceTopic != Topic || e.EventTime.IsZero() || e.IngestedAt.Sub(e.EventTime) != time.Second || e.ProcessedAt.IsZero() {
+					t.Fatalf("entry %+v", e)
+				}
+				got = append(got, e.EventID)
+			}
+			after = es[len(es)-1].EventID
+		}
+		want := []string{"A", "B-1", "Z", "_x", "a-10", "a-2", "a_1", "b"}
+		if fmt.Sprint(got) != fmt.Sprint(want) {
+			t.Fatalf("events %v, want %v", got, want)
+		}
+	})
+
+	t.Run("LookupByIdentity", func(t *testing.T) {
+		s, stage, ep := setup(t)
+		a := C("t1", "x-1", "k", base, 0)
+		conflict := a
+		conflict.SemanticHash = Hash("other")
+		conflict.Offset = 2
+		mustApply(t, s, batch(stage, ep, 3, a, C("t1", "x-2", "k", base, 1), conflict, C("t2", "x-3", "k", base, 3)))
+		lk, ok := s.(interface {
+			Lookup(ctx context.Context, stage, tenant string, ids []string) ([]string, []string, error)
+		})
+		if !ok {
+			t.Skip("store has no Lookup")
+		}
+		applied, conflicted, err := lk.Lookup(ctx, stage, "t1", []string{"x-3", "x-2", "x-1", "missing", "x-1"})
+		if err != nil || fmt.Sprint(applied) != "[x-1 x-2]" || fmt.Sprint(conflicted) != "[x-1]" {
+			t.Fatalf("lookup %v %v %v", applied, conflicted, err)
+		}
+	})
+
 	t.Run("InvalidContributionRejectsWholeBatch", func(t *testing.T) {
 		s, stage, ep := setup(t)
 		good := C("t1", "ok", "k", base, 0)

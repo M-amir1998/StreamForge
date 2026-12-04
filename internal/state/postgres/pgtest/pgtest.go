@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/M-amir1998/StreamForge/internal/state/postgres"
 )
@@ -93,4 +94,71 @@ func Open(t testing.TB, cfg postgres.Config) *postgres.Store {
 		t.Fatalf("migrate: %v", err)
 	}
 	return s
+}
+
+// ExplainPrepared prepares query as a cached prepared statement would be,
+// and returns the plan of its execution with args under the plan cache mode
+// mode (force_custom_plan, force_generic_plan) and the extra settings, in a
+// transaction that is rolled back. EXPLAIN EXECUTE takes literals, so args
+// (the test's own values: strings, times, integers) are inlined.
+func ExplainPrepared(t testing.TB, pool *pgxpool.Pool, query string, args []any, mode string, settings ...string) string {
+	t.Helper()
+	ctx := context.Background()
+	lits := make([]string, len(args))
+	for i, a := range args {
+		switch v := a.(type) {
+		case string:
+			lits[i] = "'" + strings.ReplaceAll(v, "'", "''") + "'"
+		case time.Time:
+			lits[i] = "'" + v.UTC().Format(time.RFC3339Nano) + "'"
+		case int, int32, int64, bool:
+			lits[i] = fmt.Sprint(v)
+		default:
+			t.Fatalf("ExplainPrepared: argument %d has unsupported type %T", i, a)
+		}
+	}
+	// PREPARE is per session and not transactional: a fresh name each time.
+	name := fmt.Sprintf("explain_%d", rand.Uint64())
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	for _, set := range append([]string{"SET LOCAL plan_cache_mode = " + mode, "PREPARE " + name + " AS " + query}, settings...) {
+		if _, err := tx.Exec(ctx, set); err != nil {
+			t.Fatalf("%s: %v", set, err)
+		}
+	}
+	rows, err := tx.Query(ctx, "EXPLAIN (COSTS OFF) EXECUTE "+name+"("+strings.Join(lits, ",")+")")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var plan strings.Builder
+	for rows.Next() {
+		var line string
+		if err := rows.Scan(&line); err != nil {
+			t.Fatal(err)
+		}
+		plan.WriteString(line + "\n")
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Exec(ctx, "DEALLOCATE "+name); err != nil {
+		t.Fatal(err)
+	}
+	return plan.String()
+}
+
+// KeysetInIndexCond reports whether a plan compares a row keyset (ROW(...))
+// and does so only in index conditions: a filter would read every row before
+// the cursor and discard it.
+func KeysetInIndexCond(plan string) bool {
+	for _, line := range strings.Split(plan, "\n") {
+		if strings.Contains(line, "ROW(") && !strings.Contains(line, "Index Cond:") {
+			return false
+		}
+	}
+	return strings.Contains(plan, "ROW(")
 }

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -169,34 +170,8 @@ func (s *Store) Latest(ctx context.Context, q analytics.Query) ([]*aggregate.Rec
 	if err := q.Validate(); err != nil {
 		return nil, err
 	}
-	var from, to *time.Time
-	if !q.From.IsZero() {
-		from = &q.From
-	}
-	if !q.To.IsZero() {
-		to = &q.To
-	}
-	var limit *int64
-	if q.Limit > 0 {
-		l := int64(q.Limit)
-		limit = &l
-	}
-	rows, err := s.pool.Query(ctx, `
-		SELECT output_id, stage, tenant_id, aggregation_key, event_type, entity, metric, window_size_ms, window_start, window_end,
-		       revision, status, finalized_by, count, sum, min, max, source_partition
-		FROM (
-			SELECT DISTINCT ON (aggregation_key COLLATE "C", metric COLLATE "C", window_size_ms, window_start)
-			       output_id, stage, tenant_id, aggregation_key, event_type, entity, metric, window_size_ms, window_start, window_end,
-			       revision, status, COALESCE(finalized_by, '') AS finalized_by, count, sum::text AS sum, min::text AS min, max::text AS max,
-			       source_partition
-			FROM sf_analytics.aggregate_revisions
-			WHERE stage = $1 AND tenant_id = $2 AND ($3 = '' OR metric = $3) AND ($4 = '' OR aggregation_key = $4)
-			  AND ($5::timestamptz IS NULL OR window_start >= $5) AND ($6::timestamptz IS NULL OR window_start < $6)
-			ORDER BY aggregation_key COLLATE "C", metric COLLATE "C", window_size_ms, window_start, revision DESC
-		) l
-		WHERE NOT $7 OR status = 'final'
-		ORDER BY aggregation_key COLLATE "C", metric COLLATE "C", window_size_ms, window_start
-		LIMIT $8`, q.Stage, q.TenantID, q.Metric, q.AggregationKey, from, to, q.FinalOnly, limit)
+	query, args := latestStatement(q)
+	rows, err := s.pool.Query(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -250,4 +225,97 @@ func (s *Store) Counts(ctx context.Context, stage string) (analytics.Counts, err
 	return c, err
 }
 
+// Freshness implements analytics.Projection.
+func (s *Store) Freshness(ctx context.Context, stage, tenant string) (time.Time, error) {
+	var t *time.Time
+	err := s.pool.QueryRow(ctx, `SELECT max(inserted_at) FROM sf_analytics.aggregate_revisions WHERE stage = $1 AND tenant_id = $2`, stage, tenant).Scan(&t)
+	if err != nil || t == nil {
+		return time.Time{}, err
+	}
+	return t.UTC(), nil
+}
+
+// PruneSuperseded implements analytics.Projection: a revision is deleted
+// only if a higher revision of the same window is stored, so the latest
+// revision of every window stays.
+func (s *Store) PruneSuperseded(ctx context.Context, olderThan time.Duration, limit int) (int64, error) {
+	if limit <= 0 {
+		limit = 10_000
+	}
+	tag, err := s.pool.Exec(ctx, `
+		DELETE FROM sf_analytics.aggregate_revisions WHERE output_id IN (
+			SELECT r.output_id FROM sf_analytics.aggregate_revisions r
+			WHERE r.inserted_at < now() - $1 * interval '1 millisecond'
+			  AND EXISTS (SELECT 1 FROM sf_analytics.aggregate_revisions h
+			              WHERE h.stage = r.stage AND h.tenant_id = r.tenant_id AND h.aggregation_key = r.aggregation_key
+			                AND h.metric = r.metric AND h.window_size_ms = r.window_size_ms AND h.window_start = r.window_start
+			                AND h.revision > r.revision)
+			ORDER BY r.output_id LIMIT $2)`, olderThan.Milliseconds(), limit)
+	if err != nil {
+		return 0, err
+	}
+	return tag.RowsAffected(), nil
+}
+
 var _ analytics.Projection = (*Store)(nil)
+
+// latestStatement builds the latest-revision read for q. The SQL text is
+// assembled from constant fragments only (one per filter that q sets), and
+// every value is a bound parameter. A filter that is not set is left out
+// rather than guarded with "NOT $n OR ...": a guarded predicate cannot become
+// an index condition in a generic plan, which a cached prepared statement may
+// use, so every later page would re-read the tenant's revisions from the start.
+// With the predicates present only when set, the keyset bounds the scan of
+// aggregate_revisions_window in custom and generic plans alike.
+func latestStatement(q analytics.Query) (string, []any) {
+	args := []any{q.Stage, q.TenantID}
+	arg := func(v any) string {
+		args = append(args, v)
+		return fmt.Sprintf("$%d", len(args))
+	}
+	var b strings.Builder
+	b.WriteString(`
+		SELECT output_id, stage, tenant_id, aggregation_key, event_type, entity, metric, window_size_ms, window_start, window_end,
+		       revision, status, finalized_by, count, sum, min, max, source_partition
+		FROM (
+			SELECT DISTINCT ON (aggregation_key COLLATE "C", metric COLLATE "C", window_size_ms, window_start)
+			       output_id, stage, tenant_id, aggregation_key, event_type, entity, metric, window_size_ms, window_start, window_end,
+			       revision, status, COALESCE(finalized_by, '') AS finalized_by, count, sum::text AS sum, min::text AS min, max::text AS max,
+			       source_partition
+			FROM sf_analytics.aggregate_revisions
+			WHERE stage = $1 AND tenant_id = $2`)
+	if q.Metric != "" {
+		b.WriteString(` AND metric = ` + arg(q.Metric))
+	}
+	if q.AggregationKey != "" {
+		b.WriteString(` AND aggregation_key = ` + arg(q.AggregationKey))
+	}
+	if !q.From.IsZero() {
+		b.WriteString(` AND window_start >= ` + arg(q.From) + `::timestamptz`)
+	}
+	if !q.To.IsZero() {
+		b.WriteString(` AND window_start < ` + arg(q.To) + `::timestamptz`)
+	}
+	if q.SizeMS != 0 {
+		b.WriteString(` AND window_size_ms = ` + arg(q.SizeMS) + `::bigint`)
+	}
+	if c := q.After; c != nil {
+		b.WriteString(` AND (aggregation_key COLLATE "C", metric COLLATE "C", window_size_ms, window_start) > (` +
+			arg(c.AggregationKey) + `::text COLLATE "C", ` + arg(c.Metric) + `::text COLLATE "C", ` +
+			arg(c.SizeMS) + `::bigint, ` + arg(c.Start) + `::timestamptz)`)
+	}
+	b.WriteString(`
+			ORDER BY aggregation_key COLLATE "C", metric COLLATE "C", window_size_ms, window_start, revision DESC
+		) l`)
+	if q.FinalOnly {
+		b.WriteString(`
+		WHERE status = 'final'`)
+	}
+	b.WriteString(`
+		ORDER BY aggregation_key COLLATE "C", metric COLLATE "C", window_size_ms, window_start`)
+	if q.Limit > 0 {
+		b.WriteString(`
+		LIMIT ` + arg(int64(q.Limit)))
+	}
+	return b.String(), args
+}

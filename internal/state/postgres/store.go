@@ -14,7 +14,9 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -42,6 +44,11 @@ type Config struct {
 	// SkipValidation disables Go-side contribution validation (tests use it
 	// to prove that database constraint failures roll back completely).
 	SkipValidation bool
+	// ReadOnly makes every transaction of the pool read-only
+	// (default_transaction_read_only), and StatementTimeout, if positive,
+	// bounds every statement on the server. The query service uses both.
+	ReadOnly         bool
+	StatementTimeout time.Duration
 }
 
 // DSNHasPassword reports whether dsn embeds a password.
@@ -97,6 +104,12 @@ func Open(ctx context.Context, cfg Config) (*Store, error) {
 	pc.MaxConns, pc.MaxConnLifetime = cfg.MaxConns, cfg.MaxConnLifetime
 	pc.ConnConfig.ConnectTimeout = 5 * time.Second
 	pc.ConnConfig.RuntimeParams["application_name"] = "streamforge"
+	if cfg.ReadOnly {
+		pc.ConnConfig.RuntimeParams["default_transaction_read_only"] = "on"
+	}
+	if cfg.StatementTimeout > 0 {
+		pc.ConnConfig.RuntimeParams["statement_timeout"] = strconv.FormatInt(cfg.StatementTimeout.Milliseconds(), 10)
+	}
 	pool, err := pgxpool.NewWithConfig(ctx, pc)
 	if err != nil {
 		return nil, fmt.Errorf("postgres: %w", err)
@@ -596,6 +609,23 @@ func classify(err error) error {
 
 // Windows implements state.Store.
 func (s *Store) Windows(ctx context.Context, stage, tenantID string, limit int) ([]state.Window, error) {
+	return s.WindowsAfter(ctx, stage, tenantID, nil, limit)
+}
+
+// StageDef returns a registered stage's definition (state.ErrNotRegistered
+// if none).
+func (s *Store) StageDef(ctx context.Context, stage string) (state.StageDef, error) {
+	st, err := scanStage(s.pool.QueryRow(ctx, `SELECT `+stageCols+` FROM sf_stage WHERE stage = $1`, stage), stage)
+	if err != nil {
+		return state.StageDef{}, classify(err)
+	}
+	return st.def, nil
+}
+
+// WindowsAfter returns a tenant's windows ordered by key, metric, size and
+// start (byte order), starting strictly after the key after (keyset
+// pagination; nil starts at the beginning).
+func (s *Store) WindowsAfter(ctx context.Context, stage, tenantID string, after *state.WindowKey, limit int) ([]state.Window, error) {
 	if limit <= 0 || limit > 100000 {
 		limit = 100000
 	}
@@ -619,12 +649,8 @@ func (s *Store) Windows(ctx context.Context, stage, tenantID string, limit int) 
 		marks[p] = window.Mark{MaxEventTime: mx.UTC()}
 	}
 	mrows.Close()
-	rows, err := s.pool.Query(ctx, `
-		SELECT aggregation_key, metric, window_size_ms, window_start, window_end, COALESCE(partition, -1), event_type, entity, count,
-		       sum::text, min::text, max::text, revision, COALESCE(finalized_by, '')
-		FROM sf_window_state WHERE stage = $1 AND tenant_id = $2
-		ORDER BY aggregation_key COLLATE "C", metric COLLATE "C", window_size_ms, window_start
-		LIMIT $3`, stage, tenantID, limit)
+	query, args := windowsAfterStatement(stage, tenantID, after, limit)
+	rows, err := s.pool.Query(ctx, query, args...)
 	if err != nil {
 		return nil, classify(err)
 	}
@@ -661,6 +687,29 @@ func (s *Store) Windows(ctx context.Context, stage, tenantID string, limit int) 
 		out = append(out, w)
 	}
 	return out, rows.Err()
+}
+
+// windowsAfterStatement builds WindowsAfter's page query. The keyset is
+// present only on a later page instead of being guarded with "NOT $n OR ...":
+// a guarded comparison cannot become an index condition in a generic plan
+// (which a cached prepared statement may use), so every page would read the
+// tenant's windows from the first one. Migration 0005 gives the key columns
+// the "C" collation, so the primary key is in this byte order.
+func windowsAfterStatement(stage, tenantID string, after *state.WindowKey, limit int) (string, []any) {
+	const head = `
+		SELECT aggregation_key, metric, window_size_ms, window_start, window_end, COALESCE(partition, -1), event_type, entity, count,
+		       sum::text, min::text, max::text, revision, COALESCE(finalized_by, '')
+		FROM sf_window_state WHERE stage = $1 AND tenant_id = $2`
+	const tail = `
+		ORDER BY aggregation_key COLLATE "C", metric COLLATE "C", window_size_ms, window_start
+		LIMIT $3`
+	if after == nil {
+		return head + tail, []any{stage, tenantID, limit}
+	}
+	return head + `
+		  AND (aggregation_key COLLATE "C", metric COLLATE "C", window_size_ms, window_start)
+		      > ($4::text COLLATE "C", $5::text COLLATE "C", $6::bigint, $7::timestamptz)` + tail,
+		[]any{stage, tenantID, limit, after.AggregationKey, after.Metric, after.Size.Milliseconds(), after.Start}
 }
 
 // Watermarks implements state.Store.
@@ -713,6 +762,58 @@ func (s *Store) Tenants(ctx context.Context, stage string) ([]string, error) {
 	}
 	out, err := pgx.CollectRows(rows, pgx.RowTo[string])
 	return out, classify(err)
+}
+
+// Events returns a tenant's applied identities of a stage in event ID
+// order (byte order: the column is COLLATE "C"), strictly after the ID
+// after ("" starts at the beginning). It reads the primary key range.
+func (s *Store) Events(ctx context.Context, stage, tenantID, after string, limit int) ([]state.InboxEntry, error) {
+	if limit <= 0 || limit > 100000 {
+		limit = 100000
+	}
+	rows, err := s.pool.Query(ctx, `
+		SELECT event_id, event_time, ingested_at, processed_at, source_topic, source_partition, source_offset
+		FROM sf_inbox WHERE tenant_id = $1 AND stage = $2 AND event_id > $3
+		ORDER BY event_id LIMIT $4`, tenantID, stage, after, limit)
+	if err != nil {
+		return nil, classify(err)
+	}
+	out, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (state.InboxEntry, error) {
+		var e state.InboxEntry
+		err := r.Scan(&e.EventID, &e.EventTime, &e.IngestedAt, &e.ProcessedAt, &e.SourceTopic, &e.SourcePartition, &e.SourceOffset)
+		e.EventTime, e.IngestedAt, e.ProcessedAt = e.EventTime.UTC(), e.IngestedAt.UTC(), e.ProcessedAt.UTC()
+		return e, err
+	})
+	return out, classify(err)
+}
+
+// Lookup reports which of ids a tenant's stage applied, and which were
+// also seen with conflicting content (sorted, byte order). IDs are sent in
+// chunks of 10000 as array parameters.
+func (s *Store) Lookup(ctx context.Context, stage, tenantID string, ids []string) (applied, conflicted []string, err error) {
+	for i := 0; i < len(ids); i += 10_000 {
+		chunk := ids[i:min(i+10_000, len(ids))]
+		for _, q := range []struct {
+			sql string
+			dst *[]string
+		}{
+			{`SELECT event_id FROM sf_inbox WHERE tenant_id = $1 AND stage = $2 AND event_id = ANY($3)`, &applied},
+			{`SELECT DISTINCT event_id FROM sf_inbox_conflict WHERE tenant_id = $1 AND stage = $2 AND event_id = ANY($3)`, &conflicted},
+		} {
+			rows, err := s.pool.Query(ctx, q.sql, tenantID, stage, chunk)
+			if err != nil {
+				return nil, nil, classify(err)
+			}
+			got, err := pgx.CollectRows(rows, pgx.RowTo[string])
+			if err != nil {
+				return nil, nil, classify(err)
+			}
+			*q.dst = append(*q.dst, got...)
+		}
+	}
+	slices.Sort(applied)
+	slices.Sort(conflicted)
+	return slices.Compact(applied), slices.Compact(conflicted), nil
 }
 
 // InboxCount implements state.Store.

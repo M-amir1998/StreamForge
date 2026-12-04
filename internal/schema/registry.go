@@ -30,7 +30,11 @@ func (r Ref) String() string { return fmt.Sprintf("%s/v%d", r.Type, r.Version) }
 type Schema struct {
 	Ref         Ref
 	Description string
-	decode      func([]byte) (Payload, error)
+	// Metrics names every metric the type can produce, including
+	// conditional ones (a payload may produce a subset). It is the query
+	// API's metric allowlist.
+	Metrics []string
+	decode  func([]byte) (Payload, error)
 }
 
 // Registry is immutable after construction and safe for concurrent use.
@@ -74,15 +78,36 @@ func NewRegistry(schemas ...Schema) (*Registry, error) {
 // Builtin returns the registry of StreamForge's synthetic event types.
 func Builtin() *Registry {
 	r, err := NewRegistry(
-		Schema{Ref: Ref{"device.temperature", 1}, Description: "device temperature telemetry (C/F/K)", decode: decoder[TemperatureV1]()},
-		Schema{Ref: Ref{"http.request", 1}, Description: "HTTP request latency and status", decode: decoder[HTTPRequestV1]()},
-		Schema{Ref: Ref{"inventory.level", 1}, Description: "non-transactional inventory level telemetry", decode: decoder[InventoryLevelV1]()},
-		Schema{Ref: Ref{"infra.health", 1}, Description: "infrastructure host health sample", decode: decoder[InfraHealthV1]()},
+		Schema{Ref: Ref{"device.temperature", 1}, Description: "device temperature telemetry (C/F/K)",
+			Metrics: []string{"temperature_c", "battery_pct"}, decode: decoder[TemperatureV1]()},
+		Schema{Ref: Ref{"http.request", 1}, Description: "HTTP request latency and status",
+			Metrics: []string{"latency_ms", "server_error"}, decode: decoder[HTTPRequestV1]()},
+		Schema{Ref: Ref{"inventory.level", 1}, Description: "non-transactional inventory level telemetry",
+			Metrics: []string{"quantity"}, decode: decoder[InventoryLevelV1]()},
+		Schema{Ref: Ref{"infra.health", 1}, Description: "infrastructure host health sample",
+			Metrics: []string{"cpu_pct", "mem_pct", "unhealthy"}, decode: decoder[InfraHealthV1]()},
 	)
 	if err != nil {
 		panic(err) // static configuration; covered by tests
 	}
 	return r
+}
+
+// MetricNames returns every metric name of every registered schema,
+// sorted and unique.
+func (r *Registry) MetricNames() []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, s := range r.schemas {
+		for _, m := range s.Metrics {
+			if !seen[m] {
+				seen[m] = true
+				out = append(out, m)
+			}
+		}
+	}
+	sort.Strings(out)
+	return out
 }
 
 // List returns registered schemas sorted by type then version.

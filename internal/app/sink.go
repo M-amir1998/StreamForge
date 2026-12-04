@@ -7,9 +7,12 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"sync/atomic"
+	"time"
 
 	"golang.org/x/sync/errgroup"
 
+	"github.com/M-amir1998/StreamForge/internal/analytics"
 	"github.com/M-amir1998/StreamForge/internal/analytics/pgproj"
 	"github.com/M-amir1998/StreamForge/internal/broker"
 	"github.com/M-amir1998/StreamForge/internal/config"
@@ -65,6 +68,7 @@ func RunSink(ctx context.Context, cfg config.Sink, log *slog.Logger) error {
 		return tr.NewConsumer(cfg.Consumer.Group, []string{topics.Aggregate}, l)
 	})
 
+	var pruned, pruneErrors atomic.Int64
 	health := lifecycle.NewHealth()
 	health.AddCheck("broker", tr.Ping)
 	health.AddCheck("postgres", db.Ping)
@@ -78,7 +82,7 @@ func RunSink(ctx context.Context, cfg config.Sink, log *slog.Logger) error {
 				"commit_errors": rt.Stats.CommitErrors.Load(), "pauses": rt.Stats.Pauses.Load(),
 				"records": sk.Stats.Records.Load(), "inserted": sk.Stats.Inserted.Load(), "duplicates": sk.Stats.Duplicates.Load(),
 				"invalid": sk.Stats.Invalid.Load(), "divergent": sk.Stats.Divergent.Load(), "store_errors": sk.Stats.StoreErrors.Load(),
-				"dlq_failures": sk.Stats.DLQFailures.Load(),
+				"dlq_failures": sk.Stats.DLQFailures.Load(), "pruned": pruned.Load(), "prune_errors": pruneErrors.Load(),
 			},
 		})
 	})
@@ -91,6 +95,12 @@ func RunSink(ctx context.Context, cfg config.Sink, log *slog.Logger) error {
 		}
 		return nil
 	})
+	if cfg.Prune.Enabled {
+		g.Go(func() error {
+			PruneLoop(gctx, proj, cfg.Prune, &pruned, &pruneErrors, log)
+			return nil
+		})
+	}
 	g.Go(func() error {
 		health.SetReady(true)
 		log.Info("sink ready", "group", cfg.Consumer.Group, "topic", topics.Aggregate)
@@ -107,4 +117,37 @@ func RunSink(ctx context.Context, cfg config.Sink, log *slog.Logger) error {
 		return err
 	})
 	return g.Wait()
+}
+
+// PruneLoop deletes superseded projection revisions every cfg.Every until
+// ctx ends. A round repeats at once while it deletes a full batch, so a
+// backlog drains without waiting a period per batch. Failures are counted
+// and logged; they never stop the sink (pruning is housekeeping).
+func PruneLoop(ctx context.Context, p analytics.Projection, cfg config.ProjectionPrune, pruned, failures *atomic.Int64, log *slog.Logger) {
+	t := time.NewTicker(cfg.Every.Duration)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+		for ctx.Err() == nil {
+			n, err := p.PruneSuperseded(ctx, cfg.After.Duration, cfg.Batch)
+			if err != nil {
+				if ctx.Err() == nil {
+					failures.Add(1)
+					log.Warn("projection prune failed", "err", err)
+				}
+				break
+			}
+			pruned.Add(n)
+			if n > 0 {
+				log.Info("projection pruned", "revisions", n)
+			}
+			if n < int64(cfg.Batch) {
+				break
+			}
+		}
+	}
 }

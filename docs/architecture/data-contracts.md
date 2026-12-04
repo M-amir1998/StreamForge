@@ -123,4 +123,33 @@ the restricted quarantine topic `sf.quarantine.v1` (`kind: quarantine`, no tenan
 processor's malformed envelopes, the aggregator's undecodable `invalid_normalized` records and the sink's
 `invalid_aggregate` records. Everything else goes to `sf.dlq.v1` under its tenant. `stage` and `source_topic` say
 what `original` is: a raw event (processor), a normalized event (aggregator) or an aggregate record (sink).
-Replay tooling must select on them.
+The replay tool selects on them ([replay](replay.md)).
+
+The registry declares each type's metric names (`Metrics` in the schema, the "Metrics extracted" column above,
+including conditional ones). Their union is the query API's metric allowlist.
+
+## Replay headers and audit records
+
+`streamforge dlq replay -execute` republishes a dead letter's `original` unchanged, with headers:
+
+| Header | Value |
+|--------|-------|
+| `sf-replay-id` | this execution's ID, `rp-<yyyymmddThhmmssz>-<16 hex>` (at most 64 bytes of `[A-Za-z0-9._-]`) |
+| `sf-replay-lineage` | earlier replay IDs of the record, comma-separated, oldest first, at most 8 |
+| `sf-tenant` | the tenant (raw topic only, as the gateway sets it) |
+
+A stage that dead-letters a replayed record again copies the headers into `replay_id` and `replay_lineage` of the
+new dead letter. Malformed header values are ignored.
+
+Each execution writes two JSON records to `sf.audit.v1`, keyed by the replay ID:
+
+```json
+{"audit_version":1,"action":"dlq.replay","phase":"intent","replay_id":"rp-…","actor":"ops","tenant_id":"…",
+ "reason":"…","filter":{…},"planned":3,"skipped":0,"at":"…"}
+```
+
+The second record has `phase` `result` and adds `replayed`, `failed` and the first `error`. The intent record is
+acknowledged before anything is replayed.
+
+`streamforge send -outcomes` writes one JSON line per event: `{"event_id","outcome","code"}`, the input of
+`streamforge accounting`.

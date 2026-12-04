@@ -205,3 +205,83 @@ func (a *Admin) Lag(ctx context.Context, group, topic string) (map[int32]broker.
 	}
 	return out, nil
 }
+
+// ReadTopic implements broker.ReadTopic: it lists the start and end
+// offsets, then consumes the partitions directly (no group, no commits)
+// until every partition reached its end offset. ctx bounds the read.
+func ReadTopic(ctx context.Context, cfg Config, topic string, fn func(*broker.Record) error) error {
+	a, err := NewAdmin(cfg)
+	if err != nil {
+		return err
+	}
+	defer a.Close()
+	ends, err := a.adm.ListEndOffsets(ctx, topic)
+	if err != nil {
+		return err
+	}
+	if err := ends.Error(); err != nil {
+		if errors.Is(err, kerr.UnknownTopicOrPartition) {
+			return broker.ErrUnknownTopic
+		}
+		return err
+	}
+	if _, ok := ends[topic]; !ok {
+		return broker.ErrUnknownTopic
+	}
+	starts, err := a.adm.ListStartOffsets(ctx, topic)
+	if err != nil {
+		return err
+	}
+	if err := starts.Error(); err != nil {
+		return err
+	}
+	from := map[int32]kgo.Offset{}
+	remaining := map[int32]int64{}
+	for p, e := range ends[topic] {
+		s, ok := starts.Lookup(topic, p)
+		if !ok {
+			return fmt.Errorf("kafka: no start offset for %s/%d", topic, p)
+		}
+		if e.Offset > s.Offset {
+			from[p], remaining[p] = kgo.NewOffset().At(s.Offset), e.Offset
+		}
+	}
+	if len(remaining) == 0 {
+		return nil
+	}
+	opts := append(cfg.common(), kgo.ConsumePartitions(map[string]map[int32]kgo.Offset{topic: from}), kgo.FetchMaxWait(500*time.Millisecond))
+	cl, err := kgo.NewClient(opts...)
+	if err != nil {
+		return err
+	}
+	defer cl.Close()
+	for len(remaining) > 0 {
+		fs := cl.PollFetches(ctx)
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		var ferr error
+		fs.EachError(func(_ string, _ int32, err error) {
+			if ferr == nil {
+				ferr = err
+			}
+		})
+		if ferr != nil {
+			return ferr
+		}
+		fs.EachRecord(func(kr *kgo.Record) {
+			end, ok := remaining[kr.Partition]
+			if ferr != nil || !ok || kr.Offset >= end {
+				return
+			}
+			ferr = fn(fromKgo(kr))
+			if kr.Offset+1 >= end {
+				delete(remaining, kr.Partition)
+			}
+		})
+		if ferr != nil {
+			return ferr
+		}
+	}
+	return nil
+}

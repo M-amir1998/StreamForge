@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"crypto/tls"
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -14,6 +15,7 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 
 	sfv1 "github.com/M-amir1998/StreamForge/api/proto/streamforge/v1"
+	"github.com/M-amir1998/StreamForge/internal/accounting"
 	"github.com/M-amir1998/StreamForge/internal/app"
 	"github.com/M-amir1998/StreamForge/internal/auth"
 	"github.com/M-amir1998/StreamForge/internal/buildinfo"
@@ -28,7 +30,7 @@ import (
 
 func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	if len(args) == 0 {
-		return fmt.Errorf("%w: expected a service name: ingest | processor | aggregator | sink", errUsage)
+		return fmt.Errorf("%w: expected a service name: ingest | processor | aggregator | sink | query", errUsage)
 	}
 	name := args[0]
 	fs := newFlags("serve "+name, stderr)
@@ -98,6 +100,21 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) erro
 		}
 		log := lifecycle.NewLogger("sink", buildinfo.Get().Version, cfg.LogLevel)
 		return app.RunSink(ctx, cfg, log)
+	case "query":
+		cfg := config.DefaultQuery()
+		if err := config.Load(*path, &cfg, nil); err != nil {
+			return err
+		}
+		if *printCfg {
+			b, err := config.Redacted(cfg)
+			if err != nil {
+				return err
+			}
+			_, err = fmt.Fprintln(stdout, string(b))
+			return err
+		}
+		log := lifecycle.NewLogger("query", buildinfo.Get().Version, cfg.LogLevel)
+		return app.RunQuery(ctx, cfg, log)
 	default:
 		return fmt.Errorf("%w: unknown service %q", errUsage, name)
 	}
@@ -141,8 +158,30 @@ func runSend(ctx context.Context, args []string, stdout, stderr io.Writer) error
 	seed := fs.Uint64("seed", 1, "workload seed (stable event IDs for a seed)")
 	tenantHint := fs.String("tenant", "tenant-a", "tenant label for generated items (the server derives the real tenant from the token)")
 	timeout := fs.Duration("timeout", 2*time.Minute, "overall deadline")
+	outcomes := fs.String("outcomes", "", "write each event's final outcome as JSON lines {event_id, outcome, code} (input of streamforge accounting)")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	var outw *json.Encoder
+	if *outcomes != "" {
+		of, err := os.OpenFile(*outcomes, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+		if err != nil {
+			return err
+		}
+		defer of.Close()
+		outw = json.NewEncoder(of)
+	}
+	record := func(id, outcome, code string) error {
+		if outw == nil {
+			return nil
+		}
+		return outw.Encode(accounting.Attempt{EventID: id, Outcome: outcome, Code: code})
+	}
+	// A batch whose call failed has an unknown outcome for every event.
+	failed := func(subs []*event.Submission) {
+		for _, sub := range subs {
+			_ = record(sub.EventID, string(ingress.OutcomeUnknown), "client_error")
+		}
 	}
 	token := os.Getenv("SF_TOKEN")
 	if p := os.Getenv("SF_TOKEN_FILE"); token == "" && p != "" {
@@ -195,18 +234,27 @@ func runSend(ctx context.Context, args []string, stdout, stderr io.Writer) error
 		if gc != nil {
 			res, err := gc.SendBatch(ctx, subs)
 			if err != nil {
+				failed(subs)
 				return fmt.Errorf("after %d events: %w", sent, err)
 			}
 			for _, r := range res {
-				counts[strings.ToLower(strings.TrimPrefix(r.GetOutcome().String(), "OUTCOME_"))]++
+				o := strings.ToLower(strings.TrimPrefix(r.GetOutcome().String(), "OUTCOME_"))
+				counts[o]++
+				if err := record(r.GetEventId(), o, r.GetCode()); err != nil {
+					return err
+				}
 			}
 		} else {
 			res, err := hc.SendBatch(ctx, subs)
 			if err != nil {
+				failed(subs)
 				return fmt.Errorf("after %d events: %w", sent, err)
 			}
 			for _, r := range res {
 				counts[string(r.Outcome)]++
+				if err := record(r.EventID, string(r.Outcome), r.Code); err != nil {
+					return err
+				}
 			}
 		}
 		sent += k

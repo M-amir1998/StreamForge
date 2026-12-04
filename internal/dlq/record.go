@@ -10,9 +10,11 @@ package dlq
 import (
 	"encoding/json"
 	"fmt"
+	"strings"
 	"time"
 	"unicode/utf8"
 
+	"github.com/M-amir1998/StreamForge/internal/broker"
 	"github.com/M-amir1998/StreamForge/internal/event"
 )
 
@@ -70,6 +72,46 @@ func (r *Record) Key() []byte {
 		return []byte(r.TenantID + "/" + r.EventID)
 	}
 	return []byte(fmt.Sprintf("quarantine/%s/%d/%d", r.SourceTopic, r.SourcePartition, r.SourceOffset))
+}
+
+// Replay headers, set by the replay tool on every record it republishes.
+// The stages that dead-letter a replayed record again copy them into the
+// new record (ReplayID, ReplayLineage), so a record's replay history
+// survives repeated failures.
+const (
+	HeaderReplayID      = "sf-replay-id"
+	HeaderReplayLineage = "sf-replay-lineage" // earlier replay IDs, comma-separated, oldest first
+	// MaxReplayIDLen bounds a replay ID; MaxLineage bounds the lineage kept.
+	MaxReplayIDLen = 64
+	MaxLineage     = 8
+)
+
+// ReplayOf returns the replay ID and lineage carried by r's headers
+// (values that are too long or malformed are ignored).
+func ReplayOf(r *broker.Record) (id string, lineage []string) {
+	if v, ok := r.HeaderValue(HeaderReplayID); ok && len(v) <= MaxReplayIDLen && validReplayID(string(v)) {
+		id = string(v)
+	}
+	if v, ok := r.HeaderValue(HeaderReplayLineage); ok && len(v) <= MaxLineage*(MaxReplayIDLen+1) {
+		for _, p := range strings.Split(string(v), ",") {
+			if p != "" && len(p) <= MaxReplayIDLen && validReplayID(p) && len(lineage) < MaxLineage {
+				lineage = append(lineage, p)
+			}
+		}
+	}
+	return id, lineage
+}
+
+// ValidReplayID reports whether s is a well-formed replay ID.
+func ValidReplayID(s string) bool { return len(s) <= MaxReplayIDLen && validReplayID(s) }
+
+func validReplayID(s string) bool {
+	for _, c := range s {
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_' || c == '.') {
+			return false
+		}
+	}
+	return s != ""
 }
 
 // Truncate bounds s to n bytes on a UTF-8 boundary.

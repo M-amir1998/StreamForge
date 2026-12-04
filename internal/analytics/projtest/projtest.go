@@ -232,6 +232,104 @@ func Run(t *testing.T, open Open) {
 		}
 	})
 
+	t.Run("KeysetPagesAreStableWhileRevisionsArrive", func(t *testing.T) {
+		_, recs := History(t, "proj", 300, 17)
+		p := open(t)
+		half := len(recs) / 2
+		insert(t, p, Rows(recs[:half]), 50)
+		full := latest(t, p, analytics.Query{Stage: "proj", TenantID: "t1"})
+		var paged []*aggregate.Record
+		var after *analytics.Cursor
+		for page := 0; ; page++ {
+			rs, err := p.Latest(ctx, analytics.Query{Stage: "proj", TenantID: "t1", After: after, Limit: 7})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(rs) == 0 {
+				break
+			}
+			paged = append(paged, rs...)
+			after = analytics.CursorOf(rs[len(rs)-1])
+			if page == 2 { // newer revisions (and new windows) arrive between pages
+				insert(t, p, Rows(recs[half:]), 50)
+			}
+		}
+		seen := map[string]bool{}
+		for i, r := range paged {
+			if seen[r.WindowID()] {
+				t.Fatalf("window %s returned twice", r.WindowID())
+			}
+			seen[r.WindowID()] = true
+			if i > 0 && !lessOrder(paged[i-1], r) {
+				t.Fatalf("pages out of order at %d", i)
+			}
+		}
+		// Every window present before paging started is returned once (at
+		// its newest revision when it was read).
+		for _, f := range full {
+			r, _ := aggregate.Decode([]byte(f))
+			if !seen[r.WindowID()] {
+				t.Fatalf("window %s skipped by pagination", r.WindowID())
+			}
+		}
+		q := analytics.Query{Stage: "proj", TenantID: "t1", SizeMS: Spec.Size.Milliseconds()}
+		if n := len(latest(t, p, q)); n == 0 {
+			t.Fatal("size filter matched nothing")
+		}
+		q.SizeMS = 1
+		if n := len(latest(t, p, q)); n != 0 {
+			t.Fatalf("size filter: %d", n)
+		}
+	})
+
+	t.Run("FreshnessAndPruningKeepLatest", func(t *testing.T) {
+		_, recs := History(t, "proj", 200, 19)
+		p := open(t)
+		if f, err := p.Freshness(ctx, "proj", "t1"); err != nil || !f.IsZero() {
+			t.Fatalf("empty freshness %v %v", f, err)
+		}
+		insert(t, p, Rows(recs), 100)
+		f1, err := p.Freshness(ctx, "proj", "t1")
+		if err != nil || f1.IsZero() {
+			t.Fatalf("freshness %v %v", f1, err)
+		}
+		before := map[string][]string{}
+		for _, tenant := range []string{"t1", "t2"} {
+			before[tenant] = latest(t, p, analytics.Query{Stage: "proj", TenantID: tenant})
+		}
+		c0, _ := p.Counts(ctx, "proj")
+		if n, err := p.PruneSuperseded(ctx, time.Hour, 0); err != nil || n != 0 {
+			t.Fatalf("pruned recent revisions: %d %v", n, err)
+		}
+		time.Sleep(20 * time.Millisecond)
+		pruned := int64(0)
+		for {
+			n, err := p.PruneSuperseded(ctx, time.Millisecond, 50)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if n == 0 {
+				break
+			}
+			pruned += n
+		}
+		c1, _ := p.Counts(ctx, "proj")
+		if pruned == 0 || pruned != c0.Revisions-c0.Windows || c1.Revisions != c1.Windows || c1.Windows != c0.Windows || c1.Final != c0.Final {
+			t.Fatalf("pruned %d: before %+v after %+v", pruned, c0, c1)
+		}
+		for _, tenant := range []string{"t1", "t2"} {
+			if !reflect.DeepEqual(before[tenant], latest(t, p, analytics.Query{Stage: "proj", TenantID: tenant})) {
+				t.Fatalf("pruning changed the latest revisions of %s", tenant)
+			}
+		}
+		// A replayed old revision is stored again and pruned again; the
+		// latest stays.
+		insert(t, p, Rows(recs[:5]), 5)
+		if !reflect.DeepEqual(before["t1"], latest(t, p, analytics.Query{Stage: "proj", TenantID: "t1"})) {
+			t.Fatal("a replayed old revision changed the latest")
+		}
+	})
+
 	// The real revision history of a disordered stream, inserted with
 	// different batch boundaries, duplicated and shuffled, gives the same
 	// projection, and it equals the state store.
@@ -265,4 +363,17 @@ func Run(t *testing.T, open Open) {
 			}
 		}
 	})
+}
+
+func lessOrder(a, b *aggregate.Record) bool {
+	switch {
+	case a.AggregationKey != b.AggregationKey:
+		return a.AggregationKey < b.AggregationKey
+	case a.Metric != b.Metric:
+		return a.Metric < b.Metric
+	case a.WindowSizeMS != b.WindowSizeMS:
+		return a.WindowSizeMS < b.WindowSizeMS
+	default:
+		return a.WindowStart.Before(b.WindowStart)
+	}
 }

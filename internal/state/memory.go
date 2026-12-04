@@ -3,6 +3,7 @@ package state
 import (
 	"context"
 	"math/big"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -19,7 +20,7 @@ type Memory struct {
 	mu        sync.Mutex
 	stages    map[string]*memStage
 	owners    map[ownerKey]int64
-	inbox     map[inboxKey]string // -> semantic hash
+	inbox     map[inboxKey]memInbox
 	conflicts map[inboxKey]map[string]bool
 	windows   map[WindowKey]*Window
 	marks     map[markKey]*memMark
@@ -44,6 +45,11 @@ type ownerKey struct {
 }
 
 type inboxKey struct{ tenant, stage, eventID string }
+
+type memInbox struct {
+	hash  string
+	entry InboxEntry
+}
 
 type markKey struct {
 	stage     string
@@ -75,7 +81,7 @@ func (m *Memory) now() time.Time {
 
 // NewMemory returns an empty fake store.
 func NewMemory() *Memory {
-	return &Memory{stages: map[string]*memStage{}, owners: map[ownerKey]int64{}, inbox: map[inboxKey]string{},
+	return &Memory{stages: map[string]*memStage{}, owners: map[ownerKey]int64{}, inbox: map[inboxKey]memInbox{},
 		conflicts: map[inboxKey]map[string]bool{}, windows: map[WindowKey]*Window{}, marks: map[markKey]*memMark{},
 		progress: map[ownerKey]Progress{}}
 }
@@ -144,7 +150,7 @@ func (m *Memory) Apply(ctx context.Context, b Batch) (ApplyResult, error) {
 	existing := map[Identity]string{}
 	for _, id := range b.Identities() {
 		if h, ok := m.inbox[inboxKey{id.TenantID, b.Stage, id.EventID}]; ok {
-			existing[id] = h
+			existing[id] = h.hash
 		}
 	}
 	marks := map[string]window.Mark{}
@@ -226,7 +232,9 @@ func (m *Memory) Apply(ctx context.Context, b Batch) (ApplyResult, error) {
 
 	// Commit point: everything below mutates.
 	for _, c := range p.Applied {
-		m.inbox[inboxKey{c.TenantID, b.Stage, c.EventID}] = c.SemanticHash
+		m.inbox[inboxKey{c.TenantID, b.Stage, c.EventID}] = memInbox{hash: c.SemanticHash, entry: InboxEntry{EventID: c.EventID,
+			EventTime: c.EventTime.UTC(), IngestedAt: c.IngestedAt.UTC(), ProcessedAt: m.now().UTC(), SourceTopic: b.Partition.Topic,
+			SourcePartition: part, SourceOffset: c.Offset}}
 	}
 	for _, cf := range p.Result.Conflicts {
 		k := inboxKey{cf.TenantID, b.Stage, cf.EventID}
@@ -313,6 +321,42 @@ func (m *Memory) Tenants(_ context.Context, stage string) ([]string, error) {
 	return out, nil
 }
 
+// StageDef returns a registered stage's definition (ErrNotRegistered if
+// none).
+func (m *Memory) StageDef(_ context.Context, stage string) (StageDef, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	st := m.stages[stage]
+	if st == nil {
+		return StageDef{}, ErrNotRegistered
+	}
+	return st.def, nil
+}
+
+// WindowsAfter returns a tenant's windows in key order, strictly after the
+// key after (nil: from the beginning).
+func (m *Memory) WindowsAfter(ctx context.Context, stage, tenantID string, after *WindowKey, limit int) ([]Window, error) {
+	all, err := m.Windows(ctx, stage, tenantID, 0)
+	if err != nil {
+		return nil, err
+	}
+	var from WindowKey
+	if after != nil {
+		from = *after
+		from.TenantID = tenantID // the cursor orders within the tenant
+	}
+	out := all[:0]
+	for _, w := range all {
+		if after == nil || lessKey(from, w.Key) {
+			out = append(out, w)
+		}
+	}
+	if limit > 0 && len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}
+
 // Windows implements Store.
 func (m *Memory) Windows(_ context.Context, stage, tenantID string, limit int) ([]Window, error) {
 	m.mu.Lock()
@@ -377,6 +421,44 @@ func (m *Memory) Progress(_ context.Context, stage string, tp broker.TopicPartit
 		return Progress{}, ErrNotFound
 	}
 	return p, nil
+}
+
+// Events returns a tenant's applied identities of a stage in event ID
+// order (byte order), strictly after the ID after ("" starts at the
+// beginning).
+func (m *Memory) Events(_ context.Context, stage, tenantID, after string, limit int) ([]InboxEntry, error) {
+	m.mu.Lock()
+	var out []InboxEntry
+	for k, v := range m.inbox {
+		if k.stage == stage && k.tenant == tenantID && k.eventID > after {
+			out = append(out, v.entry)
+		}
+	}
+	m.mu.Unlock()
+	sort.Slice(out, func(i, j int) bool { return out[i].EventID < out[j].EventID })
+	if limit > 0 && len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}
+
+// Lookup reports which of ids a tenant's stage applied, and which were
+// also seen with conflicting content. Both results are sorted.
+func (m *Memory) Lookup(_ context.Context, stage, tenantID string, ids []string) (applied, conflicted []string, err error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, id := range ids {
+		k := inboxKey{tenantID, stage, id}
+		if _, ok := m.inbox[k]; ok {
+			applied = append(applied, id)
+		}
+		if len(m.conflicts[k]) > 0 {
+			conflicted = append(conflicted, id)
+		}
+	}
+	sort.Strings(applied)
+	sort.Strings(conflicted)
+	return slices.Compact(applied), slices.Compact(conflicted), nil
 }
 
 // InboxCount implements Store.

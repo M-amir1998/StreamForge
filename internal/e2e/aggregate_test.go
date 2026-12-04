@@ -197,7 +197,12 @@ func startAggregatorWith(t *testing.T, b *memory.Broker, store state.Store, stag
 	t.Helper()
 	// The generator's event times are fixed in 2026, so "now" is pinned to
 	// keep the future-skew check deterministic.
-	agg, err := aggregator.New(aggConfig(t, stage, spec), store, b.Producer(), func() time.Time { return t0.Add(time.Hour) })
+	return startAggregatorClock(t, b, store, stage, spec, maxBatch, func() time.Time { return t0.Add(time.Hour) })
+}
+
+func startAggregatorClock(t *testing.T, b *memory.Broker, store state.Store, stage string, spec window.Spec, maxBatch int, now func() time.Time) *aggMember {
+	t.Helper()
+	agg, err := aggregator.New(aggConfig(t, stage, spec), store, b.Producer(), now)
 	if err != nil {
 		t.Fatal(err)
 	}

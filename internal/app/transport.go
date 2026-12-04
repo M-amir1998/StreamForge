@@ -20,9 +20,11 @@ type Transport struct {
 	// NewConsumer joins a consumer group.
 	NewConsumer func(group string, topicNames []string, l broker.GroupListener) (broker.GroupConsumer, error)
 	Admin       broker.OffsetAdmin
-	ensure      func(ctx context.Context, specs []topics.Spec) error
-	ping        func(ctx context.Context) error
-	close       func()
+	// ReadTopic reads a topic without a group (operator tools).
+	ReadTopic broker.ReadTopic
+	ensure    func(ctx context.Context, specs []topics.Spec) error
+	ping      func(ctx context.Context) error
+	close     func()
 }
 
 // EnsureTopics provisions topics idempotently (never deletes or repartitions).
@@ -51,7 +53,8 @@ func OpenTransport(ctx context.Context, cfg config.Broker, log *slog.Logger) (*T
 			NewConsumer: func(group string, names []string, l broker.GroupListener) (broker.GroupConsumer, error) {
 				return b.NewConsumer(group, names, l, memory.ResetEarliest)
 			},
-			Admin: b,
+			Admin:     b,
+			ReadTopic: b.ReadTopic,
 			ensure: func(_ context.Context, specs []topics.Spec) error {
 				for _, s := range specs {
 					if err := b.CreateTopic(s.Name, s.Partitions); err != nil {
@@ -107,7 +110,10 @@ func openKafka(ctx context.Context, cfg config.Broker, log *slog.Logger) (*Trans
 		NewConsumer: func(group string, names []string, l broker.GroupListener) (broker.GroupConsumer, error) {
 			return kafka.NewConsumer(kc, group, names, l)
 		},
-		Admin:  adm,
+		Admin: adm,
+		ReadTopic: func(ctx context.Context, topic string, fn func(*broker.Record) error) error {
+			return kafka.ReadTopic(ctx, kc, topic, fn)
+		},
 		ensure: adm.EnsureTopics,
 		ping:   adm.Ping,
 		close: func() {

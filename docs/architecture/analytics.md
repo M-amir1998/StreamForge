@@ -36,9 +36,13 @@ on the query alone (see [What a ClickHouse backend changes](#what-a-clickhouse-b
 | `kafka_topic`, `kafka_partition`, `kafka_offset` | provenance of the first copy stored |
 | `inserted_at` | projection time |
 
-Rows are never updated or deleted by the sink. A unique index on (stage, tenant, key, metric, size, start,
-revision DESC, with byte-order collation on the text columns) holds one row per window revision and is the
-latest-revision index.
+Rows are never updated. The only deletes are those of the retention job (superseded revisions, see
+[Retention](#retention)). A unique index on (stage, tenant, key, metric, size, start, revision DESC, with
+byte-order collation on the text columns) holds one row per window revision and is the latest-revision
+index. Migration `0002` adds indexes on insertion time:
+
+- per stage and tenant, for the query API's `last_projected_at`;
+- global, for pruning.
 
 The schema is separate (`sf_analytics`, with its own migration bookkeeping, `sf_analytics.schema_migrations`):
 
@@ -78,7 +82,7 @@ What is **not** claimed:
   atomic together.
 - The projection is eventually consistent with the state. Its lag is the relay lag plus the sink lag.
 - There is no read-your-writes guarantee between the aggregator and the projection. A client that needs the
-  newest value reads the state (the direct query backend of milestone 12).
+  newest value reads the state: `backend=state` of the [query API](query.md).
 
 ## Query semantics
 
@@ -101,8 +105,15 @@ ORDER BY aggregation_key, metric, window_size_ms, window_start, revision DESC
 - **Tenant isolation.** Every query requires a stage and a tenant. Nothing returns rows across tenants.
 - **Order.** Results are ordered by key, metric, size and start, in byte order (`COLLATE "C"`), identical to
   the state store's `Windows`.
-- **Plan.** The unique index supplies the `DISTINCT ON` order (`Unique → Index Scan using
-  aggregate_revisions_window`, no Sort node; `TestLatestUsesTheWindowIndex`).
+- **Plan.** The unique index supplies the `DISTINCT ON` order. `TestLatestUsesTheWindowIndex` explains the
+  statement `Latest` runs, prepared as pgx's statement cache prepares it, with one tenant holding about 1%
+  of the table:
+  - a page (with `LIMIT`) is `Unique → Index Scan using aggregate_revisions_window` with no Sort node;
+  - on a later page the keyset comparison is part of the index condition, in the custom and in the generic
+    plan. The statement contains only the filters a query sets: a guarded `NOT $n OR …` predicate could not
+    be an index condition in a generic plan, and every page would read the tenant's revisions from the start;
+  - an unbounded read (timeseries, summary) takes the whole tenant, and scanning another way then sorting is
+    a cost-based choice. With the alternatives disabled, the index still supplies the order.
 
 The in-memory projection (`analytics.Memory`) implements the same semantics for tests and the native demo.
 Both pass the same contract suite (`internal/analytics/projtest`).
@@ -141,15 +152,35 @@ projection equals the state
 `streamforge analytics counts` prints windows, final windows and stored revisions. `streamforge analytics
 latest -tenant t [-key k] [-metric m] [-final] [-limit n]` prints latest revisions as JSON lines.
 
-Reconciliation reads each tenant's windows whole on both sides. Memory is bounded by the largest tenant, which
-is fine for the bounded local workloads; paging arrives with the query API (milestone 12).
+Reconciliation reads each tenant's windows whole on both sides. Memory is bounded by the largest tenant,
+which is fine for the bounded local workloads. The query API pages instead, with the same key order
+(`Projection.Latest` and `WindowsAfter` with a keyset cursor).
 
 ## Retention
 
-The projection keeps every revision. Its size is the number of revisions published, about one per changed
-window per aggregator batch. Pruning superseded provisional revisions is safe for queries, because the latest
-revision is kept, and is planned with the retention work of milestone 12. Until then local workloads are
-bounded by their generators.
+The projection receives about one revision per changed window per aggregator batch. `serve sink` prunes
+superseded revisions (`prune` in `configs/local/sink.json`). Every `every` (1 minute), it deletes up to
+`batch` (10 000) revisions:
+
+- that were inserted more than `after` (24 hours) ago;
+- **and** for which a higher revision of the same window is stored.
+
+A round repeats at once while it deletes full batches. Failures are counted (`prune_errors` in `/status`)
+and never stop the sink.
+
+The latest revision of every window is never deleted, so queries and reconciliation are unaffected
+(`FreshnessAndPruningKeepLatest` on memory and PostgreSQL; `TestPruneLoopKeepsLatestRevisions`: a backlog
+larger than a batch drains, revisions younger than the horizon stay, and the projection still reconciles
+with the state).
+
+Pruning weakens two guarantees for **pruned** revisions only:
+
+- **Replay of old records.** A replay of the aggregate topic that reaches a pruned revision inserts it
+  again, so it is counted as inserted, not as a duplicate. It is pruned again in a later round. Queries
+  never see it, because a higher revision exists. The "replay inserts nothing" evidence below holds for
+  replays within the horizon.
+- **Divergence detection.** A divergent copy of a pruned revision cannot be detected, since there is
+  nothing to compare it with. The latest revision is still compared.
 
 ## What a ClickHouse backend changes
 

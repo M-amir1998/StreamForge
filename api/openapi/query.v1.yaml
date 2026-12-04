@@ -1,0 +1,380 @@
+openapi: 3.0.3
+info:
+  title: StreamForge Analytics Query API
+  version: "1.0.0"
+  description: |
+    Read-only analytics over window aggregates (`streamforge serve query`). Every request needs a
+    bearer token with the `query` scope (`pipeline-status`: `admin`). The tenant comes from the
+    token; no parameter selects another tenant. Unknown or repeated parameters are rejected (400).
+
+    Backends: `projection` (default) reads the analytics projection, the latest revision of each
+    window; it trails the authoritative state by the relay and sink lag, and `meta.last_projected_at`
+    is the tenant's most recent projection insert (a write time, not a lag measurement). `state`
+    reads the authoritative window state directly.
+
+    Values are exact decimals with 6 fraction digits (micro-units, `numeric(38,6)`); sums, minima
+    and maxima are exact, the mean is `sum / count` rounded to 6 decimals, half away from zero.
+    Missing data is `null`, never `0`. Times are UTC, RFC 3339.
+
+    Bounds: rows per page, time range, timeseries points, windows read per request (`scan_limit`),
+    distinct aggregation keys merged (`too_many_keys`), response bytes (`result_too_large`),
+    duration (504 `timeout`) and concurrent requests (429 `overloaded`, `Retry-After`). Limits are
+    configured per deployment (`configs/local/query.json`, `limits`).
+servers:
+  - url: http://127.0.0.1:8081
+    description: local development (plaintext, loopback only)
+security:
+  - bearerAuth: []
+paths:
+  /v1/analytics/windows:
+    get:
+      summary: Latest revision of each window, keyset-paginated
+      description: |
+        Windows of the configured stage, ordered by aggregation key, metric, window size and start
+        (byte order). Pages continue with `cursor` (opaque, bound to the tenant and the filters;
+        `limit` and `backend` may change between pages). Each page is a separate read: a window
+        appears at most once across pages, possibly at a newer revision than an earlier page saw.
+        With `backend=state`, a page that read `max_scan` windows without filling up returns
+        `meta.scan_truncated: true` and a cursor after the last window read.
+      operationId: listWindows
+      parameters:
+        - $ref: "#/components/parameters/metric"
+        - $ref: "#/components/parameters/key"
+        - $ref: "#/components/parameters/fromOptional"
+        - $ref: "#/components/parameters/toOptional"
+        - name: final
+          in: query
+          description: only windows whose latest revision is final
+          schema: { type: boolean, default: false }
+        - $ref: "#/components/parameters/limit"
+        - $ref: "#/components/parameters/cursor"
+        - $ref: "#/components/parameters/backend"
+      responses:
+        "200":
+          description: One page.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, meta]
+                properties:
+                  data: { type: array, items: { $ref: "#/components/schemas/Window" } }
+                  next_cursor: { type: string, description: absent on the last page }
+                  meta: { $ref: "#/components/schemas/Meta" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "422": { $ref: "#/components/responses/Unprocessable" }
+        "429": { $ref: "#/components/responses/Overloaded" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+        "504": { $ref: "#/components/responses/Timeout" }
+  /v1/analytics/timeseries:
+    get:
+      summary: One metric in fixed buckets
+      description: |
+        Buckets `[from + i·resolution, from + (i+1)·resolution)`. Each bucket merges the latest
+        revision of every window starting in it, across aggregation keys unless `key` is given
+        (at most `max_keys` keys). Only for tumbling stages: sliding windows overlap, and merging
+        them would count events more than once (422 `unsupported_stage`). `from` and `to` must be
+        multiples of the resolution since the Unix epoch; the resolution must be the stage window
+        size or an allowed value that is a multiple of it.
+
+        Bucket status: `no_data` (no window; measures null), `provisional` (a window present is not
+        final), `final` (every window present is final; a window without any event has no row, so a
+        late event of another key can still add one until its stream's watermark passes).
+      operationId: timeseries
+      parameters:
+        - $ref: "#/components/parameters/metricRequired"
+        - $ref: "#/components/parameters/key"
+        - $ref: "#/components/parameters/fromRequired"
+        - $ref: "#/components/parameters/toRequired"
+        - name: resolution
+          in: query
+          description: Go duration; the stage window size, or one of 1m, 5m, 15m, 1h, 6h, 24h
+          schema: { type: string, example: 5m }
+        - $ref: "#/components/parameters/backend"
+      responses:
+        "200":
+          description: Every bucket of the range, in order.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, meta]
+                properties:
+                  data: { type: array, items: { $ref: "#/components/schemas/Point" } }
+                  meta: { $ref: "#/components/schemas/Meta" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "422": { $ref: "#/components/responses/Unprocessable" }
+        "429": { $ref: "#/components/responses/Overloaded" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+        "504": { $ref: "#/components/responses/Timeout" }
+  /v1/analytics/summary:
+    get:
+      summary: Per-metric totals over a range
+      description: |
+        One merged aggregate per metric over the windows starting in `[from, to)` (both multiples
+        of the stage window size). Metrics without any window are absent. Tumbling stages only.
+      operationId: summary
+      parameters:
+        - $ref: "#/components/parameters/key"
+        - $ref: "#/components/parameters/fromRequired"
+        - $ref: "#/components/parameters/toRequired"
+        - $ref: "#/components/parameters/backend"
+      responses:
+        "200":
+          description: Metrics in name order.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, meta]
+                properties:
+                  data: { type: array, items: { $ref: "#/components/schemas/MetricSummary" } }
+                  meta: { $ref: "#/components/schemas/Meta" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "422": { $ref: "#/components/responses/Unprocessable" }
+        "429": { $ref: "#/components/responses/Overloaded" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+        "504": { $ref: "#/components/responses/Timeout" }
+  /v1/analytics/events:
+    get:
+      summary: Metadata of processed events, keyset-paginated
+      description: |
+        Identities the aggregation stage applied, in event ID order (byte order), from the state
+        store. Metadata only: no payload, no metric values. `from`/`to` filter on event time; a
+        page that read `max_scan` events without filling up returns `meta.scan_truncated: true`.
+      operationId: listEvents
+      parameters:
+        - $ref: "#/components/parameters/fromOptional"
+        - $ref: "#/components/parameters/toOptional"
+        - $ref: "#/components/parameters/limit"
+        - $ref: "#/components/parameters/cursor"
+      responses:
+        "200":
+          description: One page.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, meta]
+                properties:
+                  data: { type: array, items: { $ref: "#/components/schemas/Event" } }
+                  next_cursor: { type: string }
+                  meta: { $ref: "#/components/schemas/Meta" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "429": { $ref: "#/components/responses/Overloaded" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+        "504": { $ref: "#/components/responses/Timeout" }
+  /v1/analytics/pipeline-status:
+    get:
+      summary: Measured pipeline status (admin scope)
+      description: |
+        Outbox backlog and projection counts of the stage, measured at request time. Stage-wide
+        (all tenants), hence the admin scope. Nothing is estimated.
+      operationId: pipelineStatus
+      responses:
+        "200":
+          description: Status.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, meta]
+                properties:
+                  data: { $ref: "#/components/schemas/PipelineStatus" }
+                  meta: { $ref: "#/components/schemas/Meta" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "429": { $ref: "#/components/responses/Overloaded" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+        "504": { $ref: "#/components/responses/Timeout" }
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+  parameters:
+    metric:
+      name: metric
+      in: query
+      description: metric name from the schema registry
+      schema: { $ref: "#/components/schemas/MetricName" }
+    metricRequired:
+      name: metric
+      in: query
+      required: true
+      schema: { $ref: "#/components/schemas/MetricName" }
+    key:
+      name: key
+      in: query
+      description: exact aggregation key (1..512 bytes UTF-8, no control characters), e.g. `infra.health|host-1`
+      schema: { type: string, maxLength: 512 }
+    fromOptional:
+      name: from
+      in: query
+      description: window start (or event time) at or after, RFC 3339, at most microsecond precision
+      schema: { type: string, format: date-time }
+    toOptional:
+      name: to
+      in: query
+      description: before; `to - from` at most `max_range`
+      schema: { type: string, format: date-time }
+    fromRequired:
+      name: from
+      in: query
+      required: true
+      schema: { type: string, format: date-time }
+    toRequired:
+      name: to
+      in: query
+      required: true
+      schema: { type: string, format: date-time }
+    limit:
+      name: limit
+      in: query
+      description: rows per page, 1..max_rows (default default_rows)
+      schema: { type: integer, minimum: 1 }
+    cursor:
+      name: cursor
+      in: query
+      schema: { type: string, maxLength: 2048 }
+    backend:
+      name: backend
+      in: query
+      schema: { type: string, enum: [projection, state], default: projection }
+  responses:
+    BadRequest:
+      description: |
+        `unknown_parameter`, `repeated_parameter`, `missing_parameter`, `invalid_parameter`,
+        `invalid_cursor`, `range_too_large`, `too_many_points`.
+      content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+    Unauthenticated:
+      description: Missing or invalid bearer token (`WWW-Authenticate` set).
+      content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+    Forbidden:
+      description: The token lacks the required scope.
+      content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+    Unprocessable:
+      description: "`scan_limit`, `too_many_keys`, `result_too_large`, `unsupported_stage`."
+      content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+    Overloaded:
+      description: "`overloaded`: more than max_concurrent requests; retry after `Retry-After` seconds."
+      headers:
+        Retry-After: { schema: { type: integer } }
+      content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+    Unavailable:
+      description: "`backend_unavailable` or `stage_unknown`; retry after `Retry-After` seconds."
+      headers:
+        Retry-After: { schema: { type: integer } }
+      content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+    Timeout:
+      description: "`timeout`: the query exceeded the server's deadline; narrow it."
+      content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+  schemas:
+    MetricName:
+      type: string
+      enum: [battery_pct, cpu_pct, latency_ms, mem_pct, quantity, server_error, temperature_c, unhealthy]
+    Decimal:
+      type: string
+      pattern: '^-?[0-9]+\.[0-9]{6}$'
+      example: "435.000000"
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message, retryable]
+          properties:
+            code: { type: string }
+            message: { type: string }
+            field: { type: string }
+            retryable: { type: boolean }
+    Meta:
+      type: object
+      required: [backend, stage, tenant_id, as_of, rows]
+      properties:
+        backend: { type: string, enum: [projection, state, state+projection] }
+        stage: { type: string }
+        tenant_id: { type: string }
+        as_of: { type: string, format: date-time, description: when the read started }
+        last_projected_at: { type: string, format: date-time, description: "projection backend: the tenant's most recent projection insert" }
+        rows: { type: integer }
+        scan_truncated: { type: boolean }
+        resolution: { type: string }
+        keys: { type: integer, description: distinct aggregation keys merged }
+        windows: { type: integer, description: windows read }
+    Window:
+      type: object
+      properties:
+        aggregation_key: { type: string }
+        event_type: { type: string }
+        entity: { type: string }
+        metric: { type: string }
+        window_start: { type: string, format: date-time }
+        window_end: { type: string, format: date-time }
+        window_size_ms: { type: integer }
+        revision: { type: integer, description: "count while provisional, count + 1 once final" }
+        status: { type: string, enum: [provisional, final] }
+        finalized_by: { type: string, enum: [watermark, end_of_input] }
+        count: { type: integer }
+        sum: { $ref: "#/components/schemas/Decimal" }
+        min: { $ref: "#/components/schemas/Decimal" }
+        max: { $ref: "#/components/schemas/Decimal" }
+        mean: { $ref: "#/components/schemas/Decimal" }
+    Measures:
+      type: object
+      properties:
+        status: { type: string, enum: [no_data, provisional, final] }
+        windows: { type: integer }
+        final_windows: { type: integer }
+        count: { type: integer }
+        sum: { allOf: [{ $ref: "#/components/schemas/Decimal" }], nullable: true }
+        min: { allOf: [{ $ref: "#/components/schemas/Decimal" }], nullable: true }
+        max: { allOf: [{ $ref: "#/components/schemas/Decimal" }], nullable: true }
+        mean: { allOf: [{ $ref: "#/components/schemas/Decimal" }], nullable: true }
+    Point:
+      allOf:
+        - type: object
+          properties:
+            start: { type: string, format: date-time }
+            end: { type: string, format: date-time }
+        - $ref: "#/components/schemas/Measures"
+    MetricSummary:
+      allOf:
+        - type: object
+          properties:
+            metric: { type: string }
+            keys: { type: integer }
+        - $ref: "#/components/schemas/Measures"
+    Event:
+      type: object
+      properties:
+        event_id: { type: string }
+        event_time: { type: string, format: date-time }
+        ingested_at: { type: string, format: date-time }
+        processed_at: { type: string, format: date-time }
+        source_partition: { type: integer }
+        source_offset: { type: integer }
+    PipelineStatus:
+      type: object
+      properties:
+        outbox:
+          type: object
+          properties:
+            pending: { type: integer }
+            parked: { type: integer }
+            oldest_pending_age_seconds: { type: number, nullable: true }
+        projection:
+          type: object
+          properties:
+            windows: { type: integer }
+            final_windows: { type: integer }
+            revisions: { type: integer }

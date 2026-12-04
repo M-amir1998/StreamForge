@@ -17,12 +17,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/M-amir1998/StreamForge/internal/accounting"
 	"github.com/M-amir1998/StreamForge/internal/analytics"
 	"github.com/M-amir1998/StreamForge/internal/analytics/pgproj"
 	"github.com/M-amir1998/StreamForge/internal/config"
 	"github.com/M-amir1998/StreamForge/internal/state"
 	"github.com/M-amir1998/StreamForge/internal/state/postgres/pgtest"
 	"github.com/M-amir1998/StreamForge/internal/state/statetest"
+	"github.com/M-amir1998/StreamForge/internal/topics"
 )
 
 // serve ingest → Kafka → serve processor → Kafka → serve aggregator →
@@ -39,8 +41,10 @@ func TestIngestProcessorAggregatorKafkaPostgres(t *testing.T) {
 	tenant := fmt.Sprintf("tenant-agg-%d", run%1_000_000_000)
 	dir := t.TempDir()
 	sum := sha256.Sum256([]byte("tok"))
+	qsum := sha256.Sum256([]byte("qtok"))
 	tf := filepath.Join(dir, "tokens.json")
-	if err := os.WriteFile(tf, []byte(`[{"token_sha256":"`+hex.EncodeToString(sum[:])+`","subject":"t","tenant_id":"`+tenant+`","scopes":["ingest"]}]`), 0o600); err != nil {
+	if err := os.WriteFile(tf, []byte(`[{"token_sha256":"`+hex.EncodeToString(sum[:])+`","subject":"t","tenant_id":"`+tenant+`","scopes":["ingest"]},`+
+		`{"token_sha256":"`+hex.EncodeToString(qsum[:])+`","subject":"q","tenant_id":"`+tenant+`","scopes":["query"]}]`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	icfg := config.DefaultIngest()
@@ -60,9 +64,13 @@ func TestIngestProcessorAggregatorKafkaPostgres(t *testing.T) {
 	scfg.Consumer.Group = fmt.Sprintf("it-sink-%d", run)
 	scfg.Consumer.CommitInterval = config.Duration{Duration: 100 * time.Millisecond}
 	scfg.Postgres.DSN, scfg.Postgres.Password = db.DSN, db.Password // projection schema in the same database
+	qcfg := config.DefaultQuery()
+	qcfg.HTTPAddr, qcfg.AdminAddr, qcfg.TokensFile, qcfg.Stage = freeAddr(t), freeAddr(t), tf, acfg.StateStage
+	qcfg.State.DSN, qcfg.State.Password = db.DSN, db.Password
+	qcfg.Postgres.DSN, qcfg.Postgres.Password = db.DSN, db.Password
 
 	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan error, 4)
+	done := make(chan error, 5)
 	go func() { done <- RunIngest(ctx, icfg, slog.New(slog.DiscardHandler)) }()
 	waitReady(t, "http://"+icfg.AdminAddr+"/readyz")
 	go func() { done <- RunProcessor(ctx, pcfg, slog.New(slog.DiscardHandler)) }()
@@ -71,9 +79,11 @@ func TestIngestProcessorAggregatorKafkaPostgres(t *testing.T) {
 	waitReady(t, "http://"+acfg.AdminAddr+"/readyz")
 	go func() { done <- RunSink(ctx, scfg, slog.New(slog.DiscardHandler)) }()
 	waitReady(t, "http://"+scfg.AdminAddr+"/readyz")
+	go func() { done <- RunQuery(ctx, qcfg, slog.New(slog.DiscardHandler)) }()
+	waitReady(t, "http://"+qcfg.AdminAddr+"/readyz")
 	defer func() {
 		cancel()
-		for range 4 {
+		for range 5 {
 			if err := <-done; err != nil {
 				t.Error(err)
 			}
@@ -101,6 +111,7 @@ func TestIngestProcessorAggregatorKafkaPostgres(t *testing.T) {
 			Metrics: []state.Metric{{Name: "cpu_pct", Micro: int64(i) * 1_000_000}, {Name: "mem_pct", Micro: 1_000_000}, {Name: "unhealthy", Micro: unhealthy}}})
 	}
 	body := `{"events":[` + strings.Join(events, ",") + `]}`
+	var attempts []accounting.Attempt
 	for range 2 { // the second submission is a client retry of the same batch
 		req, _ := http.NewRequest(http.MethodPost, "http://"+icfg.HTTPAddr+"/v1/events/batch", strings.NewReader(body))
 		req.Header.Set("Authorization", "Bearer tok")
@@ -109,10 +120,15 @@ func TestIngestProcessorAggregatorKafkaPostgres(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		resp.Body.Close()
-		if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusAccepted {
-			t.Fatalf("batch status %d", resp.StatusCode)
+		var br struct {
+			Results []accounting.Attempt `json:"results"`
 		}
+		err = json.NewDecoder(resp.Body).Decode(&br)
+		resp.Body.Close()
+		if err != nil || resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusAccepted {
+			t.Fatalf("batch status %d: %v", resp.StatusCode, err)
+		}
+		attempts = append(attempts, br.Results...)
 	}
 
 	store := pgtest.Open(t, db) // reads the database the aggregator writes
@@ -187,6 +203,75 @@ func TestIngestProcessorAggregatorKafkaPostgres(t *testing.T) {
 		}
 		time.Sleep(200 * time.Millisecond) // polling another service's output
 	}
-	t.Logf("serve aggregator: 60 submissions (30 unique), applied %d, duplicates %d, windows equal the oracle; relay published all %d window revisions; serve sink projected them: %d windows reconcile with the state",
+	// serve query answers from the projection and from the state alike.
+	for _, be := range []string{"projection", "state"} {
+		var ts struct {
+			Data []struct {
+				Status string
+				Count  int64
+				Sum    *string
+			}
+			Meta struct{ Backend string }
+		}
+		queryGet(t, qcfg.HTTPAddr, "/v1/analytics/timeseries?metric=cpu_pct&resolution=1m&backend="+be+
+			"&from="+minute.Format(time.RFC3339)+"&to="+minute.Add(2*time.Minute).Format(time.RFC3339), &ts)
+		if len(ts.Data) != 2 || ts.Data[0].Count != 30 || ts.Data[0].Sum == nil || *ts.Data[0].Sum != "435.000000" ||
+			ts.Data[1].Status != "no_data" || ts.Meta.Backend != be {
+			t.Fatalf("%s timeseries: %+v", be, ts)
+		}
+		var ws struct{ Data []json.RawMessage }
+		queryGet(t, qcfg.HTTPAddr, "/v1/analytics/windows?limit=1000&backend="+be, &ws)
+		if len(ws.Data) != rep.StateWindows {
+			t.Fatalf("%s windows: %d, state has %d", be, len(ws.Data), rep.StateWindows)
+		}
+	}
+	// The accounting report over the client's outcomes: every accepted ID
+	// is processed, and the duplicate submissions are counted as such.
+	tr, err := OpenTransport(context.Background(), pcfg.Broker, slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tr.Close()
+	lag := func(ctx context.Context) (int64, error) {
+		var total int64
+		for group, topic := range map[string]string{pcfg.Consumer.Group: topics.Raw, acfg.Consumer.Group: topics.Normalized} {
+			ls, err := tr.Admin.Lag(ctx, group, topic)
+			if err != nil {
+				return -1, err
+			}
+			for _, l := range ls {
+				if l.Lag < 0 {
+					return -1, nil
+				}
+				total += l.Lag
+			}
+		}
+		return total, nil
+	}
+	acc, err := accounting.Run(context.Background(), accounting.Sources{Lookup: store.Lookup, Windows: store.Windows, ReadDLQ: tr.ReadTopic, Lag: lag},
+		tenant, acfg.StateStage, attempts, 30*time.Second, 200*time.Millisecond)
+	if err != nil || !acc.ZeroLoss || !acc.Settled || acc.IDs != 30 || acc.DuplicateAttempts != 30 || acc.Classes[accounting.ClassProcessed] != 30 || acc.Windows != 9 {
+		t.Fatalf("accounting %+v %v", acc, err)
+	}
+	t.Logf("accounting: %s", acc.Statement)
+	t.Logf("serve aggregator: 60 submissions (30 unique), applied %d, duplicates %d, windows equal the oracle; relay published all %d window revisions; serve sink projected them: %d windows reconcile with the state; serve query returned them from both backends",
 		st.Stats["applied"], st.Stats["duplicates"], st.Outbox.Published, rep.Matching)
+}
+
+func queryGet(t *testing.T, addr, path string, out any) {
+	t.Helper()
+	req, _ := http.NewRequest(http.MethodGet, "http://"+addr+path, nil)
+	req.Header.Set("Authorization", "Bearer qtok")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("%s: %d %s", path, resp.StatusCode, raw)
+	}
+	if err := json.Unmarshal(raw, out); err != nil {
+		t.Fatalf("%s: %v", path, err)
+	}
 }

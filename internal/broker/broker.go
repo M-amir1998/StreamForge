@@ -149,6 +149,13 @@ type PartitionLag struct {
 	Lag       int64 // End - max(Committed, start); -1 if unknown
 }
 
+// ReadTopic reads every partition of a topic from its start offset to the
+// end offset observed when the call began, calling fn for each record in
+// offset order per partition. It uses no consumer group and commits
+// nothing; records appended during the read are not returned. An error
+// from fn stops the read and is returned.
+type ReadTopic func(ctx context.Context, topic string, fn func(*Record) error) error
+
 // Errors shared by implementations.
 var (
 	ErrNotOwner        = errors.New("broker: partition not owned by this member")

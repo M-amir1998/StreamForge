@@ -147,6 +147,22 @@ func (b *Broker) Records(topicName string, partition int32) []broker.Record {
 	return slices.Clone(t.parts[partition].recs)
 }
 
+// ReadTopic implements broker.ReadTopic over a snapshot of the topic.
+func (b *Broker) ReadTopic(ctx context.Context, topic string, fn func(*broker.Record) error) error {
+	if _, err := b.Partitions(topic); err != nil {
+		return err
+	}
+	for _, r := range b.AllRecords(topic) {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := fn(&r); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // AllRecords returns all retained records of a topic ordered by partition then offset.
 func (b *Broker) AllRecords(topicName string) []broker.Record {
 	n, err := b.Partitions(topicName)

@@ -150,3 +150,65 @@ func TestSinkConfig(t *testing.T) {
 		t.Fatal("inline projection password accepted")
 	}
 }
+
+func TestQueryConfig(t *testing.T) {
+	c := DefaultQuery()
+	c.TokensFile = "tokens.json"
+	if err := c.Validate(); err != nil {
+		t.Fatalf("defaults: %v", err)
+	}
+	for name, mut := range map[string]func(*Query){
+		"tokens":    func(c *Query) { c.TokensFile = "" },
+		"stage":     func(c *Query) { c.Stage = "" },
+		"public":    func(c *Query) { c.HTTPAddr = "0.0.0.0:8081" },
+		"migrate":   func(c *Query) { c.Postgres.Migrate = true },
+		"state dsn": func(c *Query) { c.State.DSN = "" },
+		"timeout":   func(c *Query) { c.Limits.Timeout = Duration{} },
+	} {
+		c := DefaultQuery()
+		c.TokensFile = "tokens.json"
+		mut(&c)
+		if c.Validate() == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+	// Two databases, two sets of variables.
+	q := DefaultQuery()
+	if err := Load("", &q, env(map[string]string{"SF_POSTGRES_DSN": "postgres://state@h/db", "SF_ANALYTICS_POSTGRES_DSN": "postgres://proj@h2/db",
+		"SF_QUERY_MAX_ROWS": "50"})); err != nil || q.State.DSN != "postgres://state@h/db" || q.Postgres.DSN != "postgres://proj@h2/db" || q.Limits.MaxRows != 50 {
+		t.Fatalf("%v %+v", err, q)
+	}
+	s := DefaultSink()
+	s.Prune.After = Duration{time.Second}
+	if s.Validate() == nil {
+		t.Fatal("prune after 1s accepted")
+	}
+}
+
+// The local profile's files load strictly and validate.
+func TestLocalConfigsValidate(t *testing.T) {
+	type validator interface{ Validate() error }
+	for file, cfg := range map[string]validator{
+		"ingest.json": new(Ingest), "processor.json": new(Processor), "aggregator.json": new(Aggregator),
+		"sink.json": new(Sink), "query.json": new(Query),
+	} {
+		switch c := cfg.(type) {
+		case *Ingest:
+			*c = DefaultIngest()
+		case *Processor:
+			*c = DefaultProcessor()
+		case *Aggregator:
+			*c = DefaultAggregator()
+		case *Sink:
+			*c = DefaultSink()
+		case *Query:
+			*c = DefaultQuery()
+		}
+		if err := Load("../../configs/local/"+file, cfg, env(nil)); err != nil {
+			t.Fatalf("%s: %v", file, err)
+		}
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("%s: %v", file, err)
+		}
+	}
+}

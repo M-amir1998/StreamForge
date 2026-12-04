@@ -65,6 +65,26 @@ All notable changes are recorded here. The project has not made a release yet.
   dead letters `invalid_aggregate` and `aggregate_divergent`, fail closed on projection or DLQ outages;
   `streamforge analytics reconcile [-strict] [-tenant t] | latest | counts`.
 - Migrator runs independent migration sets (schema and bookkeeping table per set).
+- Analytics query API (`internal/query`, `serve query`, `configs/local/query.json`, `api/openapi/query.v1.yaml`):
+  windows, timeseries, summary, event metadata and admin pipeline status; tenant from the bearer token, strict
+  per-endpoint parameter allowlists, metric allowlist from the schema registry, projection or direct-state
+  backend, keyset cursors bound to tenant and filters, exact decimal merging (mean rounded to 6 decimals),
+  `no_data` buckets with null measures, bounds on range, rows, points, scan, keys, response bytes, duration
+  (504) and concurrency (429), read-only database pools with a server statement timeout; sample client
+  `streamforge query`.
+- State store: keyset paging of windows (`WindowsAfter`), stage definitions (`StageDef`), event metadata pages
+  (`Events`) and identity lookup (`Lookup`); migrations `0004_inbox_byte_order.sql` (byte-order event IDs) and
+  `0005_window_byte_order.sql` (byte-order window keys: a page is a primary-key range scan).
+- Projection: keyset cursors, window-size filter, last insert time (`Freshness`), pruning of superseded
+  revisions (`PruneSuperseded`, run by `serve sink`, `prune` config); migration `0002` (insertion-time indexes).
+- Dead-letter tooling (`internal/replay`, `streamforge dlq list | replay`): bounded, tenant-scoped scans of the
+  DLQ and quarantine topics without a consumer group (`broker.ReadTopic`), dry-run plans, execution with an
+  admin token and audit reason, intent and result audit records on `sf.audit.v1`, replay IDs and lineage in
+  headers (`sf-replay-id`, `sf-replay-lineage`) copied into new dead letters.
+- Event accounting (`internal/accounting`, `streamforge accounting`, `streamforge send -outcomes`): every event ID
+  of a client fixture classified at an observation cutoff after a settle time; zero loss claimed only when no
+  accepted ID is pending or unaccounted.
+- Schema registry declares each type's metric names (`MetricNames`).
 - Versioned aggregate records (`internal/aggregate`): deterministic `output_id`, strict decoding, and the
   consumer reduction `View` (highest revision wins, identical duplicates, divergence detection).
 - Local quality gate scripts, containerized race tests, fuzz smoke runner, Jenkinsfile.

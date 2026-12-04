@@ -173,10 +173,8 @@ func (p *Processor) count(o pipeline.Outcome) {
 
 // replayID extracts the replay attempt ID header set by the replay tool.
 func replayID(r *broker.Record) string {
-	if v, ok := r.HeaderValue("sf-replay-id"); ok && len(v) <= 64 {
-		return string(v)
-	}
-	return ""
+	id, _ := dlq.ReplayOf(r)
+	return id
 }
 
 // effect builds the broker record to publish for an outcome (nil for FILTERED).
@@ -203,8 +201,9 @@ func (p *Processor) effect(ctx context.Context, in *broker.Record, o pipeline.Ou
 		d := &dlq.Record{
 			Kind: dlq.KindDeadLetter, SourceTopic: in.Topic, SourcePartition: in.Partition, SourceOffset: in.Offset,
 			Stage: Stage, ProcessingVersion: p.pipe.TransformVersion(), ReasonCode: o.Reason, ErrorDetail: o.Detail,
-			Attempts: attempt, FirstFailureAt: first.UTC(), LastFailureAt: now, ReplayID: replayID(in),
+			Attempts: attempt, FirstFailureAt: first.UTC(), LastFailureAt: now,
 		}
+		d.ReplayID, d.ReplayLineage = dlq.ReplayOf(in)
 		topic := topics.DLQ
 		if o.Envelope == nil {
 			d.Kind, topic = dlq.KindQuarantine, topics.Quarantine

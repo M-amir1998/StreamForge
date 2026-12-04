@@ -362,6 +362,7 @@ func (a *Aggregator) letter(ctx context.Context, in *broker.Record, reason, deta
 		SourceTopic: in.Topic, SourcePartition: in.Partition, SourceOffset: in.Offset, Stage: Stage,
 		ProcessingVersion: a.cfg.StateStage, ReasonCode: reason, ErrorDetail: dlq.Truncate(detail, 1024),
 		Attempts: attempt, FirstFailureAt: first.UTC(), LastFailureAt: now}
+	d.ReplayID, d.ReplayLineage = dlq.ReplayOf(in)
 	d.SetOriginal(in.Value)
 	topic := topics.DLQ
 	if d.TenantID == "" { // undecodable: no trustworthy tenant, restricted quarantine

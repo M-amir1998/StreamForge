@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -195,6 +196,41 @@ func TestMetrics(t *testing.T) {
 	k := TemperatureV1{DeviceID: "d", Value: 273.15, Unit: "K"}
 	if got := k.Celsius(); got != 0 {
 		t.Fatalf("K->C = %v", got)
+	}
+}
+
+// Every metric a payload produces is declared in its schema's allowlist,
+// including conditional ones (battery_pct only when present).
+func TestMetricAllowlistCoversPayloads(t *testing.T) {
+	r := Builtin()
+	bat := 50.0
+	payloads := map[string]Payload{
+		"device.temperature": TemperatureV1{DeviceID: "d", Value: 20, Unit: "C", BatteryPct: &bat},
+		"http.request":       HTTPRequestV1{Service: "s", Route: "/", Method: "GET", Status: 503, LatencyMS: 3},
+		"inventory.level":    InventoryLevelV1{SKU: "a", Warehouse: "w", Quantity: 1},
+		"infra.health":       InfraHealthV1{Host: "h", CPUPct: 1, MemPct: 2},
+	}
+	if len(payloads) != len(r.List()) {
+		t.Fatalf("test covers %d of %d schemas", len(payloads), len(r.List()))
+	}
+	for _, s := range r.List() {
+		p := payloads[s.Ref.Type]
+		if p == nil {
+			t.Fatalf("no payload for %s", s.Ref)
+		}
+		got := map[string]bool{}
+		for _, m := range p.Metrics() {
+			got[m.Name] = true
+			if !slices.Contains(s.Metrics, m.Name) {
+				t.Fatalf("%s produces undeclared metric %q", s.Ref, m.Name)
+			}
+		}
+		if len(got) != len(s.Metrics) {
+			t.Fatalf("%s declares %v, a full payload produces %v", s.Ref, s.Metrics, got)
+		}
+	}
+	if n := len(r.MetricNames()); n != 8 {
+		t.Fatalf("metric names %v", r.MetricNames())
 	}
 }
 

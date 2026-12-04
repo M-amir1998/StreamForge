@@ -396,6 +396,17 @@ type Sink struct {
 	Broker   Broker            `json:"broker"`
 	Consumer Consumer          `json:"consumer"`
 	Postgres AnalyticsPostgres `json:"postgres"`
+	Prune    ProjectionPrune   `json:"prune"`
+}
+
+// ProjectionPrune deletes superseded revisions (a higher revision of the
+// same window is stored) inserted more than After ago, Batch rows at a time
+// every Every. The latest revision of every window is never deleted.
+type ProjectionPrune struct {
+	Enabled bool     `json:"enabled" env:"SF_SINK_PRUNE_ENABLED"`
+	After   Duration `json:"after" env:"SF_SINK_PRUNE_AFTER"`
+	Every   Duration `json:"every" env:"SF_SINK_PRUNE_EVERY"`
+	Batch   int      `json:"batch" env:"SF_SINK_PRUNE_BATCH"`
 }
 
 // DefaultSink returns the sink defaults.
@@ -408,6 +419,7 @@ func DefaultSink() Sink {
 			CommitInterval: Duration{time.Second}, DrainTimeout: Duration{10 * time.Second}},
 		Postgres: AnalyticsPostgres{DSN: "postgres://streamforge@127.0.0.1:5432/streamforge?sslmode=disable", MaxConns: 4,
 			TxTimeout: Duration{5 * time.Second}, LockTimeout: Duration{2 * time.Second}, Migrate: true},
+		Prune: ProjectionPrune{Enabled: true, After: Duration{24 * time.Hour}, Every: Duration{time.Minute}, Batch: 10_000},
 	}
 }
 
@@ -427,6 +439,80 @@ func (c *Sink) Validate() error {
 	}
 	if c.Postgres.TxTimeout.Duration >= c.Consumer.DrainTimeout.Duration {
 		return errors.New("config: postgres.tx_timeout must be below consumer.drain_timeout")
+	}
+	if c.Prune.Enabled && (c.Prune.After.Duration < time.Minute || c.Prune.Every.Duration < time.Second || c.Prune.Batch < 1 || c.Prune.Batch > 1_000_000) {
+		return errors.New("config: prune needs after >= 1m, every >= 1s and batch in [1,1e6]")
+	}
+	return nil
+}
+
+// Query configures the analytics query API (serve query). It reads the
+// projection (postgres, SF_ANALYTICS_POSTGRES_*) and the state database
+// (state, SF_POSTGRES_*) through read-only pools; it never migrates.
+type Query struct {
+	Common
+	HTTPAddr   string            `json:"http_addr" env:"SF_QUERY_HTTP_ADDR"`
+	TokensFile string            `json:"tokens_file" env:"SF_TOKENS_FILE"`
+	Stage      string            `json:"stage" env:"SF_QUERY_STAGE"` // the aggregator's state_stage
+	State      Postgres          `json:"state"`
+	Postgres   AnalyticsPostgres `json:"postgres"`
+	Limits     QueryLimits       `json:"limits"`
+}
+
+// QueryLimits bounds every request.
+type QueryLimits struct {
+	MaxRows          int      `json:"max_rows" env:"SF_QUERY_MAX_ROWS"`
+	DefaultRows      int      `json:"default_rows" env:"SF_QUERY_DEFAULT_ROWS"`
+	MaxRange         Duration `json:"max_range" env:"SF_QUERY_MAX_RANGE"`
+	MaxPoints        int      `json:"max_points" env:"SF_QUERY_MAX_POINTS"`
+	MaxScan          int      `json:"max_scan" env:"SF_QUERY_MAX_SCAN"`
+	MaxKeys          int      `json:"max_keys" env:"SF_QUERY_MAX_KEYS"`
+	MaxResponseBytes int      `json:"max_response_bytes" env:"SF_QUERY_MAX_RESPONSE_BYTES"`
+	Timeout          Duration `json:"timeout" env:"SF_QUERY_TIMEOUT"`
+	MaxConcurrent    int      `json:"max_concurrent" env:"SF_QUERY_MAX_CONCURRENT"`
+}
+
+// DefaultQuery returns the query service defaults.
+func DefaultQuery() Query {
+	pg := func() Postgres {
+		return Postgres{DSN: "postgres://streamforge@127.0.0.1:5432/streamforge?sslmode=disable", MaxConns: 4,
+			TxTimeout: Duration{5 * time.Second}, LockTimeout: Duration{2 * time.Second}}
+	}
+	return Query{
+		Common: DefaultCommon("127.0.0.1:9185"), HTTPAddr: "127.0.0.1:8081", Stage: "agg.v2",
+		State: pg(), Postgres: AnalyticsPostgres(pg()),
+		Limits: QueryLimits{MaxRows: 1000, DefaultRows: 100, MaxRange: Duration{31 * 24 * time.Hour}, MaxPoints: 1500, MaxScan: 50_000,
+			MaxKeys: 1000, MaxResponseBytes: 4 << 20, Timeout: Duration{3 * time.Second}, MaxConcurrent: 16},
+	}
+}
+
+// Validate checks the query configuration (the limits themselves are
+// checked by the query package).
+func (c *Query) Validate() error {
+	if err := c.ValidateCommon(); err != nil {
+		return err
+	}
+	if err := CheckListenAddr("http_addr", c.HTTPAddr, c.AllowPublicBind); err != nil {
+		return err
+	}
+	switch {
+	case c.HTTPAddr == "":
+		return errors.New("config: http_addr is required")
+	case c.TokensFile == "":
+		return errors.New("config: tokens_file (SF_TOKENS_FILE) is required: the query API never runs unauthenticated")
+	case c.Stage == "" || len(c.Stage) > 128:
+		return errors.New("config: stage (the aggregator's state_stage) is required")
+	case c.State.Migrate || c.Postgres.Migrate:
+		return errors.New("config: the query service never migrates; set migrate false")
+	}
+	if err := c.State.Validate(); err != nil {
+		return fmt.Errorf("state: %w", err)
+	}
+	if err := c.Postgres.Validate(); err != nil {
+		return err
+	}
+	if c.Limits.Timeout.Duration <= 0 || c.Limits.Timeout.Duration > time.Minute {
+		return errors.New("config: limits.timeout must be in (0,1m]")
 	}
 	return nil
 }
