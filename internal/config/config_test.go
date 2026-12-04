@@ -121,3 +121,22 @@ func TestAggregatorConfig(t *testing.T) {
 		t.Fatal("inline password accepted")
 	}
 }
+
+func TestSinkConfig(t *testing.T) {
+	c := DefaultSink()
+	if err := c.Validate(); err != nil {
+		t.Fatalf("defaults: %v", err)
+	}
+	for name, mut := range map[string]func(*Sink){
+		"tx timeout": func(c *Sink) { c.Postgres.TxTimeout = c.Consumer.DrainTimeout },
+		"dsn":        func(c *Sink) { c.Postgres.DSN = "" },
+		"group":      func(c *Sink) { c.Consumer.Group = "" },
+		"admin":      func(c *Sink) { c.AdminAddr = "0.0.0.0:9184" },
+	} {
+		c := DefaultSink()
+		mut(&c)
+		if c.Validate() == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+}

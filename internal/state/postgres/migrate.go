@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io/fs"
 	"path"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -80,7 +81,30 @@ const migrationLock = 0x5f53_4d49_4752 // arbitrary project-wide advisory lock k
 // completely and is not recorded. Applied migrations are verified by checksum.
 // It never drops or rewrites existing objects.
 func Migrate(ctx context.Context, pool *pgxpool.Pool, fsys fs.FS) (applied []int, err error) {
-	ms, err := LoadMigrations(fsys)
+	return MigrateSet(ctx, pool, Set{FS: fsys, Table: "sf_schema_migrations"})
+}
+
+// Set is an independent migration sequence with its own bookkeeping table.
+// Schema, if set, is created first and holds the bookkeeping table (the
+// analytics projection keeps its schema separate from the state store's).
+type Set struct {
+	FS     fs.FS
+	Schema string // optional; a plain identifier
+	Table  string // bookkeeping table name (plain identifier)
+}
+
+var identRE = regexp.MustCompile(`^[a-z_][a-z0-9_]{0,62}$`)
+
+// MigrateSet applies a migration set (see Migrate).
+func MigrateSet(ctx context.Context, pool *pgxpool.Pool, set Set) (applied []int, err error) {
+	if !identRE.MatchString(set.Table) || (set.Schema != "" && !identRE.MatchString(set.Schema)) {
+		return nil, errors.New("migrate: schema and table must be plain lowercase identifiers")
+	}
+	table := set.Table
+	if set.Schema != "" {
+		table = set.Schema + "." + set.Table
+	}
+	ms, err := LoadMigrations(set.FS)
 	if err != nil {
 		return nil, err
 	}
@@ -90,14 +114,19 @@ func Migrate(ctx context.Context, pool *pgxpool.Pool, fsys fs.FS) (applied []int
 		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, int64(migrationLock)); err != nil {
 			return err
 		}
-		_, err := tx.Exec(ctx, `CREATE TABLE IF NOT EXISTS sf_schema_migrations (
+		if set.Schema != "" {
+			if _, err := tx.Exec(ctx, `CREATE SCHEMA IF NOT EXISTS `+set.Schema); err != nil {
+				return err
+			}
+		}
+		_, err := tx.Exec(ctx, `CREATE TABLE IF NOT EXISTS `+table+` (
 			version integer PRIMARY KEY, name text NOT NULL, checksum char(64) NOT NULL, applied_at timestamptz NOT NULL DEFAULT now())`)
 		return err
 	}); err != nil {
 		return nil, fmt.Errorf("migrate: bookkeeping table: %w", err)
 	}
 	for _, m := range ms {
-		did, err := applyOne(ctx, pool, m)
+		did, err := applyOne(ctx, pool, table, m)
 		if err != nil {
 			return applied, err
 		}
@@ -108,7 +137,7 @@ func Migrate(ctx context.Context, pool *pgxpool.Pool, fsys fs.FS) (applied []int
 	return applied, nil
 }
 
-func applyOne(ctx context.Context, pool *pgxpool.Pool, m Migration) (bool, error) {
+func applyOne(ctx context.Context, pool *pgxpool.Pool, table string, m Migration) (bool, error) {
 	tx, err := pool.BeginTx(ctx, pgx.TxOptions{})
 	if err != nil {
 		return false, err
@@ -118,7 +147,7 @@ func applyOne(ctx context.Context, pool *pgxpool.Pool, m Migration) (bool, error
 		return false, err
 	}
 	var sum string
-	err = tx.QueryRow(ctx, `SELECT checksum FROM sf_schema_migrations WHERE version = $1`, m.Version).Scan(&sum)
+	err = tx.QueryRow(ctx, `SELECT checksum FROM `+table+` WHERE version = $1`, m.Version).Scan(&sum)
 	switch {
 	case err == nil:
 		if sum != m.Checksum {
@@ -131,7 +160,7 @@ func applyOne(ctx context.Context, pool *pgxpool.Pool, m Migration) (bool, error
 	if _, err := tx.Exec(ctx, m.SQL); err != nil {
 		return false, fmt.Errorf("migrate: version %d (%s): %w", m.Version, m.Name, err)
 	}
-	if _, err := tx.Exec(ctx, `INSERT INTO sf_schema_migrations (version, name, checksum) VALUES ($1, $2, $3)`, m.Version, m.Name, m.Checksum); err != nil {
+	if _, err := tx.Exec(ctx, `INSERT INTO `+table+` (version, name, checksum) VALUES ($1, $2, $3)`, m.Version, m.Name, m.Checksum); err != nil {
 		return false, err
 	}
 	return true, tx.Commit(ctx)

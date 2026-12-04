@@ -1,6 +1,6 @@
 # Project status
 
-Last updated: 2026-12-04. This file is the recovery point for resumed sessions: read it, then
+Last updated: 2026-12-05. This file is the recovery point for resumed sessions: read it, then
 `git log --oneline`, then `scripts/check.sh --quick`.
 
 ## Milestones
@@ -17,7 +17,8 @@ Last updated: 2026-12-04. This file is the recovery point for resumed sessions: 
 | 8 | PostgreSQL state: inbox, exact windows, progress, fencing, migrations, `serve aggregator` | done, pushed | d6b818b |
 | 9 | Event-time windows: watermarks, late policy, sliding windows | done, pushed | f4c69e3, 63212f8, ae734cb, fe8c551 |
 | 10 | Transactional outbox, content-derived revisions, relay to `sf.aggregate.v1` | done, pushed | c130345, 234eb75 |
-| 11–18 | see docs/development/IMPLEMENTATION_PLAN.md | planned | — |
+| 11 | Analytics projection (PostgreSQL backend; ClickHouse blocked by disk), sink, reconciliation | done, pushed | (this commit) |
+| 12–18 | see docs/development/IMPLEMENTATION_PLAN.md | planned | — |
 
 Each pushed SHA was verified with `git ls-remote origin main` after the push.
 
@@ -62,6 +63,8 @@ could continue; the user may veto it:
 | M8, after the full integration lifecycle (stack and volumes removed) | 29.10 GB (27,750 MiB) |
 | M9, after the full integration lifecycle (stack and volumes removed) | 28.82 GB (27,489 MiB) |
 | M10, after the full integration lifecycle (stack and volumes removed) | 28.37 GB (27,056 MiB) |
+| 2026-12-04 cleanup (project Go build cache, old temp folders, Docker disk compaction) | 30.72 GB |
+| M11, after the full integration lifecycle (build cache refilled) | 28.11 GB (26,809 MiB) |
 
 ## Validation evidence (milestone 1)
 
@@ -227,7 +230,29 @@ Same compose stack. Design and failure table: [outbox](docs/architecture/outbox.
 | race: whole unit suite; outbox, aggregate, state, aggregator and e2e ×5; integration packages (state, e2e, app, cmd) in the compose network | pass |
 | review fixes (after c130345): `MarkPublished` joined `sf_stage`, so a row backfilled for a never-registered milestone-8 stage was never marked and would have been republished after every lease (the upgrade test now asserts it is marked; it failed before the fix); marking and releasing now survive a graceful stop right after the acknowledgement (new test; fails if the cancelled context is used) | fixed |
 
+## Validation evidence (milestone 11)
+
+Same compose stack. Design: [analytics](docs/architecture/analytics.md).
+
+| Check | Result |
+|-------|--------|
+| projection contract, 5 cases on the in-memory projection **and** PostgreSQL: replays are no-ops; a divergent revision rejects the whole batch (also a divergent pair inside one batch); latest revision wins whatever the arrival order; filters, limit, ordering and tenant isolation; a 400-record disordered history inserted one by one and again shuffled with a replayed third in batches of 7 gives identical projections that reconcile exactly with the state | pass on both |
+| reconciliation classifies missing, behind, ahead, mismatched and extra windows (one of each) and matching ones | pass |
+| sink: member 1 inserts everything and dies before any offset commit, member 2 replays with other batch boundaries and inserts nothing, projection reconciles; invalid and divergent records dead-lettered; projection and DLQ outages fail the batch and the retry is a no-op | pass |
+| **mutation check**: latest = lowest instead of highest revision | fails the memory and PostgreSQL contracts, reconciliation and the sink replay test |
+| PostgreSQL: projection and state migration sets independent in one database; the revision-descending unique index supplies the `DISTINCT ON` order (`Unique → Index Scan`, no Sort, 4,820 revisions) | pass |
+| e2e in-process + PostgreSQL: the crash/takeover/rebalance scenario with relays, then the sink over the aggregate topic; reconciliation reports only matching windows | pass on both stores |
+| Kafka + PostgreSQL: from the real aggregate topic (887 records = 837 revisions + 50 relay duplicates) sink member 1 inserted 837 revisions and died before committing; member 2 replayed all 887 and inserted 0; projection 837 revisions of 504 windows; reconcile 504 matching, nothing else | pass |
+| services: ingest → processor → aggregator → relay → `serve sink` with real Kafka and PostgreSQL; projection reconciles for the run's tenant | pass |
+| `streamforge analytics reconcile` (lag exit 0, `-strict` exit 1, consistent, extra window exit 1), `counts`, `latest` against PostgreSQL | pass |
+| bugs found while testing: `ORDER BY 1 COLLATE "C"` collates the literal (both new `Tenants` queries, state store included) | fixed |
+
 ## Blockers / notes
+
+- ClickHouse (spec §16, P1) not installed: free disk (30.7 GB after a cleanup on 2026-12-04 that regained 2.4 GB from the
+  project's Go build cache, old temp folders and Docker disk compaction) stays below the 30 GiB reserve, so per the disk decision
+  the image was not pulled. The projection runs on PostgreSQL behind `analytics.Projection`; the ClickHouse
+  mapping is documented in [analytics](docs/architecture/analytics.md#what-a-clickhouse-backend-changes).
 
 - Disk below the 30 GiB reserve: see "Disk-reserve exception" above.
 - None blocking. Jenkins server not available locally: CI status is "pending", local gate is the evidence.

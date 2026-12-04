@@ -17,6 +17,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/M-amir1998/StreamForge/internal/analytics"
+	"github.com/M-amir1998/StreamForge/internal/analytics/pgproj"
 	"github.com/M-amir1998/StreamForge/internal/config"
 	"github.com/M-amir1998/StreamForge/internal/state"
 	"github.com/M-amir1998/StreamForge/internal/state/postgres/pgtest"
@@ -53,18 +55,25 @@ func TestIngestProcessorAggregatorKafkaPostgres(t *testing.T) {
 	acfg.Consumer.Group = fmt.Sprintf("it-aggregator-%d", run)
 	acfg.Consumer.CommitInterval = config.Duration{Duration: 100 * time.Millisecond}
 	acfg.Postgres.DSN, acfg.Postgres.Password = db.DSN, db.Password
+	scfg := config.DefaultSink()
+	scfg.Broker.Brokers, scfg.AdminAddr = brokers, freeAddr(t)
+	scfg.Consumer.Group = fmt.Sprintf("it-sink-%d", run)
+	scfg.Consumer.CommitInterval = config.Duration{Duration: 100 * time.Millisecond}
+	scfg.Postgres.DSN, scfg.Postgres.Password = db.DSN, db.Password // projection schema in the same database
 
 	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan error, 3)
+	done := make(chan error, 4)
 	go func() { done <- RunIngest(ctx, icfg, slog.New(slog.DiscardHandler)) }()
 	waitReady(t, "http://"+icfg.AdminAddr+"/readyz")
 	go func() { done <- RunProcessor(ctx, pcfg, slog.New(slog.DiscardHandler)) }()
 	waitReady(t, "http://"+pcfg.AdminAddr+"/readyz")
 	go func() { done <- RunAggregator(ctx, acfg, slog.New(slog.DiscardHandler)) }()
 	waitReady(t, "http://"+acfg.AdminAddr+"/readyz")
+	go func() { done <- RunSink(ctx, scfg, slog.New(slog.DiscardHandler)) }()
+	waitReady(t, "http://"+scfg.AdminAddr+"/readyz")
 	defer func() {
 		cancel()
-		for range 3 {
+		for range 4 {
 			if err := <-done; err != nil {
 				t.Error(err)
 			}
@@ -161,6 +170,23 @@ func TestIngestProcessorAggregatorKafkaPostgres(t *testing.T) {
 		st.Outbox.Published != st.Stats["outbox_emitted"] {
 		t.Fatalf("status: %s", raw)
 	}
-	t.Logf("serve aggregator: 60 submissions (30 unique), applied %d, duplicates %d, windows equal the oracle; relay published all %d window revisions",
-		st.Stats["applied"], st.Stats["duplicates"], st.Outbox.Published)
+	// serve sink projects the aggregate topic; the projection reconciles
+	// with the state for this run's tenant (the shared topic also holds
+	// earlier runs' tenants).
+	proj := pgproj.New(store.Pool(), 5*time.Second)
+	var rep analytics.Report
+	var err error
+	deadline = time.Now().Add(30 * time.Second)
+	for {
+		rep, err = analytics.Reconcile(context.Background(), store, proj, acfg.StateStage, tenant)
+		if err == nil && rep.Consistent() && rep.Matching > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("projection did not converge: %+v %v", rep, err)
+		}
+		time.Sleep(200 * time.Millisecond) // polling another service's output
+	}
+	t.Logf("serve aggregator: 60 submissions (30 unique), applied %d, duplicates %d, windows equal the oracle; relay published all %d window revisions; serve sink projected them: %d windows reconcile with the state",
+		st.Stats["applied"], st.Stats["duplicates"], st.Outbox.Published, rep.Matching)
 }

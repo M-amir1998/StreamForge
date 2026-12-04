@@ -12,6 +12,8 @@ import (
 
 	"github.com/M-amir1998/StreamForge/internal/aggregate"
 	"github.com/M-amir1998/StreamForge/internal/aggregator"
+	"github.com/M-amir1998/StreamForge/internal/analytics"
+	"github.com/M-amir1998/StreamForge/internal/analytics/pgproj"
 	"github.com/M-amir1998/StreamForge/internal/broker"
 	"github.com/M-amir1998/StreamForge/internal/broker/memory"
 	"github.com/M-amir1998/StreamForge/internal/consumer"
@@ -20,7 +22,9 @@ import (
 	"github.com/M-amir1998/StreamForge/internal/outbox"
 	"github.com/M-amir1998/StreamForge/internal/pipeline"
 	"github.com/M-amir1998/StreamForge/internal/retry"
+	"github.com/M-amir1998/StreamForge/internal/sink"
 	"github.com/M-amir1998/StreamForge/internal/state"
+	"github.com/M-amir1998/StreamForge/internal/state/postgres"
 	"github.com/M-amir1998/StreamForge/internal/state/statetest"
 	"github.com/M-amir1998/StreamForge/internal/topics"
 	"github.com/M-amir1998/StreamForge/internal/window"
@@ -391,6 +395,17 @@ func aggregationScenarios(t *testing.T, open func(t *testing.T) state.Store) {
 		})
 		stopRelays()
 		checkAggregateTopic(t, b, store, stage, []string{"tenant-a", "tenant-b"})
+		// The sink projects the topic (duplicates and all); the projection
+		// reconciles exactly with the state store.
+		proj := projectionFor(t, store)
+		sk := runSink(t, b, proj)
+		rep, err := analytics.Reconcile(context.Background(), store.(analytics.WindowSource), proj, stage)
+		if err != nil || !rep.Consistent() || rep.Matching == 0 {
+			t.Fatalf("reconcile: %+v %v", rep, err)
+		}
+		if sk.Stats.Invalid.Load()+sk.Stats.Divergent.Load() != 0 || sk.Stats.Records.Load() != int64(len(b.AllRecords(topics.Aggregate))) {
+			t.Fatalf("sink stats: records %d invalid %d divergent %d", sk.Stats.Records.Load(), sk.Stats.Invalid.Load(), sk.Stats.Divergent.Load())
+		}
 	})
 
 	t.Run("steady_with_duplicates_and_rebalance", func(t *testing.T) {
@@ -592,4 +607,53 @@ func checkAggregateRecords(t *testing.T, recs []*broker.Record, store state.Stor
 		t.Fatalf("aggregate topic has %d windows, store %d", v.Len(), n)
 	}
 	return v
+}
+
+// projectionFor returns a projection next to store: the PostgreSQL
+// projection (schema sf_analytics) in the store's database, or an
+// in-memory one.
+func projectionFor(t *testing.T, store state.Store) analytics.Projection {
+	t.Helper()
+	ps, ok := store.(*postgres.Store)
+	if !ok {
+		return analytics.NewMemory()
+	}
+	if _, err := pgproj.Migrate(context.Background(), ps.Pool()); err != nil {
+		t.Fatal(err)
+	}
+	return pgproj.New(ps.Pool(), 5*time.Second)
+}
+
+// runSink consumes the aggregate topic into proj until every partition is
+// committed.
+func runSink(t *testing.T, b *memory.Broker, proj analytics.Projection) *sink.Sink {
+	t.Helper()
+	const group = "sf-sink-e2e"
+	sk := sink.New(proj, b.Producer(), nil)
+	rt := consumer.New(consumer.Config{PollWait: 20 * time.Millisecond, CommitInterval: 10 * time.Millisecond, MaxBatch: 50, Lanes: 2,
+		DrainTimeout: time.Second, Retry: retry.Policy{Initial: 2 * time.Millisecond, Max: 20 * time.Millisecond}}, sk,
+		func(l broker.GroupListener) (broker.GroupConsumer, error) {
+			return b.NewConsumer(group, []string{topics.Aggregate}, l, memory.ResetEarliest)
+		})
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- rt.Run(ctx) }()
+	parts, err := b.Partitions(topics.Aggregate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "sink committed", 30*time.Second, func() bool {
+		for p := range parts {
+			end := int64(len(b.Records(topics.Aggregate, p)))
+			if end > 0 && b.Committed(group, broker.TopicPartition{Topic: topics.Aggregate, Partition: p}) != end {
+				return false
+			}
+		}
+		return true
+	})
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	return sk
 }

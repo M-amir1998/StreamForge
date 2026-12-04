@@ -28,7 +28,7 @@ import (
 
 func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	if len(args) == 0 {
-		return fmt.Errorf("%w: expected a service name: ingest | processor | aggregator", errUsage)
+		return fmt.Errorf("%w: expected a service name: ingest | processor | aggregator | sink", errUsage)
 	}
 	name := args[0]
 	fs := newFlags("serve "+name, stderr)
@@ -83,6 +83,21 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) erro
 		}
 		log := lifecycle.NewLogger("aggregator", buildinfo.Get().Version, cfg.LogLevel)
 		return app.RunAggregator(ctx, cfg, log)
+	case "sink":
+		cfg := config.DefaultSink()
+		if err := config.Load(*path, &cfg, nil); err != nil {
+			return err
+		}
+		if *printCfg {
+			b, err := config.Redacted(cfg)
+			if err != nil {
+				return err
+			}
+			_, err = fmt.Fprintln(stdout, string(b))
+			return err
+		}
+		log := lifecycle.NewLogger("sink", buildinfo.Get().Version, cfg.LogLevel)
+		return app.RunSink(ctx, cfg, log)
 	default:
 		return fmt.Errorf("%w: unknown service %q", errUsage, name)
 	}

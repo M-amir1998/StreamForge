@@ -15,11 +15,13 @@ import (
 
 	"github.com/M-amir1998/StreamForge/internal/aggregate"
 	"github.com/M-amir1998/StreamForge/internal/aggregator"
+	"github.com/M-amir1998/StreamForge/internal/analytics"
 	"github.com/M-amir1998/StreamForge/internal/broker"
 	"github.com/M-amir1998/StreamForge/internal/broker/kafka"
 	"github.com/M-amir1998/StreamForge/internal/consumer"
 	"github.com/M-amir1998/StreamForge/internal/outbox"
 	"github.com/M-amir1998/StreamForge/internal/retry"
+	"github.com/M-amir1998/StreamForge/internal/sink"
 	"github.com/M-amir1998/StreamForge/internal/state"
 	"github.com/M-amir1998/StreamForge/internal/state/postgres/pgtest"
 	"github.com/M-amir1998/StreamForge/internal/state/statetest"
@@ -289,6 +291,67 @@ func relayToKafka(t *testing.T, kcfg kafka.Config, adm *kafka.Admin, prod *kafka
 	}
 	t.Logf("outbox relay to kafka: %d pending before takeover, %d published by two relays after the dead relay's lease expired, %d records read, %d windows; %d byte-identical duplicates (the unmarked batch); latest revisions equal the store",
 		before.Pending, published, len(got), v.Len(), dups)
+	sinkFromKafka(t, kcfg, adm, prod, store, stage, out, want)
+}
+
+// sinkFromKafka projects the real aggregate topic into PostgreSQL: a first
+// sink member inserts everything and dies before any offset commit, a
+// second member replays the whole topic with other batch boundaries. The
+// projection reconciles exactly with the state store.
+func sinkFromKafka(t *testing.T, kcfg kafka.Config, adm *kafka.Admin, prod *kafka.Producer, store state.Store, stage, topic string, records int) {
+	t.Helper()
+	proj := projectionFor(t, store)
+	group := "sink-" + topic
+	member := func(maxBatch int, gate *commitGate, until func(*sink.Sink) bool) *sink.Sink {
+		sk := sink.New(proj, prod, nil)
+		rt := consumer.New(consumer.Config{MaxBatch: maxBatch, Lanes: 2, CommitInterval: 50 * time.Millisecond, DrainTimeout: 2 * time.Second,
+			Retry: retry.Policy{Initial: 5 * time.Millisecond, Max: 100 * time.Millisecond}}, sk,
+			func(l broker.GroupListener) (broker.GroupConsumer, error) {
+				c, err := kafka.NewConsumer(kcfg, group, []string{topic}, l)
+				if err != nil {
+					return nil, err
+				}
+				gate.GroupConsumer = c
+				return gate, nil
+			})
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() { done <- rt.Run(ctx) }()
+		waitFor(t, "sink member", 90*time.Second, func() bool { return until(sk) })
+		cancel()
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+		return sk
+	}
+	dead := &commitGate{}
+	dead.closed.Store(true)
+	first := member(37, dead, func(sk *sink.Sink) bool { return sk.Stats.Records.Load() >= int64(records) })
+	second := member(500, &commitGate{}, func(*sink.Sink) bool {
+		lag, err := adm.Lag(context.Background(), group, topic)
+		if err != nil || len(lag) == 0 {
+			return false
+		}
+		for _, pl := range lag {
+			if pl.End != 0 && pl.Committed != pl.End {
+				return false
+			}
+		}
+		return true
+	})
+	rep, err := analytics.Reconcile(context.Background(), store.(analytics.WindowSource), proj, stage)
+	if err != nil || !rep.Consistent() {
+		t.Fatalf("reconcile: %+v %v", rep, err)
+	}
+	if second.Stats.Inserted.Load() != 0 || second.Stats.Duplicates.Load() != int64(records) {
+		t.Fatalf("replay inserted %d, %d duplicates of %d records", second.Stats.Inserted.Load(), second.Stats.Duplicates.Load(), records)
+	}
+	c, err := proj.Counts(context.Background(), stage)
+	if err != nil || c.Windows != int64(rep.StateWindows) {
+		t.Fatalf("counts %+v %v", c, err)
+	}
+	t.Logf("sink from kafka: member 1 inserted %d revisions (%d duplicates) and died before committing; member 2 replayed all %d records (0 inserted); projection: %d revisions, %d windows; reconcile: %d matching, 0 missing/behind/ahead/mismatched/extra",
+		first.Stats.Inserted.Load(), first.Stats.Duplicates.Load(), records, c.Revisions, c.Windows, rep.Matching)
 }
 
 // expected computes the windows from the generator's integers (independent of

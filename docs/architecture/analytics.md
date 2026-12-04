@@ -1,0 +1,187 @@
+# Analytics projection
+
+The state store (`sf_window_state`) is authoritative for window results. The analytics projection is a
+read-optimized copy built from the aggregate topic `sf.aggregate.v1`. Queries run against it without
+touching the aggregator's transactions. `serve sink` maintains it.
+
+```text
+aggregator ── state tx ──► sf_window_state + sf_outbox ── relay ──► sf.aggregate.v1 ── sink ──► sf_analytics.aggregate_revisions
+                              (authoritative)                         (at least once)              (append-only, latest revision by query)
+```
+
+**Backend.** The spec names ClickHouse as the analytical store. ClickHouse is not installed: free disk is below
+the reserve recorded in PROJECT_STATUS, so the image was not pulled. The projection therefore runs on
+PostgreSQL. This is the minimal deployment profile's backend, labeled as such, behind the
+`analytics.Projection` interface (`internal/analytics/pgproj`). Every semantic below is written so that an
+append-only column store can implement it too:
+
+- no updates in place;
+- no reliance on uniqueness constraints for query correctness;
+- latest revision chosen by the query.
+
+PostgreSQL's primary key additionally makes inserts idempotent. A ClickHouse backend would lose that and rely
+on the query alone (see [What a ClickHouse backend changes](#what-a-clickhouse-backend-changes)).
+
+## Table design
+
+`sf_analytics.aggregate_revisions` holds one row per **window revision**:
+
+| Column(s) | Meaning |
+|-----------|---------|
+| `output_id` (primary key) | hash of the window identity and the revision ([data contracts](data-contracts.md#aggregate-records-sfaggregatev1)) |
+| `stage`, `tenant_id`, `aggregation_key`, `event_type`, `entity`, `metric`, `window_size_ms`, `window_start`, `window_end` | the window |
+| `revision`, `status`, `finalized_by` | the revision; a CHECK enforces `revision = count (+1 if final)` |
+| `count`, `sum`, `min`, `max` | the accumulator, `numeric(38,6)` |
+| `source_partition` | input partition that owns the window |
+| `kafka_topic`, `kafka_partition`, `kafka_offset` | provenance of the first copy stored |
+| `inserted_at` | projection time |
+
+Rows are never updated or deleted by the sink. A unique index on (stage, tenant, key, metric, size, start,
+revision DESC, with byte-order collation on the text columns) holds one row per window revision and is the
+latest-revision index.
+
+The schema is separate (`sf_analytics`, with its own migration bookkeeping, `sf_analytics.schema_migrations`):
+
+- the sink's database is configured independently (`configs/local/sink.json`, `postgres.dsn`);
+- it can be the state database, as in the local profile, or another server;
+- the sink never reads state tables.
+
+## Write path and its guarantees
+
+The sink is a consumer-group member like the aggregator. For one batch of one partition it:
+
+1. decodes and validates every record (strict JSON, revision rule, `output_id` recomputed);
+2. inserts the valid ones in **one transaction**: `INSERT … ON CONFLICT (output_id) DO NOTHING`, then a check
+   that every `output_id` of the batch is now stored **with the batch's content**;
+3. dead-letters records it can never accept (`invalid_aggregate`, `aggregate_divergent`), after the insert;
+4. returns. The consumer runtime commits the batch's offsets after that, never before.
+
+| Situation | Outcome |
+|-----------|---------|
+| relay published a revision twice (crash after publish, ambiguous produce) | second insert is a no-op (`duplicates` counter) |
+| sink crashes after the insert, before the offset commit | the batch is consumed again, possibly cut at other boundaries; every insert is a no-op |
+| insert outcome ambiguous (connection lost at commit) | the batch is retried; either the rows are there (no-op) or they are inserted |
+| a revision arrives after a higher one of the same window | stored; queries still return the higher one |
+| stored revision with different content (impossible for a correct producer) | the batch is isolated record by record; the divergent record is dead-lettered, the rest stored |
+| projection or DLQ unavailable | the batch fails and is retried with backoff; offsets do not advance (fail closed) |
+
+Lanes may run in parallel within a partition (default 2). Inserts are idempotent and order-independent, and the
+runtime still commits only the contiguous handled prefix.
+
+What is **not** claimed:
+
+- The state commit, the Kafka offsets and the projection insert are three separate commits. They are never
+  atomic together.
+- The projection is eventually consistent with the state. Its lag is the relay lag plus the sink lag.
+- There is no read-your-writes guarantee between the aggregator and the projection. A client that needs the
+  newest value reads the state (the direct query backend of milestone 12).
+
+## Query semantics
+
+`Projection.Latest(query)` returns, per window, the row with the **highest revision**:
+
+```sql
+SELECT DISTINCT ON (aggregation_key, metric, window_size_ms, window_start) …
+FROM sf_analytics.aggregate_revisions
+WHERE stage = $1 AND tenant_id = $2 [AND metric = … AND aggregation_key = … AND window_start in [from, to)]
+ORDER BY aggregation_key, metric, window_size_ms, window_start, revision DESC
+```
+
+- **Ties.** Revisions of one window are unique (unique index), so the choice is deterministic. Two rows with
+  one revision cannot exist, and their content would have to be identical anyway (content-derived revisions).
+- **No double counting.** Revisions are never summed. A window's `count`, `sum`, `min` and `max` come from
+  exactly one row.
+- **Final only.** `FinalOnly` filters after choosing the latest revision. A window whose latest revision is
+  provisional is excluded even if an older row of it is final, which cannot happen anyway: final is the last
+  revision.
+- **Tenant isolation.** Every query requires a stage and a tenant. Nothing returns rows across tenants.
+- **Order.** Results are ordered by key, metric, size and start, in byte order (`COLLATE "C"`), identical to
+  the state store's `Windows`.
+- **Plan.** The unique index supplies the `DISTINCT ON` order (`Unique → Index Scan using
+  aggregate_revisions_window`, no Sort node; `TestLatestUsesTheWindowIndex`).
+
+The in-memory projection (`analytics.Memory`) implements the same semantics for tests and the native demo.
+Both pass the same contract suite (`internal/analytics/projtest`).
+
+## Reconciliation
+
+`streamforge analytics reconcile` compares the projection with the authoritative state, window by window
+(per tenant, or one tenant with `-tenant`):
+
+| Class | Meaning | Lag? |
+|-------|---------|------|
+| matching | latest projected revision equals the state, byte for byte | — |
+| missing | window in state, not projected | yes |
+| behind | projected at a lower revision | yes |
+| ahead | projected at a higher revision than the state has | no: the state was restored or rolled back, or a bug |
+| mismatched | same revision, different content | no |
+| extra | projected window the state does not have | no |
+
+Exit codes:
+
+- differences lag cannot explain exit 1;
+- lag alone exits 0 with a note, or 1 with `-strict` (use `-strict` after the pipeline drained, for example in
+  tests and release checks).
+
+Examples are capped at 10 lines.
+
+```text
+$ streamforge analytics reconcile -state-config configs/local/aggregator.json -config configs/local/sink.json -strict
+stage agg.v2: 1 tenants, 2 windows in state, 2 projected: 2 matching, 0 missing, 0 behind, 0 ahead, 0 mismatched, 0 extra
+projection equals the state
+```
+
+`streamforge analytics counts` prints windows, final windows and stored revisions. `streamforge analytics
+latest -tenant t [-key k] [-metric m] [-final] [-limit n]` prints latest revisions as JSON lines.
+
+Reconciliation reads each tenant's windows whole on both sides. Memory is bounded by the largest tenant, which
+is fine for the bounded local workloads; paging arrives with the query API (milestone 12).
+
+## Retention
+
+The projection keeps every revision. Its size is the number of revisions published, about one per changed
+window per aggregator batch. Pruning superseded provisional revisions is safe for queries, because the latest
+revision is kept, and is planned with the retention work of milestone 12. Until then local workloads are
+bounded by their generators.
+
+## What a ClickHouse backend changes
+
+The design carries over. The table becomes `MergeTree` ordered by (stage, tenant, key, metric, size, start,
+revision), and `Latest` becomes `argMax(…, revision)` grouped by the window, or `LIMIT 1 BY` the window
+ordered by revision descending. Revisions of a window are unique, so the result is deterministic.
+
+What is lost is the primary key, so duplicates are stored as extra rows:
+
+- the query semantics above still hold, because they never assume uniqueness;
+- `ReplacingMergeTree` merges and insert deduplication tokens may reduce duplicates but are never relied on;
+- the sink's divergence check would move into reconciliation.
+
+## Evidence
+
+- **Contract suite** (`internal/analytics/projtest`, memory and PostgreSQL):
+  - replays are no-ops;
+  - a divergent revision rejects the whole batch, including a divergent pair within one batch;
+  - the latest revision wins whatever the arrival order (late, lower revisions after a final one);
+  - filters, limits and tenant isolation;
+  - the revision history of a 400-record disordered stream inserted one by one, and again shuffled with a
+    replayed third in batches of 7, gives identical projections that reconcile exactly with the state.
+- **Reconciliation** classifies one window of each kind of difference correctly.
+- **Sink:**
+  - a member inserts everything and dies before any offset commit;
+  - the next member replays every record with other batch boundaries and inserts nothing;
+  - the projection reconciles with the state;
+  - invalid and divergent records are dead-lettered;
+  - projection and DLQ outages fail the batch.
+- **Mutation check:** choosing the lowest instead of the highest revision fails the memory and PostgreSQL
+  contracts, reconciliation and the sink replay test.
+- **In-process scenario** (memory store and PostgreSQL): after the crash, takeover and rebalance, with the
+  relays publishing throughout, the sink projects the aggregate topic and reconciliation reports only matching
+  windows.
+- **Kafka and PostgreSQL** (recorded run):
+  - from the real aggregate topic (887 records: 837 revisions plus 50 relay duplicates), a sink member
+    inserted 837 revisions and died before committing;
+  - the second member replayed all 887 records and inserted 0;
+  - the projection holds 837 revisions of 504 windows, and reconciliation reports 504 matching and nothing
+    else.
+- **Services:** ingest → processor → aggregator → relay → `serve sink` with real Kafka and PostgreSQL. The
+  projection reconciles with the state for the run's tenant (9 windows).

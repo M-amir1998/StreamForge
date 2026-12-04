@@ -363,3 +363,47 @@ func (c *Ingest) Validate() error {
 	}
 	return nil
 }
+
+// Sink configures the analytics sink (serve sink): it consumes the
+// aggregate topic into the analytics projection. Postgres is the
+// projection's database (schema sf_analytics); it may be the state
+// database or another one.
+type Sink struct {
+	Common
+	Broker   Broker   `json:"broker"`
+	Consumer Consumer `json:"consumer"`
+	Postgres Postgres `json:"postgres"`
+}
+
+// DefaultSink returns the sink defaults.
+func DefaultSink() Sink {
+	return Sink{
+		Common: DefaultCommon("127.0.0.1:9184"), Broker: DefaultBroker(),
+		// Inserts are idempotent and order-independent (latest revision
+		// wins), so lanes may run in parallel within a partition.
+		Consumer: Consumer{Group: "sf-analytics-sink-v1", MaxPoll: 1000, Lanes: 2, MaxBatch: 500, HighWatermark: 5000, LowWatermark: 2500,
+			CommitInterval: Duration{time.Second}, DrainTimeout: Duration{10 * time.Second}},
+		Postgres: Postgres{DSN: "postgres://streamforge@127.0.0.1:5432/streamforge?sslmode=disable", MaxConns: 4,
+			TxTimeout: Duration{5 * time.Second}, LockTimeout: Duration{2 * time.Second}, Migrate: true},
+	}
+}
+
+// Validate checks the sink configuration.
+func (c *Sink) Validate() error {
+	if err := c.ValidateCommon(); err != nil {
+		return err
+	}
+	if err := c.Broker.Validate(); err != nil {
+		return err
+	}
+	if err := c.Consumer.Validate(); err != nil {
+		return err
+	}
+	if err := c.Postgres.Validate(); err != nil {
+		return err
+	}
+	if c.Postgres.TxTimeout.Duration >= c.Consumer.DrainTimeout.Duration {
+		return errors.New("config: postgres.tx_timeout must be below consumer.drain_timeout")
+	}
+	return nil
+}

@@ -705,6 +705,16 @@ func (s *Store) Progress(ctx context.Context, stage string, tp broker.TopicParti
 	return p, nil
 }
 
+// Tenants returns the tenants that have windows in stage, sorted.
+func (s *Store) Tenants(ctx context.Context, stage string) ([]string, error) {
+	rows, err := s.pool.Query(ctx, `SELECT tenant_id FROM sf_window_state WHERE stage = $1 GROUP BY tenant_id ORDER BY tenant_id COLLATE "C"`, stage)
+	if err != nil {
+		return nil, classify(err)
+	}
+	out, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	return out, classify(err)
+}
+
 // InboxCount implements state.Store.
 func (s *Store) InboxCount(ctx context.Context, stage string) (int64, error) {
 	var n int64

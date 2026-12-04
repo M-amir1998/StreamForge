@@ -1,21 +1,24 @@
 # Next steps
 
-1. Milestone 11: analytics projection (spec §16, second and third paragraphs). Covers:
-   - A sink that consumes `sf.aggregate.v1` and writes an append-only projection of window
-     revisions keyed by `output_id`, in batches with stable row IDs. Offsets are committed only
-     after a confirmed insert; an ambiguous insert may be replayed.
-   - Queries that pick the latest revision per window explicitly (`argMax(…, revision)` with a
-     deterministic tie rule), never summing revisions and never relying on background merges or
-     block-level deduplication for correctness.
-   - A reconciliation CLI comparing the projection with `sf_window_state` (windows, counts,
-     revisions).
-   - Tests: duplicate inserts, retries with changed batch boundaries, crash before the offset
-     commit, restart, late revisions.
-   - A direct PostgreSQL query backend for the minimal profile, clearly labeled as such.
-   - Disk: ClickHouse is a P1 image. Free space (28.37 GB) is below the 30 GiB floor recorded in
-     PROJECT_STATUS. Per that decision the image is pulled only if space allows; otherwise
-     ClickHouse is recorded as a blocker. The sink is then built behind an interface and tested
-     with the PostgreSQL backend and an in-memory fake.
+1. Milestone 12: query API and replay tooling (spec §17–§19). Covers:
+   - `serve query`: read-only REST with tenant authorization on every request (bearer tokens with
+     the `query` scope):
+     - latest window revisions, time series and a summary, from the analytics projection;
+     - a direct state-store backend, labeled as such;
+     - a typed allowlist of metrics, resolutions and filters;
+     - keyset pagination with a deterministic tie breaker;
+     - bounds on time range, rows, result bytes, duration and concurrency;
+     - freshness and backend metadata;
+     - an OpenAPI spec.
+   - DLQ tooling: list and filter dead letters; dry-run replay by tenant, type, time range or IDs
+     with max records and bytes; execution with an audit reason, a replay ID and lineage, into the
+     raw topic (the pipeline's deduplication prevents double counting); an audit record on
+     `sf.audit.v1`.
+   - Reconciliation report per spec §18: accepted, filtered, dead-lettered, processed, pending and
+     conflicting IDs at an observation cutoff with a settle time.
+   - Retention for the projection (superseded provisional revisions) and the replay horizon.
+   - Tests: cross-tenant access, SQL-injection inputs, boundary windows, late revisions, backend
+     timeout, pagination stability, replay idempotency.
 
 Resume commands:
 

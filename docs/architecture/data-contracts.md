@@ -115,4 +115,5 @@ Codes are stable API.
 
 Later stages add their own dead-letter reasons, documented with the stage. The aggregator uses
 `invalid_normalized`, `invalid_contribution`, `identity_conflict`, `state_rejected`, `late_event` and
-`future_event_time` ([state](state.md#delivery-semantics)).
+`future_event_time` ([state](state.md#delivery-semantics)). The analytics sink uses `invalid_aggregate` and
+`aggregate_divergent` ([analytics](analytics.md#write-path-and-its-guarantees)).

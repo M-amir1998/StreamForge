@@ -297,6 +297,22 @@ func (m *Memory) EndOfInput(_ context.Context, stage string) (int64, error) {
 	return n, nil
 }
 
+// Tenants returns the tenants that have windows in stage, sorted.
+func (m *Memory) Tenants(_ context.Context, stage string) ([]string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	seen := map[string]bool{}
+	var out []string
+	for k := range m.windows {
+		if k.Stage == stage && !seen[k.TenantID] {
+			seen[k.TenantID] = true
+			out = append(out, k.TenantID)
+		}
+	}
+	sort.Strings(out)
+	return out, nil
+}
+
 // Windows implements Store.
 func (m *Memory) Windows(_ context.Context, stage, tenantID string, limit int) ([]Window, error) {
 	m.mu.Lock()

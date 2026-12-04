@@ -1,0 +1,33 @@
+{
+  "log_level": "info",
+  "admin_addr": "127.0.0.1:9184",
+  "broker": {
+    "kind": "kafka",
+    "brokers": [
+      "127.0.0.1:9092"
+    ],
+    "client_id": "streamforge-sink",
+    "partitions": 4,
+    "produce_timeout": "5s",
+    "max_buffered_records": 10000,
+    "session_timeout": "15s",
+    "rebalance_timeout": "45s"
+  },
+  "consumer": {
+    "group": "sf-analytics-sink-v1",
+    "max_poll": 1000,
+    "lanes": 2,
+    "max_batch": 500,
+    "high_watermark": 5000,
+    "low_watermark": 2500,
+    "commit_interval": "1s",
+    "drain_timeout": "10s"
+  },
+  "postgres": {
+    "dsn": "postgres://streamforge@127.0.0.1:5432/streamforge?sslmode=disable",
+    "max_conns": 4,
+    "tx_timeout": "5s",
+    "lock_timeout": "2s",
+    "migrate": true
+  }
+}

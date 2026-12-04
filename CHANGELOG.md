@@ -57,6 +57,14 @@ All notable changes are recorded here. The project has not made a release yet.
 - Outbox relay (`internal/outbox`), run by `serve aggregator`: leased claims with `FOR UPDATE SKIP LOCKED`, publish
   to `sf.aggregate.v1`, mark only acknowledged rows, release failures, park permanently refused records, prune
   published rows after `relay.prune_after`; `/status` outbox fields and `streamforge state outbox`.
+- Analytics projection (`internal/analytics`, `internal/analytics/pgproj`, schema `sf_analytics` with its own
+  migrations): append-only window revisions keyed by `output_id`, idempotent all-or-nothing batch inserts with
+  divergence detection, latest-revision queries (`DISTINCT ON` over a revision-descending index), reconciliation
+  against the state store; in-memory implementation and a shared contract suite.
+- Analytics sink (`internal/sink`, `serve sink`, `configs/local/sink.json`): offsets committed after the insert,
+  dead letters `invalid_aggregate` and `aggregate_divergent`, fail closed on projection or DLQ outages;
+  `streamforge analytics reconcile [-strict] [-tenant t] | latest | counts`.
+- Migrator runs independent migration sets (schema and bookkeeping table per set).
 - Versioned aggregate records (`internal/aggregate`): deterministic `output_id`, strict decoding, and the
   consumer reduction `View` (highest revision wins, identical duplicates, divergence detection).
 - Local quality gate scripts, containerized race tests, fuzz smoke runner, Jenkinsfile.

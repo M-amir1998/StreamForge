@@ -121,7 +121,8 @@ per window.
 - a lower revision is stale and ignored (counted).
 
 Revisions are never added together. A consumer that folds the topic this way ends with exactly
-the windows in `sf_window_state`, whatever the duplicates and order.
+the windows in `sf_window_state`, whatever the duplicates and order. The analytics sink is such a
+consumer ([analytics](analytics.md)).
 
 ## Backlog limit
 

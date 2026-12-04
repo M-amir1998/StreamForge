@@ -37,6 +37,7 @@ It is not a Kafka clone and not a Flink replacement.
 | Durable aggregation state in PostgreSQL 18: deduplicating inbox with conflict detection, exact fixed-point window accumulators, monotonic partition progress and ownership-epoch fencing in one transaction per batch; offsets committed only after the database commit; forward-only checksummed migrations ([state](docs/architecture/state.md)); `serve aggregator` | implemented, tested against PostgreSQL 18.7 and Kafka 4.4 (crash replay, zombie owner, restart durability) |
 | Event-time windows: tumbling and sliding, per-(partition, tenant) watermarks, allowed lateness, open/closed/final status, late events dead-lettered, bounded open windows, explicit end of input (`streamforge state`); results independent of batch boundaries ([event time](docs/architecture/state.md#event-time-watermarks-and-late-data)) | implemented, tested against an independent oracle on both stores, with crashes and rebalances |
 | Transactional outbox: window snapshots written in the state transaction, content-derived revisions, leased relay publishing versioned aggregate records to `sf.aggregate.v1` at least once with byte-identical duplicates, backlog bound and pruning ([outbox](docs/architecture/outbox.md)) | implemented, tested on both stores and against Kafka 4.4 (relay crash after publish, lease takeover) |
+| Analytics projection: `serve sink` consumes `sf.aggregate.v1` into an append-only table of window revisions (PostgreSQL schema `sf_analytics`; ClickHouse not installed, see [analytics](docs/architecture/analytics.md)); idempotent batched inserts, latest-revision queries, `streamforge analytics reconcile | latest | counts` | implemented, tested on memory and PostgreSQL and from a real Kafka topic (sink crash before offset commit) |
 | Kafka transport (franz-go): acks=all idempotent producer, murmur2 key placement verified against the real broker, cooperative consumer groups with manual commits, topic provisioning with bounded retention ([local stack](docs/development/local-stack.md)) | implemented, integration tested against Kafka 4.4 KRaft |
 
 Everything else in the [implementation plan](docs/development/IMPLEMENTATION_PLAN.md) is planned.
@@ -66,7 +67,11 @@ streamforge auth gen-token -tenant tenant-a -scopes ingest   # follow the printe
 SF_TOKENS_FILE=tmp/tokens.json go run ./cmd/streamforge serve ingest
 go run ./cmd/streamforge serve processor -config configs/local/processor.json   # raw → normalized/DLQ
 SF_POSTGRES_PASSWORD_FILE=tmp/pg-password \
-  go run ./cmd/streamforge serve aggregator -config configs/local/aggregator.json  # normalized → windows
+  go run ./cmd/streamforge serve aggregator -config configs/local/aggregator.json  # normalized → windows → sf.aggregate.v1
+SF_POSTGRES_PASSWORD_FILE=tmp/pg-password \
+  go run ./cmd/streamforge serve sink -config configs/local/sink.json              # sf.aggregate.v1 → analytics projection
+SF_POSTGRES_PASSWORD_FILE=tmp/pg-password go run ./cmd/streamforge analytics reconcile \
+  -state-config configs/local/aggregator.json -config configs/local/sink.json      # projection vs state
 scripts/test/integration.sh                  # isolated stack (:19092, :15432), tests, durability check, then removed
 docker compose --profile core --profile state down -v   # deletes only this project's volumes
 ```
