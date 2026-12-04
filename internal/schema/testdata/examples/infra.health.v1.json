@@ -1,0 +1,10 @@
+{
+  "event_id": "evt-0004",
+  "source_id": "node-exporter-3",
+  "event_type": "infra.health",
+  "schema_version": 1,
+  "event_time": "2026-01-15T10:00:30Z",
+  "correlation_id": "probe-77",
+  "source_sequence": 9001,
+  "payload": {"host": "db-1", "cpu_pct": 93.5, "mem_pct": 71.25, "healthy": false}
+}

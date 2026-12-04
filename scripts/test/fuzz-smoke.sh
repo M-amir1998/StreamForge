@@ -14,5 +14,5 @@ while IFS= read -r file; do
     echo "==> fuzz $pkg $fn ($DUR)"
     go test -run='^$' -fuzz="^${fn}\$" -fuzztime="$DUR" "$pkg"
   done
-done < <(git ls-files '*_test.go')
+done < <(git ls-files --cached --others --exclude-standard '*_test.go')
 echo "fuzz targets run: $found"

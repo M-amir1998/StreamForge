@@ -1,0 +1,42 @@
+syntax = "proto3";
+
+package streamforge.v1;
+
+import "google/protobuf/timestamp.proto";
+
+option go_package = "github.com/M-amir1998/StreamForge/api/proto/streamforge/v1;streamforgev1";
+
+// EventEnvelope mirrors internal/event.Envelope (JSON wire form on topics).
+// Mapping: payload_json carries the canonical JSON payload bytes for
+// (event_type, schema_version); timestamps are UTC. Field numbers are never
+// reused: removed fields must be added to a `reserved` statement.
+message EventEnvelope {
+  string event_id = 1;
+  string tenant_id = 2;
+  string source_id = 3;
+  string event_type = 4;
+  uint32 schema_version = 5;
+  google.protobuf.Timestamp event_time = 6;
+  google.protobuf.Timestamp received_at = 7;
+  string partition_key = 8;
+  bytes payload_json = 9;
+  string correlation_id = 10;
+  string traceparent = 11;
+  optional uint64 source_sequence = 12;
+}
+
+// EventSubmission is the client-supplied form of an event. tenant_id is
+// optional and, if set, must match the authenticated principal; received_at
+// is always assigned by trusted ingress.
+message EventSubmission {
+  string event_id = 1;
+  string tenant_id = 2;
+  string source_id = 3;
+  string event_type = 4;
+  uint32 schema_version = 5;
+  google.protobuf.Timestamp event_time = 6;
+  string partition_key = 7;
+  bytes payload_json = 8;
+  string correlation_id = 9;
+  optional uint64 source_sequence = 10;
+}

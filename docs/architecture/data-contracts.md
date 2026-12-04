@@ -1,0 +1,88 @@
+# Data contracts
+
+Source of truth: [`internal/event`](../../internal/event), [`internal/schema`](../../internal/schema),
+[`api/proto/streamforge/v1`](../../api/proto/streamforge/v1).
+
+## Envelope
+
+| Field | Type | Rules | Set by |
+|-------|------|-------|--------|
+| `event_id` | string | 1–128 bytes, `[A-Za-z0-9._:-]` | producer; **must be persisted before the first send and reused on every retry** |
+| `tenant_id` | string | 1–64 bytes, `[a-z0-9-]`, no leading/trailing `-` | ingress, from the authenticated principal (a client value must match or the request is rejected with `tenant_mismatch`) |
+| `source_id` | string | 1–128 bytes, identifier charset | producer |
+| `event_type` | string | registered type, `[a-z0-9._]` | producer |
+| `schema_version` | int | 1–1000, registered for the type | producer |
+| `event_time` | RFC 3339 timestamp | normalized to UTC; ≥ 2000-01-01; ≤ `received_at` + 5 min; ≥ `received_at` − 30 days | producer |
+| `received_at` | RFC 3339 timestamp | UTC | ingress (trusted clock) |
+| `partition_key` | string | 1–256 bytes UTF-8; default `tenant/source_id` | producer or ingress default |
+| `payload` | JSON object | ≤ 64 KiB, strict schema, stored in canonical form | producer, canonicalized by ingress |
+| `correlation_id` | string | optional, identifier charset, ≤ 128 | producer |
+| `traceparent` | string | optional, ≤ 55 bytes (W3C) | ingress |
+| `source_sequence` | uint64 | optional; producer-side ordering for tests | producer |
+
+Identity is `(tenant_id, event_id)`; the same `event_id` under two tenants is two different events.
+
+## Strict JSON
+
+All decoding goes through `event.DecodeStrict`:
+unknown fields, duplicate keys (compared case-insensitively), case-variant field names, nesting deeper than 16
+and trailing data are rejected with `malformed_envelope` / `invalid_payload`. Duplicate-key rejection matters
+because Go's `encoding/json` would otherwise silently keep the last value and match keys case-insensitively, so two
+components could disagree on what a document says. This was found by fuzzing (regression fixture in
+`internal/event/testdata/fuzz`).
+
+## Canonical payload and semantic hash
+
+The canonical payload is the Go struct encoding of the typed payload (fixed field order, compact, absent optional
+fields omitted, shortest round-trip number formatting). `Canonicalize` is idempotent (fuzz-tested).
+
+`SemanticHash` (v1) = SHA-256 over length-prefixed fields:
+
+```
+field(x) = uvarint(len(x)) || x
+hash = SHA256( field("sf-event-v1") || field(tenant_id) || field(event_type) || field(schema_version)
+             || field(source_id) || field(event_time RFC3339Nano UTC) || field(partition_key)
+             || field(source_sequence or "") || field(canonical payload) )
+```
+
+`event_id`, `received_at`, `correlation_id` and `traceparent` are excluded: retries of one logical event differ in
+those but must hash identically. Wherever deduplication is promised, a second event with the same identity and a
+different semantic hash is an `identity_conflict` and is quarantined rather than silently dropped or applied.
+The golden value in `internal/event/event_test.go` was reproduced independently from this description.
+
+## Derived identifiers
+
+`DeriveID(namespace, parts...)` = first 128 bits of SHA-256 over length-prefixed parts, formatted as an RFC 9562
+version-8 UUID. Used for normalized events (`sf.normalized`, transform version, tenant, event_id), aggregate
+revisions and outbox records, so retries and replays reproduce identical identifiers.
+
+## Event types (schema registry)
+
+| Type | v | Payload | Metrics extracted |
+|------|---|---------|-------------------|
+| `device.temperature` | 1 | `device_id`, `value`, `unit` ∈ {C,F,K} with per-unit range, optional `battery_pct` | `temperature_c`, `battery_pct` |
+| `http.request` | 1 | `service`, `route` (`/…`, printable ASCII), `method`, `status` 100–599, `latency_ms` 0–600000, `bytes` | `latency_ms`, `server_error` |
+| `inventory.level` | 1 | `sku`, `warehouse`, `quantity` int 0–1e9 | `quantity` |
+| `infra.health` | 1 | `host`, `cpu_pct`, `mem_pct` 0–100, `healthy` | `cpu_pct`, `mem_pct`, `unhealthy` |
+
+Examples: [`internal/schema/testdata/examples`](../../internal/schema/testdata/examples). Validate offline with
+`streamforge schema validate <file>`.
+
+### Evolution
+
+- Additive optional fields may join an existing version (pointer + `omitempty`); older payloads stay valid and their
+  canonical form is unchanged (tested with `battery_pct`).
+- Breaking changes require a new `schema_version` registered beside the old one. Unknown versions of a known type
+  fail with `unknown_schema_version`; unknown types with `unknown_event_type`.
+- Protobuf field numbers are never reused; removed fields go into `reserved`.
+
+## Protobuf mapping
+
+`EventEnvelope`/`EventSubmission` mirror the JSON types field-by-field (`internal/wire`). `payload_json` carries the
+canonical JSON payload bytes. Round-trip tests verify JSON ↔ protobuf ↔ JSON preserves the semantic hash.
+
+## Reason codes
+
+`malformed_envelope`, `invalid_field`, `tenant_mismatch`, `unknown_event_type`, `unknown_schema_version`,
+`invalid_payload`, `payload_too_large`, `timestamp_out_of_range`, `future_timestamp`, `identity_conflict`.
+Codes are stable API.

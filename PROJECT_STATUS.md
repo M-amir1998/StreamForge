@@ -8,7 +8,8 @@ Last updated: 2026-12-04. This file is the recovery point for resumed sessions: 
 | # | Milestone | State | Commit |
 |---|-----------|-------|--------|
 | 1 | Foundation | done | see git log (`chore: bootstrap StreamForge Go workspace`) |
-| 2–18 | see docs/development/IMPLEMENTATION_PLAN.md | planned | — |
+| 2 | Event contracts | done | `feat(event): define versioned event contracts and validation` |
+| 3–18 | see docs/development/IMPLEMENTATION_PLAN.md | planned | — |
 
 ## Environment actually used
 
@@ -34,6 +35,16 @@ free-disk reserve 30 GiB. Docker images are outside these areas and are tracked 
 | `go test -race` natively on Windows | unavailable: `-race requires cgo` (no C compiler) |
 | `scripts/test/race.sh` (Linux container) | pass |
 | Jenkins | Jenkinsfile defined; **no Jenkins server run yet** (pending) |
+
+## Validation evidence (milestone 2)
+
+| Check | Result |
+|-------|--------|
+| unit tests `internal/event`, `internal/schema`, `internal/wire` | pass |
+| golden semantic hash reproduced independently (Python, from the documented serialization) | match |
+| fuzz smoke `FuzzDecodeEnvelope`, `FuzzCanonicalize` (20 s each) | pass after fix |
+| bug found by fuzzing: duplicate / case-variant JSON keys accepted, payload bytes altered by HTML escaping | fixed, regression fixture committed |
+| `buf lint` + generated code consistency (`scripts/test/proto-check.sh`) | pass |
 
 ## Blockers / notes
 

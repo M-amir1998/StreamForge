@@ -1,0 +1,55 @@
+syntax = "proto3";
+
+package streamforge.v1;
+
+import "streamforge/v1/event.proto";
+
+option go_package = "github.com/M-amir1998/StreamForge/api/proto/streamforge/v1;streamforgev1";
+
+// IngestService accepts events. An ACCEPTED result means the broker
+// acknowledged the record under the configured durability policy; it does not
+// mean processing or analytics are complete. Batches are not atomic.
+service IngestService {
+  rpc SubmitEvent(SubmitEventRequest) returns (SubmitEventResponse);
+  rpc SubmitBatch(SubmitBatchRequest) returns (SubmitBatchResponse);
+}
+
+enum Outcome {
+  OUTCOME_UNSPECIFIED = 0;
+  // Broker acknowledged the record.
+  OUTCOME_ACCEPTED = 1;
+  // Rejected before publishing; safe to fix and resend (same event_id).
+  OUTCOME_REJECTED = 2;
+  // Publish outcome is ambiguous (e.g. timeout after send). Retry with the same event_id.
+  OUTCOME_UNKNOWN = 3;
+}
+
+message EventResult {
+  string event_id = 1;
+  Outcome outcome = 2;
+  // Stable reason code (see docs/architecture/data-contracts.md).
+  string code = 3;
+  string detail = 4;
+  // Topic partition/offset when accepted.
+  int32 partition = 5;
+  int64 offset = 6;
+}
+
+message SubmitEventRequest {
+  EventSubmission event = 1;
+}
+
+message SubmitEventResponse {
+  EventResult result = 1;
+}
+
+message SubmitBatchRequest {
+  repeated EventSubmission events = 1;
+}
+
+message SubmitBatchResponse {
+  repeated EventResult results = 1;
+  uint32 accepted = 2;
+  uint32 rejected = 3;
+  uint32 unknown = 4;
+}

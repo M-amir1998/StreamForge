@@ -25,6 +25,7 @@ It is not a Kafka clone and not a Flink replacement.
 | `streamforge storage status` / `clean --dry-run` (budgeted, project-owned paths only) | implemented |
 | Local quality gate (`scripts/check.sh`, `scripts/check.ps1`), race tests in a Linux container | implemented |
 | Jenkins pipeline definition (no GitHub Actions) | defined, not yet run on a Jenkins server |
+| Versioned event contracts: strict JSON, canonical payloads, semantic hash, derived IDs, 4 synthetic schemas, protobuf envelope ([data contracts](docs/architecture/data-contracts.md)) | implemented, unit + fuzz tested |
 
 Everything else in the [implementation plan](docs/development/IMPLEMENTATION_PLAN.md) is planned.
 

@@ -1,0 +1,8 @@
+{
+  "event_id": "evt-0002",
+  "source_id": "edge-proxy-a",
+  "event_type": "http.request",
+  "schema_version": 1,
+  "event_time": "2026-01-15T10:00:06.250Z",
+  "payload": {"service": "checkout", "route": "/api/cart", "method": "POST", "status": 503, "latency_ms": 412.5, "bytes": 1832}
+}

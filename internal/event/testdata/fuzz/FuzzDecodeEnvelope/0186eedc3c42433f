@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte("{\"event_id\":\"0000\",\"tenAnt_id\":\"00000000\",\"sourCe_id\":\"00000\",\"event_tYpe\":\"0\",\"sChemA_version\":1,\"event_time\":\"2000-01-01T0:00:00Z\",\"reCeived_At\":\"0000-01-01T0:00:00Z\",\"pArtition_keY\":\"0\",\"pAYloAd\":{\"0000&00\":0,\"0000\":\"\"}}")

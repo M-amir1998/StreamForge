@@ -33,6 +33,7 @@ func commands() map[string]command {
 		"version": {"print build metadata", runVersion},
 		"doctor":  {"run read-only environment checks", runDoctor},
 		"storage": {"storage status | clean [--dry-run|--yes]", runStorage},
+		"schema":  {"schema list | validate [-tenant t] file.json...", runSchema},
 	}
 }
 

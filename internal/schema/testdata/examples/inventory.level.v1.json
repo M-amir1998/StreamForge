@@ -1,0 +1,8 @@
+{
+  "event_id": "evt-0003",
+  "source_id": "wms-sync",
+  "event_type": "inventory.level",
+  "schema_version": 1,
+  "event_time": "2026-01-15T10:01:00+01:00",
+  "payload": {"sku": "SKU-1001", "warehouse": "wh-east", "quantity": 250}
+}

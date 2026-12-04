@@ -1,0 +1,9 @@
+{
+  "event_id": "evt-0001",
+  "source_id": "sensor-gw-1",
+  "event_type": "device.temperature",
+  "schema_version": 1,
+  "event_time": "2026-01-15T10:00:05Z",
+  "partition_key": "dev-42",
+  "payload": {"device_id": "dev-42", "value": 71.6, "unit": "F", "battery_pct": 88}
+}

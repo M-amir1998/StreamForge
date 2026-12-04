@@ -1,0 +1,9 @@
+version: v2
+clean: false
+plugins:
+  - local: ["go", "tool", "-modfile=tools/go.mod", "protoc-gen-go"]
+    out: api/proto
+    opt: paths=source_relative
+  - local: ["go", "tool", "-modfile=tools/go.mod", "protoc-gen-go-grpc"]
+    out: api/proto
+    opt: paths=source_relative
