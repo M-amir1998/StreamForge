@@ -15,7 +15,7 @@ Last updated: 2026-12-04. This file is the recovery point for resumed sessions: 
 | 6 | Consumer runtime: ownership, contiguous commits, rebalance, `serve processor` | done, pushed | 67f495c |
 | 7 | Backpressure, fail-closed retries, DLQ fallback, crash/overload tests | done, pushed | 491cf53 |
 | 8 | PostgreSQL state: inbox, exact windows, progress, fencing, migrations, `serve aggregator` | done, pushed | d6b818b |
-| 9 | Event-time windows: watermarks, late policy, sliding windows | done, pushed | see `git log` (feat(window) commits) |
+| 9 | Event-time windows: watermarks, late policy, sliding windows | done, pushed | f4c69e3, 63212f8, ae734cb, fe8c551 |
 | 10–18 | see docs/development/IMPLEMENTATION_PLAN.md | planned | — |
 
 Each pushed SHA was verified with `git ls-remote origin main` after the push.
