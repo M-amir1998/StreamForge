@@ -1,0 +1,25 @@
+{
+  "log_level": "info",
+  "admin_addr": "127.0.0.1:9181",
+  "http_addr": "127.0.0.1:8080",
+  "grpc_addr": "127.0.0.1:8090",
+  "tokens_file": "tmp/tokens.json",
+  "broker": {
+    "kind": "kafka",
+    "brokers": ["127.0.0.1:9092"],
+    "client_id": "streamforge-ingest",
+    "partitions": 4,
+    "produce_timeout": "5s",
+    "max_buffered_records": 10000
+  },
+  "max_batch_events": 500,
+  "max_batch_bytes": 4194304,
+  "max_in_flight": 256,
+  "publish_timeout": "5s",
+  "max_future_skew": "5m",
+  "max_past_age": "720h",
+  "tenant_rate": 2000,
+  "tenant_burst": 4000,
+  "global_rate": 10000,
+  "global_burst": 20000
+}

@@ -1,0 +1,158 @@
+openapi: 3.0.3
+info:
+  title: StreamForge API
+  version: "1.0.0"
+  description: |
+    Event ingestion API. A 202 / `accepted` outcome means the broker acknowledged the record
+    (acks=all) — not that processing or analytics finished. Batches are not atomic: every event
+    has its own outcome. An `unknown` outcome (HTTP 504 for single events) means the write may or
+    may not have happened; retry with the **same** `event_id`. Tenant identity comes from the
+    bearer token; a `tenant_id` in the body must match it.
+servers:
+  - url: http://127.0.0.1:8080
+    description: local development (plaintext, loopback only)
+security:
+  - bearerAuth: []
+paths:
+  /v1/events:
+    post:
+      summary: Submit one event
+      operationId: submitEvent
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/EventSubmission" }
+            example:
+              event_id: evt-0001
+              source_id: sensor-gw-1
+              event_type: device.temperature
+              schema_version: 1
+              event_time: "2026-01-15T10:00:05Z"
+              payload: { device_id: dev-42, value: 71.6, unit: F }
+      responses:
+        "202":
+          description: Broker acknowledged the event.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  result: { $ref: "#/components/schemas/EventResult" }
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+        "413": { $ref: "#/components/responses/Error" }
+        "415": { $ref: "#/components/responses/Error" }
+        "422": { $ref: "#/components/responses/Error" }
+        "429": { $ref: "#/components/responses/RetryableError" }
+        "503": { $ref: "#/components/responses/RetryableError" }
+        "504": { $ref: "#/components/responses/RetryableError" }
+  /v1/events/batch:
+    post:
+      summary: Submit a bounded batch (default max 500 events, 4 MiB)
+      operationId: submitBatch
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [events]
+              additionalProperties: false
+              properties:
+                events:
+                  type: array
+                  minItems: 1
+                  maxItems: 500
+                  items: { $ref: "#/components/schemas/EventSubmission" }
+      responses:
+        "202":
+          description: Every event was accepted.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/BatchResponse" }
+        "200":
+          description: Mixed outcomes; inspect per-event results.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/BatchResponse" }
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+        "413": { $ref: "#/components/responses/Error" }
+        "415": { $ref: "#/components/responses/Error" }
+        "429": { $ref: "#/components/responses/RetryableError" }
+        "503": { $ref: "#/components/responses/RetryableError" }
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+  headers:
+    RetryAfter:
+      description: Seconds to wait before retrying.
+      schema: { type: integer, minimum: 1 }
+  responses:
+    Error:
+      description: Request failed; not retryable without changes.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ErrorBody" }
+    RetryableError:
+      description: Transient failure; retry with the same event_id after Retry-After.
+      headers:
+        Retry-After: { $ref: "#/components/headers/RetryAfter" }
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ErrorBody" }
+  schemas:
+    EventSubmission:
+      type: object
+      additionalProperties: false
+      required: [event_id, source_id, event_type, schema_version, event_time, payload]
+      properties:
+        event_id: { type: string, pattern: "^[A-Za-z0-9._:-]{1,128}$", description: "Producer-assigned; reuse on retry." }
+        tenant_id: { type: string, description: "Optional; must equal the authenticated tenant." }
+        source_id: { type: string, pattern: "^[A-Za-z0-9._:-]{1,128}$" }
+        event_type: { type: string, enum: [device.temperature, http.request, inventory.level, infra.health] }
+        schema_version: { type: integer, minimum: 1, maximum: 1000 }
+        event_time: { type: string, format: date-time }
+        partition_key: { type: string, maxLength: 256 }
+        correlation_id: { type: string, pattern: "^[A-Za-z0-9._:-]{1,128}$" }
+        source_sequence: { type: integer, format: int64, minimum: 0 }
+        payload: { type: object, description: "Schema per event_type/schema_version; max 64 KiB; unknown fields rejected." }
+    EventResult:
+      type: object
+      properties:
+        event_id: { type: string }
+        outcome: { type: string, enum: [accepted, rejected, unknown] }
+        code: { type: string }
+        detail: { type: string }
+        field: { type: string }
+        retryable: { type: boolean }
+        partition: { type: integer }
+        offset: { type: integer, format: int64 }
+    BatchResponse:
+      type: object
+      properties:
+        results: { type: array, items: { $ref: "#/components/schemas/EventResult" } }
+        accepted: { type: integer }
+        rejected: { type: integer }
+        unknown: { type: integer }
+    ErrorBody:
+      type: object
+      properties:
+        error:
+          type: object
+          properties:
+            code:
+              type: string
+              enum: [unauthenticated, forbidden, rate_limited, overloaded, broker_unavailable, outcome_unknown, batch_too_large,
+                     unsupported_media_type, body_too_large, shutting_down, malformed_envelope, invalid_field, tenant_mismatch,
+                     unknown_event_type, unknown_schema_version, invalid_payload, payload_too_large, timestamp_out_of_range,
+                     future_timestamp, internal]
+            message: { type: string }
+            field: { type: string }
+            event_id: { type: string }
+            retryable: { type: boolean }

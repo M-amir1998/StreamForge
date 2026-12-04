@@ -10,7 +10,8 @@ Last updated: 2026-12-04. This file is the recovery point for resumed sessions: 
 | 1 | Foundation | done | see git log (`chore: bootstrap StreamForge Go workspace`) |
 | 2 | Event contracts | done | `feat(event): define versioned event contracts and validation` |
 | 3 | Native pipeline + deterministic broker | done | `feat(pipeline): add deterministic event processing core` |
-| 4–18 | see docs/development/IMPLEMENTATION_PLAN.md | planned | — |
+| 4 | REST + gRPC ingress, auth, rate limits | done | `feat(ingest): add bounded REST and gRPC event gateway` |
+| 5–18 | see docs/development/IMPLEMENTATION_PLAN.md | planned | — |
 
 ## Environment actually used
 
@@ -56,6 +57,20 @@ free-disk reserve 30 GiB. Docker images are outside these areas and are tracked 
 | processor: effects acknowledged before commit; ambiguous DLQ ack stops the safe prefix | pass |
 | `streamforge demo native` reconciliation test (counts match exactly) | pass |
 | race tests (`scripts/test/race.sh ./internal/...`) | pass |
+
+## Validation evidence (milestone 4)
+
+| Check | Result |
+|-------|--------|
+| HTTP: status/code matrix (401/403/413/415/422/429/503/504), partial batches, tenant spoofing, same IDs across tenants | pass |
+| in-flight bound rejects instead of queueing; client disconnect does not cancel an in-progress publish | pass |
+| gRPC over bufconn: accepted/rejected per event, InvalidArgument / Unauthenticated / PermissionDenied | pass |
+| sample client: ambiguous ack retried with identical IDs and semantic hashes | pass |
+| config precedence (file < env), strict file, secrets only via `*_FILE`, redaction, loopback-only binds | pass |
+| `serve ingest` lifecycle: ready → accept → cancel → ordered shutdown, listeners closed | pass |
+| manual smoke: `serve ingest` (memory broker) + `send` REST 300 events and gRPC 100 events all accepted, 401 without token | pass |
+| race tests for ingress/app/client/ratelimit | pass |
+| Windows: `kill -INT` from Git Bash does not deliver a console interrupt to the Go process; shutdown is verified through context cancellation in tests | noted |
 
 ## Blockers / notes
 

@@ -1,0 +1,87 @@
+package config
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func env(m map[string]string) func(string) string { return func(k string) string { return m[k] } }
+
+func TestPrecedenceFileThenEnv(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "c.json")
+	if err := os.WriteFile(path, []byte(`{"http_addr":"127.0.0.1:1111","publish_timeout":"3s","broker":{"kind":"memory"},"log_level":"debug"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c := DefaultIngest()
+	if err := Load(path, &c, env(map[string]string{"SF_INGEST_HTTP_ADDR": "127.0.0.1:2222", "SF_TENANT_RATE": "5", "SF_KAFKA_BROKERS": "a:1, b:2"})); err != nil {
+		t.Fatal(err)
+	}
+	if c.HTTPAddr != "127.0.0.1:2222" || c.PublishTimeout.Duration != 3*time.Second || c.TenantRate != 5 || c.LogLevel != "debug" ||
+		c.Broker.Kind != "memory" || len(c.Broker.Brokers) != 2 || c.Broker.Brokers[1] != "b:2" || c.MaxBatchEvents != 500 {
+		t.Fatalf("%+v", c)
+	}
+}
+
+func TestStrictFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "c.json")
+	_ = os.WriteFile(path, []byte(`{"http_adr":"x"}`), 0o600)
+	c := DefaultIngest()
+	if err := Load(path, &c, env(nil)); err == nil {
+		t.Fatal("unknown field accepted")
+	}
+}
+
+func TestValidation(t *testing.T) {
+	base := func() Ingest { c := DefaultIngest(); c.TokensFile = "x"; c.Broker.Kind = "memory"; return c }
+	c := base()
+	if err := c.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	bad := []func(*Ingest){
+		func(c *Ingest) { c.HTTPAddr = "0.0.0.0:8080" },
+		func(c *Ingest) { c.HTTPAddr = "127.0.0.1:99999" },
+		func(c *Ingest) { c.TokensFile = "" },
+		func(c *Ingest) { c.MaxInFlight = -1 },
+		func(c *Ingest) { c.Broker.Kind = "rabbit" },
+		func(c *Ingest) { c.Broker.Kind = "kafka"; c.Broker.Brokers = []string{"nohost"} },
+		func(c *Ingest) { c.TenantRate = 5; c.TenantBurst = 0 },
+		func(c *Ingest) { c.LogLevel = "loud" },
+	}
+	for i, m := range bad {
+		c := base()
+		m(&c)
+		if err := c.Validate(); err == nil {
+			t.Errorf("mutation %d accepted", i)
+		}
+	}
+	c = base()
+	c.HTTPAddr, c.AllowPublicBind = "0.0.0.0:8080", true
+	if err := c.Validate(); err != nil {
+		t.Fatalf("explicit public bind rejected: %v", err)
+	}
+}
+
+type withSecret struct {
+	DSN  string `json:"dsn" env:"SF_DSN" secret:"true"`
+	Name string `json:"name" env:"SF_NAME"`
+}
+
+func TestSecretsOnlyFromFiles(t *testing.T) {
+	var c withSecret
+	if err := Load("", &c, env(map[string]string{"SF_DSN": "postgres://u:p@h/db"})); err == nil || !strings.Contains(err.Error(), "_FILE") {
+		t.Fatalf("inline secret accepted: %v", err)
+	}
+	p := filepath.Join(t.TempDir(), "dsn")
+	_ = os.WriteFile(p, []byte("postgres://u:p@h/db\n"), 0o600)
+	if err := Load("", &c, env(map[string]string{"SF_DSN_FILE": p})); err != nil || c.DSN != "postgres://u:p@h/db" {
+		t.Fatalf("%v %q", err, c.DSN)
+	}
+	out, _ := Redacted(c)
+	if strings.Contains(string(out), "u:p@") || !strings.Contains(string(out), "[redacted]") {
+		t.Fatalf("not redacted: %s", out)
+	}
+}

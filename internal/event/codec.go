@@ -58,13 +58,26 @@ func fieldNames(v any) map[string]bool {
 		return m.(map[string]bool)
 	}
 	m := map[string]bool{}
+	collectFieldNames(t, m)
+	fieldNameCache.Store(t, m)
+	return m
+}
+
+// collectFieldNames follows encoding/json's rules for the cases StreamForge
+// uses: tagged names, untagged exported names, and untagged embedded structs
+// whose fields are promoted to the parent object.
+func collectFieldNames(t reflect.Type, m map[string]bool) {
 	for i := 0; i < t.NumField(); i++ {
 		f := t.Field(i)
-		if !f.IsExported() {
-			continue
-		}
 		name, _, _ := strings.Cut(f.Tag.Get("json"), ",")
 		if name == "-" {
+			continue
+		}
+		if f.Anonymous && name == "" && f.Type.Kind() == reflect.Struct {
+			collectFieldNames(f.Type, m)
+			continue
+		}
+		if !f.IsExported() {
 			continue
 		}
 		if name == "" {
@@ -72,8 +85,6 @@ func fieldNames(v any) map[string]bool {
 		}
 		m[name] = true
 	}
-	fieldNameCache.Store(t, m)
-	return m
 }
 
 type frame struct {

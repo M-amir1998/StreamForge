@@ -1,0 +1,122 @@
+// Package app wires StreamForge services from configuration and runs them
+// with an ordered lifecycle. Command code stays thin; each service has one
+// Run function that blocks until ctx is cancelled and shutdown completes.
+package app
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net"
+	"net/http"
+
+	"golang.org/x/sync/errgroup"
+
+	"github.com/M-amir1998/StreamForge/internal/auth"
+	"github.com/M-amir1998/StreamForge/internal/config"
+	"github.com/M-amir1998/StreamForge/internal/event"
+	"github.com/M-amir1998/StreamForge/internal/ingress"
+	"github.com/M-amir1998/StreamForge/internal/lifecycle"
+	"github.com/M-amir1998/StreamForge/internal/ratelimit"
+	"github.com/M-amir1998/StreamForge/internal/schema"
+	"github.com/M-amir1998/StreamForge/internal/topics"
+)
+
+// RunIngest runs the ingestion gateway until ctx is cancelled.
+//
+// Shutdown order: readiness false → reject new requests (drain flag) → HTTP
+// and gRPC servers stop accepting and wait for in-flight requests (bounded by
+// shutdown_timeout) → producer flush/close → admin listener closes last.
+func RunIngest(ctx context.Context, cfg config.Ingest, log *slog.Logger) error {
+	if err := cfg.Validate(); err != nil {
+		return err
+	}
+	authn, err := auth.LoadTokenFile(cfg.TokensFile)
+	if err != nil {
+		return err
+	}
+	tr, err := OpenTransport(ctx, cfg.Broker, log)
+	if err != nil {
+		return err
+	}
+	defer tr.Close()
+	if err := tr.EnsureTopics(ctx, topics.Local(cfg.Broker.Partitions)); err != nil {
+		return err
+	}
+	var lim *ratelimit.Limiter
+	if cfg.TenantRate > 0 || cfg.GlobalRate > 0 {
+		if lim, err = ratelimit.New(ratelimit.Config{TenantRate: cfg.TenantRate, TenantBurst: cfg.TenantBurst, GlobalRate: cfg.GlobalRate, GlobalBurst: cfg.GlobalBurst}); err != nil {
+			return err
+		}
+	}
+	svc, err := ingress.New(ingress.Config{
+		RawTopic: topics.Raw, MaxBatchEvents: cfg.MaxBatchEvents, MaxInFlight: cfg.MaxInFlight, PublishTimeout: cfg.PublishTimeout.Duration,
+		TimePolicy: event.TimePolicy{MaxFutureSkew: cfg.MaxFutureSkew.Duration, MaxPastAge: cfg.MaxPastAge.Duration},
+	}, schema.Builtin(), tr.Producer, lim)
+	if err != nil {
+		return err
+	}
+	health := lifecycle.NewHealth()
+	health.AddCheck("broker", tr.Ping)
+	admin := ingress.NewServer(cfg.AdminAddr, lifecycle.AdminMux(health, MetricsHandler(), cfg.EnablePprof))
+
+	g, gctx := errgroup.WithContext(ctx)
+	serve := func(name string, srv *http.Server) {
+		if srv.Addr == "" {
+			return
+		}
+		g.Go(func() error {
+			log.Info("listening", "listener", name, "addr", srv.Addr)
+			if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				return fmt.Errorf("%s listener: %w", name, err)
+			}
+			return nil
+		})
+	}
+	var api *http.Server
+	if cfg.HTTPAddr != "" {
+		api = ingress.NewServer(cfg.HTTPAddr, ingress.HTTPHandler(svc, authn, ingress.HTTPConfig{MaxBatchBytes: cfg.MaxBatchBytes}, log))
+		serve("http", api)
+	}
+	grpcSrv := ingress.NewGRPCServer(svc, authn)
+	if cfg.GRPCAddr != "" {
+		lis, err := net.Listen("tcp", cfg.GRPCAddr)
+		if err != nil {
+			return fmt.Errorf("grpc listener: %w", err)
+		}
+		g.Go(func() error {
+			log.Info("listening", "listener", "grpc", "addr", cfg.GRPCAddr)
+			return grpcSrv.Serve(lis)
+		})
+	}
+	serve("admin", admin)
+	health.SetReady(true)
+	log.Info("ingest ready", "broker", cfg.Broker.Kind)
+
+	g.Go(func() error {
+		<-gctx.Done()
+		log.Info("shutdown: readiness false, draining")
+		health.SetReady(false)
+		svc.StartDrain()
+		sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cfg.ShutdownTimeout.Duration)
+		defer cancel()
+		if api != nil {
+			if err := api.Shutdown(sctx); err != nil {
+				log.Warn("http shutdown incomplete", "err", err)
+			}
+		}
+		stopped := make(chan struct{})
+		go func() { grpcSrv.GracefulStop(); close(stopped) }()
+		select {
+		case <-stopped:
+		case <-sctx.Done():
+			grpcSrv.Stop()
+		}
+		tr.Producer.Close()
+		_ = admin.Shutdown(sctx)
+		log.Info("shutdown complete", "accepted", svc.Stats.Accepted.Load(), "rejected", svc.Stats.Rejected.Load(), "unknown", svc.Stats.Unknown.Load())
+		return nil
+	})
+	return g.Wait()
+}

@@ -35,6 +35,9 @@ func commands() map[string]command {
 		"storage": {"storage status | clean [--dry-run|--yes]", runStorage},
 		"schema":  {"schema list | validate [-tenant t] file.json...", runSchema},
 		"demo":    {"demo native [-events n -seed s ...] (in-process pipeline demo)", runDemo},
+		"serve":   {"serve ingest [-config file] (run a service)", runServe},
+		"auth":    {"auth gen-token -tenant t -scopes ingest,query,admin", runAuth},
+		"send":    {"send synthetic events with the sample client (SF_TOKEN)", runSend},
 	}
 }
 

@@ -1,7 +1,8 @@
 # Next steps
 
-1. Milestone 4: REST + gRPC ingress (bounded bodies, batch, timeouts), token auth with scopes, tenant mapping,
-   per-tenant and global rate limiting, OpenAPI spec, sample clients.
+1. Milestone 5: Apache Kafka 4.4 KRaft single-node compose profile, franz-go producer/consumer adapter
+   implementing internal/broker, idempotent topic provisioning (kadm), real-ack integration tests,
+   cross-check of murmur2 partitioning against the real broker.
 
 Resume commands:
 

@@ -30,6 +30,9 @@ It is not a Kafka clone and not a Flink replacement.
 | Deterministic in-memory Kafka-semantics broker (synthetic, for tests) and pure processing pipeline with explicit dispositions | implemented, unit + race tested |
 | `streamforge demo native` — in-process ingest → process → normalized/DLQ/quarantine with exact reconciliation | implemented |
 
+| Ingestion gateway: REST + gRPC, bearer-token auth with scopes, tenant from principal, per-tenant/global rate limits, bounded bodies/batches/in-flight work, explicit accepted/rejected/unknown outcomes ([ingestion](docs/architecture/ingestion.md), [OpenAPI](api/openapi/streamforge.v1.yaml)) | implemented; real-broker integration pending (milestone 5) |
+| Sample producer clients (`streamforge send`): retry with jitter, stable IDs | implemented |
+
 Everything else in the [implementation plan](docs/development/IMPLEMENTATION_PLAN.md) is planned.
 
 ## Quickstart (native, no Docker)
