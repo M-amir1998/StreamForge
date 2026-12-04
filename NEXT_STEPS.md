@@ -1,18 +1,21 @@
 # Next steps
 
-1. Milestone 10: transactional outbox relay and revisions (spec §14, §16). Covers:
-   - Outbox rows written in the same Apply transaction as the window changes, with deterministic
-     output IDs and monotonic revisions per window, so a committed state change always has its
-     event and a rolled-back one never does; replays add nothing.
-   - A relay that claims bounded batches with a short claim transaction plus a lease (no
-     transaction held across the network call), publishes to the aggregate topic, marks rows
-     published only after the broker acknowledged, retries, and takes over expired leases.
-     Duplicate publishes after an uncertain outcome are allowed; consumers deduplicate by output
-     ID and revision.
-   - Several relays must not cause unbounded duplicate work. Tests: concurrent relays, crash after
-     publish before mark, lease expiry, recovery; in-memory fake and PostgreSQL + Kafka.
-   - Outbox age and pending-count reporting; unacknowledged rows are never deleted; retention of
-     published rows is explicit.
+1. Milestone 11: analytics projection (spec §16, second and third paragraphs). Covers:
+   - A sink that consumes `sf.aggregate.v1` and writes an append-only projection of window
+     revisions keyed by `output_id`, in batches with stable row IDs. Offsets are committed only
+     after a confirmed insert; an ambiguous insert may be replayed.
+   - Queries that pick the latest revision per window explicitly (`argMax(…, revision)` with a
+     deterministic tie rule), never summing revisions and never relying on background merges or
+     block-level deduplication for correctness.
+   - A reconciliation CLI comparing the projection with `sf_window_state` (windows, counts,
+     revisions).
+   - Tests: duplicate inserts, retries with changed batch boundaries, crash before the offset
+     commit, restart, late revisions.
+   - A direct PostgreSQL query backend for the minimal profile, clearly labeled as such.
+   - Disk: ClickHouse is a P1 image. Free space (28.37 GB) is below the 30 GiB floor recorded in
+     PROJECT_STATUS. Per that decision the image is pulled only if space allows; otherwise
+     ClickHouse is recorded as a blocker. The sink is then built behind an interface and tested
+     with the PostgreSQL backend and an in-memory fake.
 
 Resume commands:
 

@@ -49,7 +49,7 @@ type env struct {
 // testConfig: 1-minute tumbling windows, 10s disorder, 30s allowed lateness.
 func testConfig() Config {
 	return Config{StateStage: "agg.v1", Topic: topics.Normalized, Window: window.Tumbling(time.Minute, 10*time.Second, 30*time.Second),
-		MaxOpenWindows: 100, MaxFutureSkew: 5 * time.Minute, Owner: "test"}
+		MaxOpenWindows: 100, MaxPendingOutbox: 1_000, MaxFutureSkew: 5 * time.Minute, Owner: "test"}
 }
 
 func setup(t *testing.T, store state.Store, prod func(broker.Producer) broker.Producer) *env {
@@ -462,5 +462,22 @@ func TestChangedWindowDefinitionIsRefused(t *testing.T) {
 	}
 	if err := a.Register(context.Background()); !errors.Is(err, state.ErrStageMismatch) {
 		t.Fatalf("want ErrStageMismatch, got %v", err)
+	}
+}
+
+func TestOutboxBacklogStallsThePartition(t *testing.T) {
+	cfg := testConfig()
+	cfg.MaxPendingOutbox = 2
+	e := setupCfg(t, cfg, state.NewMemory(), nil)
+	batch := recs(normalized(t, "t1", "e1", "d1", base, 1), normalized(t, "t1", "e2", "d2", base, 1))
+	// 2 devices x 1 metric = 2 windows: fits; a third would not.
+	if n, err := e.agg.Handle(e.ctx, tp, batch); n != 2 || err != nil || e.agg.Stats.Emitted.Load() != 2 {
+		t.Fatalf("%d %v emitted %d", n, err, e.agg.Stats.Emitted.Load())
+	}
+	more := recs(normalized(t, "t1", "e3", "d3", base, 1))
+	more[0].Offset = 2
+	n, err := e.agg.Handle(e.ctx, tp, more)
+	if n != 0 || !errors.Is(err, state.ErrOutboxFull) || e.agg.Stats.OutboxFull.Load() != 1 {
+		t.Fatalf("%d %v", n, err)
 	}
 }

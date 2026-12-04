@@ -5,6 +5,7 @@ import (
 	"math/big"
 	"sort"
 	"sync"
+	"time"
 
 	"github.com/M-amir1998/StreamForge/internal/broker"
 	"github.com/M-amir1998/StreamForge/internal/window"
@@ -23,6 +24,10 @@ type Memory struct {
 	windows   map[WindowKey]*Window
 	marks     map[markKey]*memMark
 	progress  map[ownerKey]Progress
+	outbox    []*memOutbox
+	outboxSeq int64
+	// Now is the clock for outbox leases (default time.Now).
+	Now func() time.Time
 	// Hooks for fault injection (called with the lock held).
 	FailBeforeCommit func(b Batch) error
 	FailAfterCommit  func(b Batch) error
@@ -49,6 +54,23 @@ type markKey struct {
 type memMark struct {
 	max  window.Mark
 	open int64
+}
+
+type memOutbox struct {
+	row         OutboxRow
+	stage       string
+	leaseOwner  string
+	leaseUntil  time.Time
+	publishedAt time.Time
+	parkedAt    time.Time
+	lastErr     string
+}
+
+func (m *Memory) now() time.Time {
+	if m.Now != nil {
+		return m.Now()
+	}
+	return time.Now()
 }
 
 // NewMemory returns an empty fake store.
@@ -110,8 +132,7 @@ func (m *Memory) Apply(ctx context.Context, b Batch) (ApplyResult, error) {
 	if st.def.Window != b.Window || st.def.Topic != b.Partition.Topic {
 		return ApplyResult{}, ErrStageMismatch
 	}
-	ok2 := ownerKey{b.Stage, b.Partition}
-	if m.owners[ok2] != b.Epoch {
+	if m.owners[ownerKey{b.Stage, b.Partition}] != b.Epoch {
 		return ApplyResult{}, ErrFenced
 	}
 	if m.FailBeforeCommit != nil {
@@ -141,7 +162,7 @@ func (m *Memory) Apply(ctx context.Context, b Batch) (ApplyResult, error) {
 		w := m.windows[d.Key]
 		if w == nil {
 			staged[d.Key] = &Window{Key: d.Key, End: d.End, Partition: part, EventType: d.EventType, Entity: d.Entity, Count: d.Count,
-				Sum: new(big.Int).Set(d.Sum), Min: big.NewInt(d.Min), Max: big.NewInt(d.Max), Revision: 1}
+				Sum: new(big.Int).Set(d.Sum), Min: big.NewInt(d.Min), Max: big.NewInt(d.Max), Revision: d.Count}
 			created[d.Key.TenantID]++
 			continue
 		}
@@ -157,7 +178,7 @@ func (m *Memory) Apply(ctx context.Context, b Batch) (ApplyResult, error) {
 		if big.NewInt(d.Max).Cmp(w.Max) > 0 {
 			w.Max = big.NewInt(d.Max)
 		}
-		w.Revision++
+		w.Revision = w.Count
 		staged[d.Key] = w
 	}
 	// Finalize windows of the streams whose watermark advanced.
@@ -171,6 +192,7 @@ func (m *Memory) Apply(ctx context.Context, b Batch) (ApplyResult, error) {
 			w = copyWindow(w)
 		}
 		w.FinalizedBy = FinalizedByWatermark
+		w.Revision = w.Count + 1
 		staged[k] = w
 		finalized[k.TenantID]++
 	}
@@ -196,6 +218,11 @@ func (m *Memory) Apply(ctx context.Context, b Batch) (ApplyResult, error) {
 			return ApplyResult{}, ErrStateLimit
 		}
 	}
+	// One outbox row per changed window, in key order; bounded backlog.
+	ok2 := ownerKey{b.Stage, b.Partition}
+	if m.progress[ok2].OutboxPending+int64(len(staged)) > b.MaxPendingOutbox {
+		return ApplyResult{}, ErrOutboxFull
+	}
 
 	// Commit point: everything below mutates.
 	for _, c := range p.Applied {
@@ -211,16 +238,19 @@ func (m *Memory) Apply(ctx context.Context, b Batch) (ApplyResult, error) {
 	for k, w := range staged {
 		m.windows[k] = w
 	}
+	m.emit(b.Stage, staged)
 	for t, mk := range p.Marks {
 		m.marks[markKey{b.Stage, part, t}] = &memMark{max: window.Mark{MaxEventTime: mk.MaxEventTime}, open: open[t]}
 	}
 	pr := m.progress[ok2]
+	pr.OutboxPending += int64(len(staged))
 	pr.NextOffset = max(pr.NextOffset, b.NextOffset)
 	if p.MaxTime.After(pr.MaxEventTime) {
 		pr.MaxEventTime = p.MaxTime
 	}
 	m.progress[ok2] = pr
 	res := p.Result
+	res.Emitted = len(staged)
 	for _, n := range finalized {
 		res.Finalized += int(n)
 	}
@@ -241,15 +271,24 @@ func (m *Memory) EndOfInput(_ context.Context, stage string) (int64, error) {
 		return 0, ErrNotRegistered
 	}
 	st.ended = true
-	var n int64
+	changed := map[WindowKey]*Window{}
 	for k, w := range m.windows {
 		if k.Stage == stage && w.FinalizedBy == "" {
 			w = copyWindow(w)
 			w.FinalizedBy = FinalizedByEndOfInput
+			w.Revision = w.Count + 1
 			m.windows[k] = w
-			n++
+			changed[k] = w
+			if w.Partition >= 0 {
+				ok := ownerKey{stage, broker.TopicPartition{Topic: st.def.Topic, Partition: w.Partition}}
+				pr := m.progress[ok]
+				pr.OutboxPending++
+				m.progress[ok] = pr
+			}
 		}
 	}
+	m.emit(stage, changed)
+	n := int64(len(changed))
 	for k, mm := range m.marks {
 		if k.stage == stage {
 			mm.open = 0
@@ -337,7 +376,150 @@ func (m *Memory) InboxCount(_ context.Context, stage string) (int64, error) {
 	return n, nil
 }
 
+// emit appends one outbox snapshot per changed window, in key order.
+// Called with the lock held.
+func (m *Memory) emit(stage string, changed map[WindowKey]*Window) {
+	keys := make([]WindowKey, 0, len(changed))
+	for k := range changed {
+		keys = append(keys, k)
+	}
+	sort.Slice(keys, func(i, j int) bool { return lessKey(keys[i], keys[j]) })
+	now := m.now()
+	for _, k := range keys {
+		snap := *copyWindow(changed[k])
+		snap.Status = ""
+		if snap.FinalizedBy != "" {
+			snap.Status = window.Final
+		}
+		m.outboxSeq++
+		m.outbox = append(m.outbox, &memOutbox{row: OutboxRow{ID: m.outboxSeq, Window: snap, CreatedAt: now}, stage: stage})
+	}
+}
+
+func cloneRow(r OutboxRow) OutboxRow {
+	r.Window = *copyWindow(&r.Window)
+	return r
+}
+
+// Claim implements Outbox.
+func (m *Memory) Claim(ctx context.Context, owner string, limit int, lease time.Duration) ([]OutboxRow, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	now := m.now()
+	var out []OutboxRow
+	for _, o := range m.outbox {
+		if len(out) >= limit {
+			break
+		}
+		if !o.publishedAt.IsZero() || !o.parkedAt.IsZero() || (o.leaseOwner != "" && now.Before(o.leaseUntil)) {
+			continue
+		}
+		o.leaseOwner, o.leaseUntil = owner, now.Add(lease)
+		o.row.Attempts++
+		out = append(out, cloneRow(o.row))
+	}
+	return out, nil
+}
+
+func (m *Memory) find(id int64) *memOutbox {
+	i := sort.Search(len(m.outbox), func(i int) bool { return m.outbox[i].row.ID >= id })
+	if i < len(m.outbox) && m.outbox[i].row.ID == id {
+		return m.outbox[i]
+	}
+	return nil
+}
+
+// MarkPublished implements Outbox.
+func (m *Memory) MarkPublished(ctx context.Context, ids []int64) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	now := m.now()
+	for _, id := range ids {
+		o := m.find(id)
+		if o == nil || !o.publishedAt.IsZero() {
+			continue
+		}
+		o.publishedAt, o.leaseOwner = now, ""
+		if p := o.row.Window.Partition; p >= 0 {
+			ok := ownerKey{o.stage, broker.TopicPartition{Topic: m.stages[o.stage].def.Topic, Partition: p}}
+			pr := m.progress[ok]
+			pr.OutboxPending--
+			m.progress[ok] = pr
+		}
+	}
+	return nil
+}
+
+// Release implements Outbox.
+func (m *Memory) Release(_ context.Context, owner string, ids []int64) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, id := range ids {
+		if o := m.find(id); o != nil && o.leaseOwner == owner {
+			o.leaseOwner, o.leaseUntil = "", time.Time{}
+		}
+	}
+	return nil
+}
+
+// Park implements Outbox.
+func (m *Memory) Park(_ context.Context, id int64, reason string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if o := m.find(id); o != nil && o.publishedAt.IsZero() {
+		o.parkedAt, o.lastErr, o.leaseOwner = m.now(), reason, ""
+	}
+	return nil
+}
+
+// Prune implements Outbox.
+func (m *Memory) Prune(_ context.Context, olderThan time.Duration, limit int) (int64, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	cut := m.now().Add(-olderThan)
+	kept := m.outbox[:0]
+	var n int64
+	for _, o := range m.outbox {
+		if n < int64(limit) && !o.publishedAt.IsZero() && o.publishedAt.Before(cut) {
+			n++
+			continue
+		}
+		kept = append(kept, o)
+	}
+	m.outbox = kept
+	return n, nil
+}
+
+// OutboxStats implements Outbox.
+func (m *Memory) OutboxStats(context.Context) (OutboxStats, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var s OutboxStats
+	for _, o := range m.outbox {
+		if !o.publishedAt.IsZero() {
+			continue
+		}
+		s.Pending++
+		if !o.parkedAt.IsZero() {
+			s.Parked++
+		}
+		if s.OldestPending.IsZero() || o.row.CreatedAt.Before(s.OldestPending) {
+			s.OldestPending = o.row.CreatedAt
+		}
+	}
+	return s, nil
+}
+
 // Close implements Store.
 func (m *Memory) Close() {}
 
-var _ Store = (*Memory)(nil)
+var (
+	_ Store  = (*Memory)(nil)
+	_ Outbox = (*Memory)(nil)
+)

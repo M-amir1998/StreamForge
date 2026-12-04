@@ -25,7 +25,7 @@ func TestAmbiguousCommitRetryChangesNothing(t *testing.T) {
 	statetest.Register(t, m, "agg", statetest.Lenient(time.Minute))
 	ep, _ := m.Acquire(ctx, "agg", tp, "a")
 	c := statetest.C("t1", "e1", "k", time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC), 0, state.Metric{Name: "v", Micro: 42})
-	b := state.Batch{Stage: "agg", Partition: tp, Epoch: ep, Window: statetest.Lenient(time.Minute), MaxOpenWindows: 10, Contributions: []state.Contribution{c}, NextOffset: 1}
+	b := state.Batch{Stage: "agg", Partition: tp, Epoch: ep, Window: statetest.Lenient(time.Minute), MaxOpenWindows: 10, MaxPendingOutbox: 1_000_000, Contributions: []state.Contribution{c}, NextOffset: 1}
 	lost := errors.New("connection lost during COMMIT")
 	m.FailAfterCommit = func(state.Batch) error { return lost }
 	if _, err := m.Apply(ctx, b); !errors.Is(err, lost) {
@@ -48,7 +48,7 @@ func TestFailureBeforeCommitLeavesNoState(t *testing.T) {
 	statetest.Register(t, m, "agg", statetest.Lenient(time.Minute))
 	ep, _ := m.Acquire(ctx, "agg", tp, "a")
 	c := statetest.C("t1", "e1", "k", time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC), 0)
-	b := state.Batch{Stage: "agg", Partition: tp, Epoch: ep, Window: statetest.Lenient(time.Minute), MaxOpenWindows: 10, Contributions: []state.Contribution{c}, NextOffset: 1}
+	b := state.Batch{Stage: "agg", Partition: tp, Epoch: ep, Window: statetest.Lenient(time.Minute), MaxOpenWindows: 10, MaxPendingOutbox: 1_000_000, Contributions: []state.Contribution{c}, NextOffset: 1}
 	m.FailBeforeCommit = func(state.Batch) error { return errors.New("injected") }
 	if _, err := m.Apply(ctx, b); err == nil {
 		t.Fatal("want error")

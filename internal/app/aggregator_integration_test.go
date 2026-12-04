@@ -127,18 +127,40 @@ func TestIngestProcessorAggregatorKafkaPostgres(t *testing.T) {
 	}
 	o.Check(t, store, acfg.StateStage, tenant)
 
-	resp, err := http.Get("http://" + acfg.AdminAddr + "/status")
-	if err != nil {
-		t.Fatal(err)
-	}
-	raw, _ := io.ReadAll(resp.Body)
-	resp.Body.Close()
+	// The service's relay drains the outbox to the aggregate topic.
 	var st struct {
 		StateStage string           `json:"state_stage"`
 		Stats      map[string]int64 `json:"stats"`
+		Outbox     struct {
+			RelayEnabled bool  `json:"relay_enabled"`
+			Pending      int64 `json:"pending"`
+			Published    int64 `json:"published"`
+		} `json:"outbox"`
 	}
-	if err := json.Unmarshal(raw, &st); err != nil || st.StateStage != acfg.StateStage || st.Stats["applied"] < 30 || st.Stats["duplicates"] < 30 {
-		t.Fatalf("status: %s (%v)", raw, err)
+	var raw []byte
+	deadline = time.Now().Add(30 * time.Second)
+	for {
+		resp, err := http.Get("http://" + acfg.AdminAddr + "/status")
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, _ = io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if err := json.Unmarshal(raw, &st); err != nil {
+			t.Fatalf("status: %s (%v)", raw, err)
+		}
+		if st.Outbox.Pending == 0 && st.Outbox.Published > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("outbox not drained: %s", raw)
+		}
+		time.Sleep(200 * time.Millisecond) // polling another service's status
 	}
-	t.Logf("serve aggregator: 60 submissions (30 unique), applied %d, duplicates %d, windows equal the oracle", st.Stats["applied"], st.Stats["duplicates"])
+	if st.StateStage != acfg.StateStage || st.Stats["applied"] < 30 || st.Stats["duplicates"] < 30 || !st.Outbox.RelayEnabled ||
+		st.Outbox.Published != st.Stats["outbox_emitted"] {
+		t.Fatalf("status: %s", raw)
+	}
+	t.Logf("serve aggregator: 60 submissions (30 unique), applied %d, duplicates %d, windows equal the oracle; relay published all %d window revisions",
+		st.Stats["applied"], st.Stats["duplicates"], st.Outbox.Published)
 }

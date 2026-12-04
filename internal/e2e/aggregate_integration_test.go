@@ -13,10 +13,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/M-amir1998/StreamForge/internal/aggregate"
 	"github.com/M-amir1998/StreamForge/internal/aggregator"
 	"github.com/M-amir1998/StreamForge/internal/broker"
 	"github.com/M-amir1998/StreamForge/internal/broker/kafka"
 	"github.com/M-amir1998/StreamForge/internal/consumer"
+	"github.com/M-amir1998/StreamForge/internal/outbox"
 	"github.com/M-amir1998/StreamForge/internal/retry"
 	"github.com/M-amir1998/StreamForge/internal/state"
 	"github.com/M-amir1998/StreamForge/internal/state/postgres/pgtest"
@@ -174,6 +176,119 @@ func TestKafkaPostgresCrashReplay(t *testing.T) {
 	}
 	t.Logf("kafka+postgres crash replay: %d records (%d unique), member 1 applied %d before the crash, member 2 applied %d and skipped %d replayed duplicates, %d commits; windows equal the oracle",
 		len(recs), n, agg1.Stats.Applied.Load(), agg2.Stats.Applied.Load(), agg2.Stats.Duplicates.Load(), rt2.Stats.Commits.Load())
+	relayToKafka(t, kcfg, adm, prod, store, stage)
+}
+
+// failMark fails MarkPublished while armed: the relay dies after the broker
+// acknowledged a batch and before it recorded that.
+type failMark struct {
+	state.Outbox
+	armed atomic.Bool
+}
+
+func (f *failMark) MarkPublished(ctx context.Context, ids []int64) error {
+	if f.armed.Load() {
+		return errors.New("relay died before marking")
+	}
+	return f.Outbox.MarkPublished(ctx, ids)
+}
+
+// relayToKafka publishes the stage's outbox to a real Kafka topic: one relay
+// publishes a batch and dies before marking it, two relays take over after
+// its lease expires. The topic, reduced to the highest revision per window,
+// equals the PostgreSQL windows byte for byte; the only duplicates are the
+// dead relay's batch, and they are identical to the first copies.
+func relayToKafka(t *testing.T, kcfg kafka.Config, adm *kafka.Admin, prod *kafka.Producer, store state.Store, stage string) {
+	t.Helper()
+	ob := store.(state.Outbox)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	out := fmt.Sprintf("it.aggout.%d", time.Now().UnixNano())
+	var spec topics.Spec
+	for _, s := range topics.Local(3) {
+		if s.Name == topics.Aggregate {
+			spec = s
+		}
+	}
+	spec.Name = out
+	if err := adm.EnsureTopics(ctx, []topics.Spec{spec}); err != nil {
+		t.Fatal(err)
+	}
+	const batch = 50
+	rcfg := func(owner string, lease time.Duration) outbox.Config {
+		return outbox.Config{Owner: owner, Topic: out, Batch: batch, Lease: lease, Interval: 20 * time.Millisecond,
+			Retry: retry.Policy{Initial: 10 * time.Millisecond, Max: 200 * time.Millisecond}}
+	}
+	fm := &failMark{Outbox: ob}
+	fm.armed.Store(true)
+	dying, err := outbox.New(rcfg("it-dying", 2*time.Second), fm, prod)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := dying.Once(ctx); err == nil {
+		t.Fatal("the dying relay's mark failure was not reported")
+	}
+	before, _ := ob.OutboxStats(ctx)
+	var relays []*outbox.Relay
+	rctx, rcancel := context.WithCancel(ctx)
+	var wg sync.WaitGroup
+	for _, owner := range []string{"it-a", "it-b"} {
+		r, err := outbox.New(rcfg(owner, 30*time.Second), ob, prod)
+		if err != nil {
+			t.Fatal(err)
+		}
+		relays = append(relays, r)
+		wg.Add(1)
+		go func() { defer wg.Done(); _ = r.Run(rctx) }()
+	}
+	waitFor(t, "outbox drained", 90*time.Second, func() bool {
+		st, err := ob.OutboxStats(ctx)
+		return err == nil && st.Pending == 0
+	})
+	rcancel()
+	wg.Wait()
+	published := int64(0)
+	for _, r := range relays {
+		published += r.Stats.Published.Load()
+		if e := r.Stats.ProduceErrors.Load() + r.Stats.MarkErrors.Load() + r.Stats.Parked.Load(); e != 0 {
+			t.Fatalf("relay errors: %d", e)
+		}
+	}
+	want := int(published) + batch // the dead relay's batch appears twice
+	c, err := kafka.NewConsumer(kcfg, "g-"+out, []string{out}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close(context.Background())
+	var got []*broker.Record
+	deadline := time.Now().Add(60 * time.Second)
+	for len(got) < want && time.Now().Before(deadline) {
+		pctx, pcancel := context.WithTimeout(ctx, time.Second)
+		f, err := c.Poll(pctx, 1000)
+		pcancel()
+		if err != nil && !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatal(err)
+		}
+		got = append(got, f.Records...)
+	}
+	if len(got) != want {
+		t.Fatalf("read %d aggregate records, want %d (%d marked + %d republished)", len(got), want, published, batch)
+	}
+	v := checkAggregateRecords(t, got, store, stage, []string{"tenant-a", "tenant-b"})
+	perID := map[string]int{}
+	for _, r := range got {
+		rec, _ := aggregate.Decode(r.Value)
+		perID[rec.OutputID]++
+	}
+	dups := 0
+	for _, k := range perID {
+		dups += k - 1
+	}
+	if dups != batch || v.Duplicates+v.Stale < batch {
+		t.Fatalf("%d duplicate records (view: %d equal, %d stale), want exactly the dead relay's batch of %d", dups, v.Duplicates, v.Stale, batch)
+	}
+	t.Logf("outbox relay to kafka: %d pending before takeover, %d published by two relays after the dead relay's lease expired, %d records read, %d windows; %d byte-identical duplicates (the unmarked batch); latest revisions equal the store",
+		before.Pending, published, len(got), v.Len(), dups)
 }
 
 // expected computes the windows from the generator's integers (independent of

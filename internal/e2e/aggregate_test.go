@@ -10,12 +10,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/M-amir1998/StreamForge/internal/aggregate"
 	"github.com/M-amir1998/StreamForge/internal/aggregator"
 	"github.com/M-amir1998/StreamForge/internal/broker"
 	"github.com/M-amir1998/StreamForge/internal/broker/memory"
 	"github.com/M-amir1998/StreamForge/internal/consumer"
 	"github.com/M-amir1998/StreamForge/internal/dlq"
 	"github.com/M-amir1998/StreamForge/internal/event"
+	"github.com/M-amir1998/StreamForge/internal/outbox"
 	"github.com/M-amir1998/StreamForge/internal/pipeline"
 	"github.com/M-amir1998/StreamForge/internal/retry"
 	"github.com/M-amir1998/StreamForge/internal/state"
@@ -183,7 +185,7 @@ func startAggregator(t *testing.T, b *memory.Broker, store state.Store, stage st
 
 // aggConfig is the aggregator configuration of the scenarios.
 func aggConfig(t *testing.T, stage string, spec window.Spec) aggregator.Config {
-	return aggregator.Config{StateStage: stage, Topic: topics.Normalized, Window: spec, MaxOpenWindows: 1000,
+	return aggregator.Config{StateStage: stage, Topic: topics.Normalized, Window: spec, MaxOpenWindows: 1000, MaxPendingOutbox: 1_000_000,
 		MaxFutureSkew: 24 * time.Hour, Owner: t.Name()}
 }
 
@@ -333,6 +335,7 @@ func aggregationScenarios(t *testing.T, open func(t *testing.T) state.Store) {
 			<-ctx.Done()
 			return ctx.Err()
 		}}
+		stopRelays := startRelays(t, b, store, 2)
 		m1 := startAggregatorWith(t, b, hs, stage, spec, 7)
 		select {
 		case <-frozen:
@@ -380,6 +383,14 @@ func aggregationScenarios(t *testing.T, open func(t *testing.T) state.Store) {
 				t.Fatalf("late event %s not dead-lettered", id)
 			}
 		}
+		// The relays publish every window revision; the latest revision of
+		// each window on the aggregate topic equals the store.
+		waitFor(t, "outbox drained", 20*time.Second, func() bool {
+			st, err := store.(state.Outbox).OutboxStats(context.Background())
+			return err == nil && st.Pending == 0
+		})
+		stopRelays()
+		checkAggregateTopic(t, b, store, stage, []string{"tenant-a", "tenant-b"})
 	})
 
 	t.Run("steady_with_duplicates_and_rebalance", func(t *testing.T) {
@@ -499,4 +510,86 @@ func (c *captureStore) Apply(ctx context.Context, b state.Batch) (state.ApplyRes
 
 func TestAggregationScenariosMemoryStore(t *testing.T) {
 	aggregationScenarios(t, func(*testing.T) state.Store { return state.NewMemory() })
+}
+
+// startRelays runs n outbox relays against store until the returned stop
+// function is called.
+func startRelays(t *testing.T, b *memory.Broker, store state.Store, n int) func() {
+	t.Helper()
+	ob, ok := store.(state.Outbox)
+	if !ok {
+		t.Fatalf("%T does not implement state.Outbox", store)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	var wg sync.WaitGroup
+	for i := range n {
+		r, err := outbox.New(outbox.Config{Owner: fmt.Sprintf("relay-%d", i), Topic: topics.Aggregate, Batch: 50, Lease: 10 * time.Second,
+			Interval: 5 * time.Millisecond, Retry: retry.Policy{Initial: time.Millisecond, Max: 10 * time.Millisecond}}, ob, b.Producer())
+		if err != nil {
+			t.Fatal(err)
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_ = r.Run(ctx)
+		}()
+	}
+	var once sync.Once
+	stop := func() { once.Do(func() { cancel(); wg.Wait() }) }
+	t.Cleanup(stop)
+	return stop
+}
+
+// checkAggregateTopic reduces the aggregate topic to the highest revision
+// per window and compares it with the store, byte for byte.
+func checkAggregateTopic(t *testing.T, b *memory.Broker, store state.Store, stage string, tenants []string) {
+	t.Helper()
+	var recs []*broker.Record
+	for _, r := range b.AllRecords(topics.Aggregate) {
+		recs = append(recs, &r)
+	}
+	checkAggregateRecords(t, recs, store, stage, tenants)
+}
+
+// checkAggregateRecords reduces aggregate records to the highest revision per
+// window (failing on divergent duplicates or wrong keys) and compares the
+// result with the store, byte for byte. It returns the view.
+func checkAggregateRecords(t *testing.T, recs []*broker.Record, store state.Store, stage string, tenants []string) *aggregate.View {
+	t.Helper()
+	v := aggregate.NewView()
+	for _, r := range recs {
+		rec, err := aggregate.Decode(r.Value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(r.Key) != string(rec.Key()) {
+			t.Fatalf("record keyed %q, want %q", r.Key, rec.Key())
+		}
+		if _, err := v.Add(rec); err != nil {
+			t.Fatal(err)
+		}
+	}
+	n := 0
+	for _, tenant := range tenants {
+		ws, err := store.Windows(context.Background(), stage, tenant, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, w := range ws {
+			n++
+			got, ok := v.Latest(stage, tenant, w.Key.AggregationKey, w.Key.Metric, w.Key.Size, w.Key.Start)
+			if !ok {
+				t.Fatalf("window %+v never published", w.Key)
+			}
+			gb, _ := got.Encode()
+			wb, _ := aggregate.FromWindow(w).Encode()
+			if string(gb) != string(wb) {
+				t.Fatalf("aggregate topic differs from the store:\n%s\n%s", gb, wb)
+			}
+		}
+	}
+	if n == 0 || v.Len() != n {
+		t.Fatalf("aggregate topic has %d windows, store %d", v.Len(), n)
+	}
+	return v
 }

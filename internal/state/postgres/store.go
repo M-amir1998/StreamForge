@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"sort"
 	"strings"
 	"time"
 
@@ -327,6 +328,10 @@ func (s *Store) applyTx(ctx context.Context, tx pgx.Tx, b state.Batch) (state.Ap
 	// 3. Accumulators, in key order. A row owned by another partition (or
 	// already final) is not updated, which the row count reveals.
 	created := map[string]int64{}
+	touched := map[state.WindowKey]bool{} // windows changed by this transaction (outbox)
+	for _, d := range p.Deltas {
+		touched[d.Key] = true
+	}
 	if k := len(p.Deltas); k > 0 {
 		wt, wk, wm, wet, wen, ws, wmin, wmax := make([]string, k), make([]string, k), make([]string, k), make([]string, k), make([]string, k), make([]string, k), make([]string, k), make([]string, k)
 		wst, wend, wc := make([]time.Time, k), make([]time.Time, k), make([]int64, k)
@@ -336,8 +341,8 @@ func (s *Store) applyTx(ctx context.Context, tx pgx.Tx, b state.Batch) (state.Ap
 			ws[i], wmin[i], wmax[i] = state.FormatMicro(d.Sum), state.FormatMicroInt(d.Min), state.FormatMicroInt(d.Max)
 		}
 		rows, err := tx.Query(ctx, `
-			INSERT INTO sf_window_state (tenant_id, stage, aggregation_key, metric, window_size_ms, window_start, window_end, partition, event_type, entity, count, sum, min, max)
-			SELECT u.t, $2, u.k, u.m, $3, u.ws, u.we, $13, u.et, u.en, u.c, u.s::numeric, u.mn::numeric, u.mx::numeric
+			INSERT INTO sf_window_state (tenant_id, stage, aggregation_key, metric, window_size_ms, window_start, window_end, partition, event_type, entity, count, sum, min, max, revision)
+			SELECT u.t, $2, u.k, u.m, $3, u.ws, u.we, $13, u.et, u.en, u.c, u.s::numeric, u.mn::numeric, u.mx::numeric, u.c
 			FROM unnest($1::text[], $4::text[], $5::text[], $6::timestamptz[], $7::timestamptz[], $8::text[], $9::text[], $10::bigint[], $11::text[], $12::text[], $14::text[])
 			     AS u(t, k, m, ws, we, et, en, c, s, mn, mx)
 			ON CONFLICT (tenant_id, stage, aggregation_key, metric, window_size_ms, window_start) DO UPDATE SET
@@ -345,7 +350,7 @@ func (s *Store) applyTx(ctx context.Context, tx pgx.Tx, b state.Batch) (state.Ap
 				sum = sf_window_state.sum + EXCLUDED.sum,
 				min = LEAST(sf_window_state.min, EXCLUDED.min),
 				max = GREATEST(sf_window_state.max, EXCLUDED.max),
-				revision = sf_window_state.revision + 1,
+				revision = sf_window_state.count + EXCLUDED.count,
 				last_update = now()
 			WHERE sf_window_state.partition IS NOT DISTINCT FROM EXCLUDED.partition AND sf_window_state.finalized_at IS NULL
 			RETURNING tenant_id, (xmax = 0) AS inserted`,
@@ -399,24 +404,29 @@ func (s *Store) applyTx(ctx context.Context, tx pgx.Tx, b state.Batch) (state.Ap
 		}
 		rows, err := tx.Query(ctx, `
 			WITH fin AS (
-				UPDATE sf_window_state w SET finalized_at = now(), finalized_by = 'watermark'
+				UPDATE sf_window_state w SET finalized_at = now(), finalized_by = 'watermark', revision = w.revision + 1
 				FROM unnest($3::text[], $4::timestamptz[]) AS u(t, cut)
 				WHERE w.stage = $1 AND w.partition = $2 AND w.tenant_id = u.t AND w.finalized_at IS NULL AND w.window_end <= u.cut
-				RETURNING w.tenant_id
-			), cnt AS (SELECT tenant_id, count(*) AS n FROM fin GROUP BY tenant_id)
-			UPDATE sf_watermark m SET open_windows = m.open_windows - cnt.n
-			FROM cnt WHERE m.stage = $1 AND m.partition = $2 AND m.tenant_id = cnt.tenant_id
-			RETURNING cnt.n`, b.Stage, part, mt, cut)
+				RETURNING w.tenant_id, w.aggregation_key, w.metric, w.window_start
+			), cnt AS (SELECT tenant_id, count(*) AS n FROM fin GROUP BY tenant_id),
+			upd AS (
+				UPDATE sf_watermark m SET open_windows = m.open_windows - cnt.n
+				FROM cnt WHERE m.stage = $1 AND m.partition = $2 AND m.tenant_id = cnt.tenant_id
+				RETURNING 1
+			)
+			SELECT tenant_id, aggregation_key, metric, window_start FROM fin`, b.Stage, part, mt, cut)
 		if err != nil {
 			return none, err
 		}
 		for rows.Next() {
-			var n int64
-			if err := rows.Scan(&n); err != nil {
+			var k state.WindowKey
+			if err := rows.Scan(&k.TenantID, &k.AggregationKey, &k.Metric, &k.Start); err != nil {
 				rows.Close()
 				return none, err
 			}
-			res.Finalized += int(n)
+			k.Stage, k.Size, k.Start = b.Stage, b.Window.Size, k.Start.UTC()
+			touched[k] = true
+			res.Finalized++
 		}
 		rows.Close()
 		if err := rows.Err(); err != nil {
@@ -431,21 +441,77 @@ func (s *Store) applyTx(ctx context.Context, tx pgx.Tx, b state.Batch) (state.Ap
 			return none, state.ErrStateLimit
 		}
 	}
-	// 5. Progress, monotonic.
+	// 5. Outbox: one snapshot per changed window, in key order.
+	emitted, err := emitOutbox(ctx, tx, b.Stage, b.Window.Size, touched)
+	if err != nil {
+		return none, err
+	}
+	res.Emitted = int(emitted)
+	// 6. Progress, monotonic, with the partition's outbox backlog.
 	var maxET *time.Time
 	if !p.MaxTime.IsZero() {
 		u := p.MaxTime.UTC()
 		maxET = &u
 	}
-	if _, err := tx.Exec(ctx, `
-		INSERT INTO sf_partition_progress (stage, topic, partition, next_offset, max_event_time) VALUES ($1, $2, $3, $4, $5)
+	var pending int64
+	if err := tx.QueryRow(ctx, `
+		INSERT INTO sf_partition_progress (stage, topic, partition, next_offset, max_event_time, outbox_pending) VALUES ($1, $2, $3, $4, $5, $6)
 		ON CONFLICT (stage, topic, partition) DO UPDATE SET
 			next_offset = GREATEST(sf_partition_progress.next_offset, EXCLUDED.next_offset),
 			max_event_time = GREATEST(sf_partition_progress.max_event_time, EXCLUDED.max_event_time),
-			updated_at = now()`, b.Stage, b.Partition.Topic, part, b.NextOffset, maxET); err != nil {
+			outbox_pending = sf_partition_progress.outbox_pending + EXCLUDED.outbox_pending,
+			updated_at = now()
+		RETURNING outbox_pending`, b.Stage, b.Partition.Topic, part, b.NextOffset, maxET, emitted).Scan(&pending); err != nil {
 		return none, err
 	}
+	if pending > b.MaxPendingOutbox {
+		return none, state.ErrOutboxFull
+	}
 	return res, nil
+}
+
+// emitOutbox writes the current snapshot of each changed window of one
+// stage and window size into sf_outbox, in key order.
+func emitOutbox(ctx context.Context, tx pgx.Tx, stage string, size time.Duration, touched map[state.WindowKey]bool) (int64, error) {
+	if len(touched) == 0 {
+		return 0, nil
+	}
+	keys := make([]state.WindowKey, 0, len(touched))
+	for k := range touched {
+		keys = append(keys, k)
+	}
+	sort.Slice(keys, func(i, j int) bool { return lessWindowKey(keys[i], keys[j]) })
+	ts, ks, mets, ss, ord := make([]string, len(keys)), make([]string, len(keys)), make([]string, len(keys)), make([]time.Time, len(keys)), make([]int64, len(keys))
+	for i, k := range keys {
+		ts[i], ks[i], mets[i], ss[i], ord[i] = k.TenantID, k.AggregationKey, k.Metric, k.Start, int64(i)
+	}
+	tag, err := tx.Exec(ctx, `
+		INSERT INTO sf_outbox (stage, tenant_id, aggregation_key, metric, window_size_ms, window_start, window_end, partition,
+		                       event_type, entity, revision, count, sum, min, max, finalized_by)
+		SELECT w.stage, w.tenant_id, w.aggregation_key, w.metric, w.window_size_ms, w.window_start, w.window_end, w.partition,
+		       w.event_type, w.entity, w.revision, w.count, w.sum, w.min, w.max, w.finalized_by
+		FROM unnest($1::text[], $2::text[], $3::text[], $4::timestamptz[], $5::bigint[]) AS u(t, k, m, s, o)
+		JOIN sf_window_state w ON w.tenant_id = u.t AND w.stage = $6 AND w.aggregation_key = u.k AND w.metric = u.m
+		                      AND w.window_size_ms = $7 AND w.window_start = u.s
+		ORDER BY u.o
+		ON CONFLICT DO NOTHING`, ts, ks, mets, ss, ord, stage, ms(size))
+	if err != nil {
+		return 0, err
+	}
+	return tag.RowsAffected(), nil
+}
+
+// lessWindowKey orders keys like state's planner (tenant, key, metric, start).
+func lessWindowKey(a, b state.WindowKey) bool {
+	switch {
+	case a.TenantID != b.TenantID:
+		return a.TenantID < b.TenantID
+	case a.AggregationKey != b.AggregationKey:
+		return a.AggregationKey < b.AggregationKey
+	case a.Metric != b.Metric:
+		return a.Metric < b.Metric
+	}
+	return a.Start.Before(b.Start)
 }
 
 func sortedByIdentity(cs []state.Contribution) []state.Contribution {
@@ -475,11 +541,30 @@ func (s *Store) EndOfInput(ctx context.Context, stage string) (int64, error) {
 		if tag.RowsAffected() == 0 {
 			return state.ErrNotRegistered
 		}
-		tag, err = tx.Exec(ctx, `UPDATE sf_window_state SET finalized_at = now(), finalized_by = 'end_of_input' WHERE stage = $1 AND finalized_at IS NULL`, stage)
-		if err != nil {
+		// Finalize, write one outbox snapshot per finalized window, and count
+		// the new rows on their partitions' backlog.
+		if err := tx.QueryRow(ctx, `
+			WITH fin AS (
+				UPDATE sf_window_state SET finalized_at = now(), finalized_by = 'end_of_input', revision = revision + 1
+				WHERE stage = $1 AND finalized_at IS NULL
+				RETURNING *
+			), ob AS (
+				INSERT INTO sf_outbox (stage, tenant_id, aggregation_key, metric, window_size_ms, window_start, window_end, partition,
+				                       event_type, entity, revision, count, sum, min, max, finalized_by)
+				SELECT stage, tenant_id, aggregation_key, metric, window_size_ms, window_start, window_end, partition,
+				       event_type, entity, revision, count, sum, min, max, finalized_by
+				FROM fin ORDER BY tenant_id, aggregation_key, metric, window_size_ms, window_start
+				ON CONFLICT DO NOTHING
+				RETURNING partition
+			), cnt AS (SELECT partition, count(*) AS c FROM ob WHERE partition IS NOT NULL GROUP BY partition),
+			upd AS (
+				UPDATE sf_partition_progress p SET outbox_pending = p.outbox_pending + cnt.c
+				FROM cnt, sf_stage s WHERE s.stage = $1 AND p.stage = $1 AND p.topic = s.topic AND p.partition = cnt.partition
+				RETURNING 1
+			)
+			SELECT count(*) FROM fin`, stage).Scan(&n); err != nil {
 			return err
 		}
-		n = tag.RowsAffected()
 		_, err = tx.Exec(ctx, `UPDATE sf_watermark SET open_windows = 0, updated_at = now() WHERE stage = $1`, stage)
 		return err
 	})
@@ -494,7 +579,7 @@ func classify(err error) error {
 	if err == nil {
 		return nil
 	}
-	for _, e := range []error{state.ErrFenced, state.ErrOwnership, state.ErrStateLimit, state.ErrStageMismatch, state.ErrNotRegistered, state.ErrNotFound} {
+	for _, e := range []error{state.ErrFenced, state.ErrOwnership, state.ErrStateLimit, state.ErrOutboxFull, state.ErrStageMismatch, state.ErrNotRegistered, state.ErrNotFound} {
 		if errors.Is(err, e) {
 			return err
 		}
@@ -606,8 +691,8 @@ func (s *Store) Watermarks(ctx context.Context, stage string) ([]state.StreamMar
 func (s *Store) Progress(ctx context.Context, stage string, tp broker.TopicPartition) (state.Progress, error) {
 	var p state.Progress
 	var t *time.Time
-	err := s.pool.QueryRow(ctx, `SELECT next_offset, max_event_time FROM sf_partition_progress WHERE stage = $1 AND topic = $2 AND partition = $3`,
-		stage, tp.Topic, tp.Partition).Scan(&p.NextOffset, &t)
+	err := s.pool.QueryRow(ctx, `SELECT next_offset, max_event_time, outbox_pending FROM sf_partition_progress WHERE stage = $1 AND topic = $2 AND partition = $3`,
+		stage, tp.Topic, tp.Partition).Scan(&p.NextOffset, &t, &p.OutboxPending)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return p, state.ErrNotFound
 	}
@@ -627,4 +712,160 @@ func (s *Store) InboxCount(ctx context.Context, stage string) (int64, error) {
 	return n, classify(err)
 }
 
-var _ state.Store = (*Store)(nil)
+// Claim implements state.Outbox. One short statement: rows are locked with
+// SKIP LOCKED (concurrent relays take disjoint rows) and leased; no
+// transaction is held while the caller publishes.
+func (s *Store) Claim(ctx context.Context, owner string, limit int, lease time.Duration) ([]state.OutboxRow, error) {
+	rows, err := s.pool.Query(ctx, `
+		UPDATE sf_outbox o SET lease_owner = $1, lease_until = now() + $2 * interval '1 millisecond', attempts = o.attempts + 1
+		FROM (SELECT id FROM sf_outbox
+		      WHERE published_at IS NULL AND parked_at IS NULL AND (lease_until IS NULL OR lease_until < now())
+		      ORDER BY id LIMIT $3 FOR UPDATE SKIP LOCKED) c
+		WHERE o.id = c.id
+		RETURNING o.id, o.stage, o.tenant_id, o.aggregation_key, o.metric, o.window_size_ms, o.window_start, o.window_end,
+		          COALESCE(o.partition, -1), o.event_type, o.entity, o.revision, o.count, o.sum::text, o.min::text, o.max::text,
+		          COALESCE(o.finalized_by, ''), o.created_at, o.attempts`, owner, lease.Milliseconds(), limit)
+	if err != nil {
+		return nil, classify(err)
+	}
+	defer rows.Close()
+	var out []state.OutboxRow
+	for rows.Next() {
+		var r state.OutboxRow
+		w := &r.Window
+		var sizeMS int64
+		var sum, mn, mx string
+		if err := rows.Scan(&r.ID, &w.Key.Stage, &w.Key.TenantID, &w.Key.AggregationKey, &w.Key.Metric, &sizeMS, &w.Key.Start, &w.End,
+			&w.Partition, &w.EventType, &w.Entity, &w.Revision, &w.Count, &sum, &mn, &mx, &w.FinalizedBy, &r.CreatedAt, &r.Attempts); err != nil {
+			return nil, err
+		}
+		w.Key.Size, w.Key.Start, w.End, r.CreatedAt = time.Duration(sizeMS)*time.Millisecond, w.Key.Start.UTC(), w.End.UTC(), r.CreatedAt.UTC()
+		if w.Sum, err = state.ParseDecimal(sum); err != nil {
+			return nil, err
+		}
+		if w.Min, err = state.ParseDecimal(mn); err != nil {
+			return nil, err
+		}
+		if w.Max, err = state.ParseDecimal(mx); err != nil {
+			return nil, err
+		}
+		if w.FinalizedBy != "" {
+			w.Status = window.Final
+		}
+		out = append(out, r)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, classify(err)
+	}
+	// UPDATE ... RETURNING does not promise an order.
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out, nil
+}
+
+// MarkPublished implements state.Outbox. Partition backlog counters are
+// locked in a fixed order before they are decremented.
+func (s *Store) MarkPublished(ctx context.Context, ids []int64) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, `
+			UPDATE sf_outbox o SET published_at = now(), lease_owner = NULL, lease_until = NULL
+			FROM sf_stage s
+			WHERE o.id = ANY($1) AND o.published_at IS NULL AND s.stage = o.stage
+			RETURNING o.stage, s.topic, o.partition`, ids)
+		if err != nil {
+			return err
+		}
+		type pk struct {
+			stage, topic string
+			part         int32
+		}
+		cnt := map[pk]int64{}
+		for rows.Next() {
+			var k pk
+			var p *int32
+			if err := rows.Scan(&k.stage, &k.topic, &p); err != nil {
+				rows.Close()
+				return err
+			}
+			if p != nil {
+				k.part = *p
+				cnt[k]++
+			}
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		keys := make([]pk, 0, len(cnt))
+		for k := range cnt {
+			keys = append(keys, k)
+		}
+		sort.Slice(keys, func(i, j int) bool {
+			if keys[i].stage != keys[j].stage {
+				return keys[i].stage < keys[j].stage
+			}
+			if keys[i].topic != keys[j].topic {
+				return keys[i].topic < keys[j].topic
+			}
+			return keys[i].part < keys[j].part
+		})
+		for _, k := range keys {
+			if _, err := tx.Exec(ctx, `UPDATE sf_partition_progress SET outbox_pending = outbox_pending - $4
+				WHERE stage = $1 AND topic = $2 AND partition = $3`, k.stage, k.topic, k.part, cnt[k]); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	return classify(err)
+}
+
+// Release implements state.Outbox.
+func (s *Store) Release(ctx context.Context, owner string, ids []int64) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	_, err := s.pool.Exec(ctx, `UPDATE sf_outbox SET lease_owner = NULL, lease_until = NULL
+		WHERE id = ANY($1) AND lease_owner = $2 AND published_at IS NULL`, ids, owner)
+	return classify(err)
+}
+
+// Park implements state.Outbox.
+func (s *Store) Park(ctx context.Context, id int64, reason string) error {
+	if len(reason) > 1024 {
+		reason = reason[:1024]
+	}
+	_, err := s.pool.Exec(ctx, `UPDATE sf_outbox SET parked_at = now(), last_error = $2, lease_owner = NULL, lease_until = NULL
+		WHERE id = $1 AND published_at IS NULL`, id, strings.ToValidUTF8(reason, "?"))
+	return classify(err)
+}
+
+// Prune implements state.Outbox.
+func (s *Store) Prune(ctx context.Context, olderThan time.Duration, limit int) (int64, error) {
+	tag, err := s.pool.Exec(ctx, `DELETE FROM sf_outbox WHERE id IN (
+		SELECT id FROM sf_outbox WHERE published_at IS NOT NULL AND published_at < now() - $1 * interval '1 millisecond'
+		ORDER BY published_at LIMIT $2)`, olderThan.Milliseconds(), limit)
+	if err != nil {
+		return 0, classify(err)
+	}
+	return tag.RowsAffected(), nil
+}
+
+// OutboxStats implements state.Outbox.
+func (s *Store) OutboxStats(ctx context.Context) (state.OutboxStats, error) {
+	var st state.OutboxStats
+	var oldest *time.Time
+	err := s.pool.QueryRow(ctx, `SELECT count(*), count(*) FILTER (WHERE parked_at IS NOT NULL), min(created_at)
+		FROM sf_outbox WHERE published_at IS NULL`).Scan(&st.Pending, &st.Parked, &oldest)
+	if oldest != nil {
+		st.OldestPending = oldest.UTC()
+	}
+	return st, classify(err)
+}
+
+var (
+	_ state.Store  = (*Store)(nil)
+	_ state.Outbox = (*Store)(nil)
+)

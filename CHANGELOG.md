@@ -51,6 +51,14 @@ All notable changes are recorded here. The project has not made a release yet.
   `allowed_lateness`, `max_open_windows`, `max_future_skew`; default stage `agg.v2`; event-time counters in
   `/status`.
 - `streamforge state watermarks | end-of-input [-yes]`.
+- Transactional outbox (migration `0003_outbox.sql`): every Apply and end of input writes one snapshot per
+  changed window in the same transaction; revisions derived from content (count, count + 1 once final), enforced
+  by a CHECK constraint; per-partition backlog bound `max_pending_outbox` (`ErrOutboxFull` stalls the partition).
+- Outbox relay (`internal/outbox`), run by `serve aggregator`: leased claims with `FOR UPDATE SKIP LOCKED`, publish
+  to `sf.aggregate.v1`, mark only acknowledged rows, release failures, park permanently refused records, prune
+  published rows after `relay.prune_after`; `/status` outbox fields and `streamforge state outbox`.
+- Versioned aggregate records (`internal/aggregate`): deterministic `output_id`, strict decoding, and the
+  consumer reduction `View` (highest revision wins, identical duplicates, divergence detection).
 - Local quality gate scripts, containerized race tests, fuzz smoke runner, Jenkinsfile.
 
 ### Security

@@ -10,12 +10,12 @@ import (
 	"github.com/M-amir1998/StreamForge/internal/state/postgres"
 )
 
-// runState implements `streamforge state watermarks | end-of-input`. It
+// runState implements `streamforge state watermarks | end-of-input | outbox`. It
 // reads the PostgreSQL settings from the aggregator configuration (the
 // password only from SF_POSTGRES_PASSWORD_FILE).
 func runState(ctx context.Context, args []string, stdout, stderr io.Writer) error {
-	if len(args) == 0 || (args[0] != "watermarks" && args[0] != "end-of-input") {
-		return fmt.Errorf("%w: expected watermarks | end-of-input", errUsage)
+	if len(args) == 0 || (args[0] != "watermarks" && args[0] != "end-of-input" && args[0] != "outbox") {
+		return fmt.Errorf("%w: expected watermarks | end-of-input | outbox", errUsage)
 	}
 	sub := args[0]
 	fs := newFlags("state "+sub, stderr)
@@ -40,6 +40,18 @@ func runState(ctx context.Context, args []string, stdout, stderr io.Writer) erro
 		return err
 	}
 	defer store.Close()
+	if sub == "outbox" {
+		st, err := store.OutboxStats(ctx)
+		if err != nil {
+			return err
+		}
+		age := "none"
+		if !st.OldestPending.IsZero() {
+			age = time.Since(st.OldestPending).Round(time.Millisecond).String()
+		}
+		fmt.Fprintf(stdout, "outbox: %d unpublished rows (%d parked), oldest unpublished %s\n", st.Pending, st.Parked, age)
+		return nil
+	}
 	ms, err := store.Watermarks(ctx, *stage)
 	if err != nil {
 		return err

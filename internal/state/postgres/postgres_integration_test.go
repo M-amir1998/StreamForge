@@ -88,7 +88,7 @@ func TestMigrateEmptyRepeatedAndConcurrent(t *testing.T) {
 		t.Fatalf("repeat: %v %v", again, err)
 	}
 	var n int
-	if err := s.Pool().QueryRow(ctx, `SELECT count(*) FROM information_schema.tables WHERE table_name LIKE 'sf\_%'`).Scan(&n); err != nil || n != 8 {
+	if err := s.Pool().QueryRow(ctx, `SELECT count(*) FROM information_schema.tables WHERE table_name LIKE 'sf\_%'`).Scan(&n); err != nil || n != 9 {
 		t.Fatalf("tables: %d %v", n, err)
 	}
 }
@@ -149,7 +149,7 @@ func TestDatabaseErrorRollsBackWholeTransaction(t *testing.T) {
 	// key is not stored in the inbox, so the inbox insert succeeds and the
 	// window upsert fails.
 	bad := statetest.C("t1", "bad", "k\x00", at, 1)
-	_, err = s.Apply(ctx, state.Batch{Stage: "agg", Partition: tp0, Epoch: ep, Window: lenient, MaxOpenWindows: 100_000,
+	_, err = s.Apply(ctx, state.Batch{Stage: "agg", Partition: tp0, Epoch: ep, Window: lenient, MaxOpenWindows: 100_000, MaxPendingOutbox: 1_000_000,
 		Contributions: []state.Contribution{good, bad}, NextOffset: 2})
 	if !errors.Is(err, state.ErrData) || !strings.Contains(err.Error(), "22021") {
 		t.Fatalf("want ErrData with SQLSTATE 22021 (invalid byte sequence), got %v", err)
@@ -164,7 +164,7 @@ func TestDatabaseErrorRollsBackWholeTransaction(t *testing.T) {
 		t.Fatalf("windows survived rollback: %d", len(ws))
 	}
 	// The connection pool is healthy afterwards.
-	if r, err := s.Apply(ctx, state.Batch{Stage: "agg", Partition: tp0, Epoch: ep, Window: lenient, MaxOpenWindows: 100_000,
+	if r, err := s.Apply(ctx, state.Batch{Stage: "agg", Partition: tp0, Epoch: ep, Window: lenient, MaxOpenWindows: 100_000, MaxPendingOutbox: 1_000_000,
 		Contributions: []state.Contribution{good}, NextOffset: 1}); err != nil || r.Applied != 1 {
 		t.Fatalf("after rollback: %+v %v", r, err)
 	}
@@ -198,7 +198,7 @@ func TestFencingUnderConcurrentOwners(t *testing.T) {
 			}
 			c := statetest.C("t1", fmt.Sprintf("a%d", i), "k", time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC), int64(i))
 			start := time.Now()
-			_, err := s.Apply(ctx, state.Batch{Stage: "agg", Partition: tp0, Epoch: epA, Window: lenient, MaxOpenWindows: 100_000,
+			_, err := s.Apply(ctx, state.Batch{Stage: "agg", Partition: tp0, Epoch: epA, Window: lenient, MaxOpenWindows: 100_000, MaxPendingOutbox: 1_000_000,
 				Contributions: []state.Contribution{c}, NextOffset: int64(i + 1)})
 			mu.Lock()
 			attempts = append(attempts, attempt{start, err})
@@ -258,7 +258,7 @@ func TestExplainPlans(t *testing.T) {
 			cs = append(cs, statetest.C(fmt.Sprintf("tenant-%d", n%8), fmt.Sprintf("e%06d", n), fmt.Sprintf("dev-%d", n%50),
 				at.Add(time.Duration(n)*time.Second), int64(n)))
 		}
-		if _, err := s.Apply(ctx, state.Batch{Stage: "agg", Partition: tp0, Epoch: ep, Window: lenient, MaxOpenWindows: 100_000, Contributions: cs, NextOffset: int64((b + 1) * per)}); err != nil {
+		if _, err := s.Apply(ctx, state.Batch{Stage: "agg", Partition: tp0, Epoch: ep, Window: lenient, MaxOpenWindows: 100_000, MaxPendingOutbox: 1_000_000, Contributions: cs, NextOffset: int64((b + 1) * per)}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -345,7 +345,7 @@ func TestDurability(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := s.Apply(ctx, state.Batch{Stage: "agg", Partition: tp0, Epoch: ep, Window: lenient, MaxOpenWindows: 100_000, Contributions: cs, NextOffset: 500}); err != nil {
+		if _, err := s.Apply(ctx, state.Batch{Stage: "agg", Partition: tp0, Epoch: ep, Window: lenient, MaxOpenWindows: 100_000, MaxPendingOutbox: 1_000_000, Contributions: cs, NextOffset: 500}); err != nil {
 			t.Fatal(err)
 		}
 	case "read":
@@ -407,6 +407,18 @@ func TestUpgradeFrom0001(t *testing.T) {
 	if n, _ := s.InboxCount(ctx, "agg.v1"); n != 2 {
 		t.Fatalf("inbox %d", n)
 	}
+	// 0003: the revision follows the content rule (count while provisional)
+	// and the existing window got one outbox snapshot.
+	if ws[0].Revision != 2 {
+		t.Fatalf("revision after upgrade %d", ws[0].Revision)
+	}
+	rows, err := s.Claim(ctx, "upgrade", 10, time.Minute)
+	if err != nil || len(rows) != 1 || rows[0].Window.Revision != 2 || rows[0].Window.Partition != -1 || state.FormatMicro(rows[0].Window.Sum) != "3.500000" {
+		t.Fatalf("backfilled outbox: %+v %v", rows, err)
+	}
+	if err := s.MarkPublished(ctx, []int64{rows[0].ID}); err != nil {
+		t.Fatal(err)
+	}
 	if p, err := s.Progress(ctx, "agg.v1", tp0); err != nil || p.NextOffset != 2 {
 		t.Fatalf("progress %+v %v", p, err)
 	}
@@ -417,15 +429,18 @@ func TestUpgradeFrom0001(t *testing.T) {
 	if err != nil || ep != 4 {
 		t.Fatalf("acquire after upgrade: %d %v", ep, err)
 	}
-	if _, err := s.Apply(ctx, state.Batch{Stage: "agg.v1", Partition: tp0, Epoch: ep, Window: lenient, MaxOpenWindows: 10,
+	if _, err := s.Apply(ctx, state.Batch{Stage: "agg.v1", Partition: tp0, Epoch: ep, Window: lenient, MaxOpenWindows: 10, MaxPendingOutbox: 1_000_000,
 		Contributions: []state.Contribution{statetest.C("t1", "e3", "k", at.Add(40*time.Second), 2, state.Metric{Name: "value", Micro: 1})}, NextOffset: 3}); !errors.Is(err, state.ErrOwnership) {
 		t.Fatalf("write to legacy window: %v", err)
 	}
 	if n, err := s.EndOfInput(ctx, "agg.v1"); err != nil || n != 1 {
 		t.Fatalf("end of input: %d %v", n, err)
 	}
-	if ws, _ = s.Windows(ctx, "agg.v1", "t1", 0); ws[0].Status != window.Final || ws[0].FinalizedBy != state.FinalizedByEndOfInput {
+	if ws, _ = s.Windows(ctx, "agg.v1", "t1", 0); ws[0].Status != window.Final || ws[0].FinalizedBy != state.FinalizedByEndOfInput || ws[0].Revision != 3 {
 		t.Fatalf("legacy window after end of input: %+v", ws[0])
+	}
+	if rows, _ = s.Claim(ctx, "upgrade", 10, time.Minute); len(rows) != 1 || rows[0].Window.Revision != 3 || rows[0].Window.Status != window.Final {
+		t.Fatalf("final snapshot of the legacy window: %+v", rows)
 	}
 }
 
@@ -439,7 +454,7 @@ func TestWatermarksSurviveRestart(t *testing.T) {
 	spec := window.Tumbling(time.Minute, 5*time.Second, 10*time.Second)
 	at := time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC)
 	b := func(ep int64, next int64, cs ...state.Contribution) state.Batch {
-		return state.Batch{Stage: "agg", Partition: tp0, Epoch: ep, Window: spec, MaxOpenWindows: 10, Contributions: cs, NextOffset: next}
+		return state.Batch{Stage: "agg", Partition: tp0, Epoch: ep, Window: spec, MaxOpenWindows: 10, MaxPendingOutbox: 1_000_000, Contributions: cs, NextOffset: next}
 	}
 	s1 := openStore(t, cfg)
 	statetest.Register(t, s1, "agg", spec)

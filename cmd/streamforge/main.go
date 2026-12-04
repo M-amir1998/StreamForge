@@ -38,7 +38,7 @@ func commands() map[string]command {
 		"serve":   {"serve ingest [-config file] (run a service)", runServe},
 		"auth":    {"auth gen-token -tenant t -scopes ingest,query,admin", runAuth},
 		"send":    {"send synthetic events with the sample client (SF_TOKEN)", runSend},
-		"state":   {"state watermarks | end-of-input [-stage s] [-yes] (aggregation state)", runState},
+		"state":   {"state watermarks | end-of-input [-stage s] [-yes] | outbox (aggregation state and outbox backlog)", runState},
 	}
 }
 

@@ -59,6 +59,10 @@ var (
 	ErrStageMismatch = errors.New("state: stage registered with a different definition")
 	// ErrNotRegistered: Apply for a stage that was never registered.
 	ErrNotRegistered = errors.New("state: stage not registered")
+	// ErrOutboxFull: the batch would leave more unpublished outbox rows on
+	// its partition than Batch.MaxPendingOutbox (the relay is behind or
+	// down). Nothing is written; the batch is retried once the relay drains.
+	ErrOutboxFull = errors.New("state: outbox backlog limit exceeded")
 )
 
 // MicroScale is the fixed-point scale of metric values (6 decimal places,
@@ -226,7 +230,9 @@ type Batch struct {
 	Window    window.Spec // must equal the registered definition
 	// MaxOpenWindows bounds non-final windows per (partition, tenant).
 	MaxOpenWindows int64
-	Contributions  []Contribution
+	// MaxPendingOutbox bounds unpublished outbox rows per partition.
+	MaxPendingOutbox int64
+	Contributions    []Contribution
 	// NextOffset is the offset after the last input of the batch (progress).
 	NextOffset int64
 }
@@ -253,6 +259,7 @@ type ApplyResult struct {
 	Late            []Late
 	LateWindowDrops int // (event, window) pairs skipped because the window was final
 	Finalized       int // windows that became final in this transaction
+	Emitted         int // outbox rows written (one per changed window)
 }
 
 // WindowKey identifies one accumulator.
@@ -267,15 +274,17 @@ type WindowKey struct {
 
 // Window is an accumulator. Values are in micro-units.
 type Window struct {
-	Key         WindowKey
-	End         time.Time
-	Partition   int32 // owning input partition; -1 for rows written before ownership was recorded
-	EventType   string
-	Entity      string
-	Count       int64
-	Sum         *big.Int
-	Min         *big.Int
-	Max         *big.Int
+	Key       WindowKey
+	End       time.Time
+	Partition int32 // owning input partition; -1 for rows written before ownership was recorded
+	EventType string
+	Entity    string
+	Count     int64
+	Sum       *big.Int
+	Min       *big.Int
+	Max       *big.Int
+	// Revision is derived from content, so it does not depend on batch
+	// boundaries: Count while provisional, Count+1 once final.
 	Revision    int64
 	Status      window.Status
 	FinalizedBy string // "watermark" or "end_of_input" when final
@@ -297,8 +306,50 @@ type StreamMark struct {
 
 // Progress is a partition's durable processing position.
 type Progress struct {
-	NextOffset   int64
-	MaxEventTime time.Time
+	NextOffset    int64
+	MaxEventTime  time.Time
+	OutboxPending int64 // unpublished outbox rows of the partition
+}
+
+// OutboxRow is one window revision in the transactional outbox. Window
+// holds the snapshot written by the transaction that changed it (Status is
+// window.Final when final; provisional snapshots leave it empty).
+type OutboxRow struct {
+	ID        int64 // store sequence: claims return rows in ID order
+	Window    Window
+	CreatedAt time.Time
+	Attempts  int // claims so far, including this one
+}
+
+// OutboxStats describes the backlog.
+type OutboxStats struct {
+	Pending       int64     // unpublished rows, including parked ones
+	Parked        int64     // rows the broker refused permanently
+	OldestPending time.Time // creation time of the oldest unpublished row (zero if none)
+}
+
+// Outbox is the relay's view of the transactional outbox. Claims are
+// leases: a row claimed by one owner is not returned to another until the
+// lease expires, so concurrent relays do disjoint work, and a relay that
+// dies leaves its rows to be claimed again (and possibly republished).
+type Outbox interface {
+	// Claim leases up to limit unpublished, unparked rows whose lease is
+	// absent or expired, in ID order.
+	Claim(ctx context.Context, owner string, limit int, lease time.Duration) ([]OutboxRow, error)
+	// MarkPublished records the broker's acknowledgement. Idempotent; rows
+	// already published are ignored.
+	MarkPublished(ctx context.Context, ids []int64) error
+	// Release ends owner's lease on rows it could not publish, so they can
+	// be claimed again at once.
+	Release(ctx context.Context, owner string, ids []int64) error
+	// Park takes a row the broker refused permanently out of the claim
+	// queue; it stays unpublished (and counted) until an operator acts.
+	Park(ctx context.Context, id int64, reason string) error
+	// Prune deletes up to limit rows published before olderThan ago.
+	// Unpublished rows are never deleted.
+	Prune(ctx context.Context, olderThan time.Duration, limit int) (int64, error)
+	// OutboxStats reports the backlog.
+	OutboxStats(ctx context.Context) (OutboxStats, error)
 }
 
 // Store is the authoritative state store.
@@ -367,6 +418,9 @@ func (b *Batch) Validate(contributions bool) error {
 	}
 	if b.MaxOpenWindows <= 0 {
 		return errors.New("state: max open windows must be positive")
+	}
+	if b.MaxPendingOutbox <= 0 {
+		return errors.New("state: max pending outbox must be positive")
 	}
 	if contributions {
 		for i := range b.Contributions {

@@ -92,19 +92,22 @@ func TestAggregatorConfig(t *testing.T) {
 		t.Fatalf("defaults: %v", err)
 	}
 	for name, mut := range map[string]func(*Aggregator){
-		"lanes":      func(c *Aggregator) { c.Consumer.Lanes = 2 },
-		"tx timeout": func(c *Aggregator) { c.Postgres.TxTimeout = c.Consumer.DrainTimeout },
-		"lock":       func(c *Aggregator) { c.Postgres.LockTimeout = c.Postgres.TxTimeout },
-		"window":     func(c *Aggregator) { c.WindowSize = Duration{1500 * time.Millisecond} },
-		"slide":      func(c *Aggregator) { c.WindowSlide = Duration{7 * time.Second} },
-		"no slide":   func(c *Aggregator) { c.WindowSlide = Duration{} },
-		"disorder":   func(c *Aggregator) { c.OutOfOrder = Duration{-time.Second} },
-		"lateness":   func(c *Aggregator) { c.AllowedLateness = Duration{8 * 24 * time.Hour} },
-		"open":       func(c *Aggregator) { c.MaxOpenWindows = 0 },
-		"skew":       func(c *Aggregator) { c.MaxFutureSkew = Duration{} },
-		"dsn":        func(c *Aggregator) { c.Postgres.DSN = "" },
-		"stage":      func(c *Aggregator) { c.StateStage = "" },
-		"max conns":  func(c *Aggregator) { c.Postgres.MaxConns = 0 },
+		"lanes":       func(c *Aggregator) { c.Consumer.Lanes = 2 },
+		"tx timeout":  func(c *Aggregator) { c.Postgres.TxTimeout = c.Consumer.DrainTimeout },
+		"lock":        func(c *Aggregator) { c.Postgres.LockTimeout = c.Postgres.TxTimeout },
+		"window":      func(c *Aggregator) { c.WindowSize = Duration{1500 * time.Millisecond} },
+		"slide":       func(c *Aggregator) { c.WindowSlide = Duration{7 * time.Second} },
+		"no slide":    func(c *Aggregator) { c.WindowSlide = Duration{} },
+		"disorder":    func(c *Aggregator) { c.OutOfOrder = Duration{-time.Second} },
+		"lateness":    func(c *Aggregator) { c.AllowedLateness = Duration{8 * 24 * time.Hour} },
+		"open":        func(c *Aggregator) { c.MaxOpenWindows = 0 },
+		"skew":        func(c *Aggregator) { c.MaxFutureSkew = Duration{} },
+		"outbox":      func(c *Aggregator) { c.MaxPendingOutbox = 0 },
+		"relay lease": func(c *Aggregator) { c.Relay.Lease = c.Broker.ProduceTimeout },
+		"relay batch": func(c *Aggregator) { c.Relay.Batch = 0 },
+		"dsn":         func(c *Aggregator) { c.Postgres.DSN = "" },
+		"stage":       func(c *Aggregator) { c.StateStage = "" },
+		"max conns":   func(c *Aggregator) { c.Postgres.MaxConns = 0 },
 	} {
 		c := DefaultAggregator()
 		mut(&c)

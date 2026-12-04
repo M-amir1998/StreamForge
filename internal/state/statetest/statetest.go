@@ -267,7 +267,7 @@ func Run(t *testing.T, open Open) {
 	}
 	setup := func(t *testing.T) (state.Store, string, int64) { return setupSpec(t, lenient) }
 	bs := func(stage string, spec window.Spec, ep int64, next int64, cs ...state.Contribution) state.Batch {
-		return state.Batch{Stage: stage, Partition: tp, Epoch: ep, Window: spec, MaxOpenWindows: 10_000, Contributions: cs, NextOffset: next}
+		return state.Batch{Stage: stage, Partition: tp, Epoch: ep, Window: spec, MaxOpenWindows: 10_000, MaxPendingOutbox: 1_000_000, Contributions: cs, NextOffset: next}
 	}
 	batch := func(stage string, ep int64, next int64, cs ...state.Contribution) state.Batch {
 		return bs(stage, lenient, ep, next, cs...)
@@ -537,6 +537,11 @@ func Run(t *testing.T, open Open) {
 			t.Fatalf("beyond lateness %+v", r)
 		}
 		o.Check(t, s, stage, "t1")
+		ws, _ = s.Windows(ctx, stage, "t1", 0)
+		if rev != 1 || ws[0].Revision != 2 { // count while provisional, count+1 once final
+			t.Fatalf("revisions %d then %d", rev, ws[0].Revision)
+		}
+		rev = ws[0].Revision
 		// Replaying everything changes no final window.
 		var all []state.Contribution
 		for i, id := range []string{"a", "b", "c", "d"} {
@@ -752,7 +757,7 @@ func Run(t *testing.T, open Open) {
 				continue
 			}
 			for i := range ws {
-				if ws[i].Count != reference[i].Count || ws[i].Sum.Cmp(reference[i].Sum) != 0 || ws[i].Status != reference[i].Status {
+				if ws[i].Count != reference[i].Count || ws[i].Sum.Cmp(reference[i].Sum) != 0 || ws[i].Status != reference[i].Status || ws[i].Revision != reference[i].Revision {
 					t.Fatalf("batch size %d differs at %+v", n, ws[i].Key)
 				}
 			}
@@ -762,6 +767,275 @@ func Run(t *testing.T, open Open) {
 				t.Fatalf("replay applied %d", r.Applied)
 			}
 			o.Check(t, s, stage, "t1")
+		}
+	})
+
+	outboxOf := func(t *testing.T, s state.Store) state.Outbox {
+		t.Helper()
+		ob, ok := s.(state.Outbox)
+		if !ok {
+			t.Fatalf("%T does not implement state.Outbox", s)
+		}
+		return ob
+	}
+	// drain claims and publishes every claimable row (stores are shared
+	// between cases, so this also clears earlier cases' rows) and returns
+	// the rows of stage, in claim (ID) order.
+	drain := func(t *testing.T, ob state.Outbox, stage string) []state.OutboxRow {
+		t.Helper()
+		var mine []state.OutboxRow
+		for {
+			rows, err := ob.Claim(ctx, "drain", 10_000, time.Hour)
+			if err != nil {
+				t.Fatalf("Claim: %v", err)
+			}
+			if len(rows) == 0 {
+				return mine
+			}
+			ids := make([]int64, len(rows))
+			for i, r := range rows {
+				ids[i] = r.ID
+				if r.Window.Key.Stage == stage {
+					mine = append(mine, r)
+				}
+			}
+			if err := ob.MarkPublished(ctx, ids); err != nil {
+				t.Fatalf("MarkPublished: %v", err)
+			}
+		}
+	}
+	sameSnapshot := func(a, b state.Window) bool {
+		return a.Key == b.Key && a.End.Equal(b.End) && a.Partition == b.Partition && a.EventType == b.EventType && a.Entity == b.Entity &&
+			a.Count == b.Count && a.Sum.Cmp(b.Sum) == 0 && a.Min.Cmp(b.Min) == 0 && a.Max.Cmp(b.Max) == 0 && a.Revision == b.Revision &&
+			a.FinalizedBy == b.FinalizedBy && (a.Status == window.Final) == (b.Status == window.Final)
+	}
+	pending := func(t *testing.T, s state.Store, stage string) int64 {
+		t.Helper()
+		p, err := s.Progress(ctx, stage, tp)
+		if err != nil {
+			t.Fatalf("Progress: %v", err)
+		}
+		return p.OutboxPending
+	}
+
+	t.Run("OutboxSnapshotPerChangedWindow", func(t *testing.T) {
+		spec := window.Tumbling(time.Minute, 0, 0)
+		s, stage, ep := setupSpec(t, spec)
+		ob := outboxOf(t, s)
+		drain(t, ob, stage)
+		b1 := []state.Contribution{C("t1", "e1", "k", base, 0), C("t1", "e2", "k", base.Add(10*time.Second), 1), C("t1", "e3", "k2", base.Add(20*time.Second), 2)}
+		if r := mustApply(t, s, bs(stage, spec, ep, 3, b1...)); r.Emitted != 2 {
+			t.Fatalf("emitted %d", r.Emitted)
+		}
+		if n := pending(t, s, stage); n != 2 {
+			t.Fatalf("pending %d", n)
+		}
+		rows := drain(t, ob, stage)
+		ws, _ := s.Windows(ctx, stage, "t1", 0)
+		if len(rows) != 2 || rows[0].ID >= rows[1].ID || !sameSnapshot(rows[0].Window, ws[0]) || !sameSnapshot(rows[1].Window, ws[1]) ||
+			rows[0].Window.Revision != 2 || rows[1].Window.Revision != 1 || rows[0].Attempts != 1 {
+			t.Fatalf("rows %+v\nwindows %+v", rows, ws)
+		}
+		if n := pending(t, s, stage); n != 0 {
+			t.Fatalf("pending after publish %d", n)
+		}
+		// A replay changes no window, so it emits nothing.
+		if r := mustApply(t, s, bs(stage, spec, ep, 3, b1...)); r.Emitted != 0 || len(drain(t, ob, stage)) != 0 {
+			t.Fatalf("replay emitted %+v", r)
+		}
+		// Advancing the watermark finalizes both windows: final snapshots
+		// (revision count+1) next to the new window's first one.
+		if r := mustApply(t, s, bs(stage, spec, ep, 4, C("t1", "e4", "k", base.Add(70*time.Second), 3))); r.Emitted != 3 || r.Finalized != 2 {
+			t.Fatalf("finalizing batch %+v", r)
+		}
+		rows = drain(t, ob, stage)
+		var got []string
+		for _, r := range rows {
+			got = append(got, fmt.Sprintf("%s@%s:r%d:%s", r.Window.Key.AggregationKey, r.Window.Key.Start.Format("15:04"), r.Window.Revision, r.Window.Status))
+		}
+		if fmt.Sprint(got) != "[k@12:00:r3:final k@12:01:r1: k2@12:00:r2:final]" {
+			t.Fatalf("snapshots %v", got)
+		}
+	})
+
+	t.Run("OutboxClaimsAreLeases", func(t *testing.T) {
+		s, stage, ep := setup(t)
+		ob := outboxOf(t, s)
+		drain(t, ob, stage)
+		base0, _ := ob.OutboxStats(ctx)
+		var cs []state.Contribution
+		for i := range 5 {
+			cs = append(cs, C("t1", fmt.Sprintf("l%d", i), fmt.Sprintf("k%d", i), base, int64(i)))
+		}
+		mustApply(t, s, batch(stage, ep, 5, cs...))
+		a, _ := ob.Claim(ctx, "a", 2, time.Hour)
+		b, _ := ob.Claim(ctx, "b", 10, time.Hour)
+		if len(a) != 2 || len(b) != 3 || a[1].ID >= b[0].ID {
+			t.Fatalf("claims a=%d b=%d", len(a), len(b))
+		}
+		if c, _ := ob.Claim(ctx, "c", 10, time.Hour); len(c) != 0 {
+			t.Fatalf("leased rows claimed again: %d", len(c))
+		}
+		// Release makes a row claimable at once; the claim counts attempts.
+		if err := ob.Release(ctx, "b", []int64{b[0].ID}); err != nil {
+			t.Fatal(err)
+		}
+		c, _ := ob.Claim(ctx, "c", 10, time.Hour)
+		if len(c) != 1 || c[0].ID != b[0].ID || c[0].Attempts != 2 {
+			t.Fatalf("after release %+v", c)
+		}
+		// Marking is idempotent and decrements the partition backlog once.
+		ids := []int64{a[0].ID, a[1].ID}
+		if err := ob.MarkPublished(ctx, ids); err != nil {
+			t.Fatal(err)
+		}
+		if err := ob.MarkPublished(ctx, ids); err != nil {
+			t.Fatal(err)
+		}
+		if n := pending(t, s, stage); n != 3 {
+			t.Fatalf("pending %d", n)
+		}
+		// An expired lease is claimed again (the first owner died).
+		mustApply(t, s, batch(stage, ep, 6, C("t1", "l5", "k5", base, 5)))
+		e, _ := ob.Claim(ctx, "e", 10, 50*time.Millisecond)
+		time.Sleep(150 * time.Millisecond) // let the 50 ms lease expire
+		f, _ := ob.Claim(ctx, "f", 10, time.Hour)
+		if len(e) != 1 || len(f) != 1 || f[0].ID != e[0].ID || f[0].Attempts != 2 {
+			t.Fatalf("expired lease: e=%+v f=%+v", e, f)
+		}
+		// A parked row stays unpublished and is never claimed again.
+		if err := ob.Park(ctx, c[0].ID, "record too large"); err != nil {
+			t.Fatal(err)
+		}
+		if err := ob.Release(ctx, "c", []int64{c[0].ID}); err != nil {
+			t.Fatal(err)
+		}
+		if g, _ := ob.Claim(ctx, "g", 10, time.Hour); len(g) != 0 {
+			t.Fatalf("parked row claimed: %+v", g)
+		}
+		if err := ob.MarkPublished(ctx, []int64{b[1].ID, b[2].ID, f[0].ID}); err != nil {
+			t.Fatal(err)
+		}
+		st, _ := ob.OutboxStats(ctx)
+		if st.Pending != base0.Pending+1 || st.Parked != base0.Parked+1 || pending(t, s, stage) != 1 {
+			t.Fatalf("stats %+v (before %+v), partition pending %d", st, base0, pending(t, s, stage))
+		}
+		// Pruning deletes published rows only.
+		if n, err := ob.Prune(ctx, time.Hour, 1000); err != nil || n != 0 {
+			t.Fatalf("prune of recent rows: %d %v", n, err)
+		}
+		if n, err := ob.Prune(ctx, 0, 100_000); err != nil || n < 5 {
+			t.Fatalf("prune: %d %v", n, err)
+		}
+		if st2, _ := ob.OutboxStats(ctx); st2.Pending != st.Pending || st2.Parked != st.Parked {
+			t.Fatalf("prune removed unpublished rows: %+v -> %+v", st, st2)
+		}
+	})
+
+	t.Run("OutboxBacklogLimit", func(t *testing.T) {
+		s, stage, ep := setup(t)
+		ob := outboxOf(t, s)
+		drain(t, ob, stage)
+		win := func(i int) state.Contribution {
+			return C("t1", fmt.Sprintf("b%d", i), fmt.Sprintf("k%d", i), base, int64(i))
+		}
+		b := batch(stage, ep, 4, win(0), win(1), win(2), win(3))
+		b.MaxPendingOutbox = 3
+		if _, err := s.Apply(ctx, b); !errors.Is(err, state.ErrOutboxFull) {
+			t.Fatalf("want ErrOutboxFull, got %v", err)
+		}
+		if n, _ := s.InboxCount(ctx, stage); n != 0 {
+			t.Fatalf("rejected batch wrote %d inbox rows", n)
+		}
+		b.Contributions, b.NextOffset = b.Contributions[:3], 3
+		mustApply(t, s, b)
+		b.Contributions, b.NextOffset = []state.Contribution{win(3)}, 4
+		if _, err := s.Apply(ctx, b); !errors.Is(err, state.ErrOutboxFull) {
+			t.Fatalf("full backlog: %v", err)
+		}
+		drain(t, ob, stage) // the relay catches up
+		if r := mustApply(t, s, b); r.Applied != 1 || pending(t, s, stage) != 1 {
+			t.Fatalf("after drain %+v", r)
+		}
+	})
+
+	t.Run("OutboxEndOfInputEmitsFinalSnapshots", func(t *testing.T) {
+		s, stage, ep := setup(t)
+		ob := outboxOf(t, s)
+		mustApply(t, s, batch(stage, ep, 2, C("t1", "f1", "k", base, 0), C("t2", "f2", "k", base, 1)))
+		drain(t, ob, stage)
+		if n, err := s.EndOfInput(ctx, stage); err != nil || n != 2 {
+			t.Fatalf("EndOfInput %d %v", n, err)
+		}
+		if n := pending(t, s, stage); n != 2 {
+			t.Fatalf("pending %d", n)
+		}
+		rows := drain(t, ob, stage)
+		if len(rows) != 2 {
+			t.Fatalf("rows %+v", rows)
+		}
+		for _, r := range rows {
+			if r.Window.Status != window.Final || r.Window.FinalizedBy != state.FinalizedByEndOfInput || r.Window.Revision != r.Window.Count+1 {
+				t.Fatalf("row %+v", r.Window)
+			}
+		}
+	})
+
+	// Revisions come from content: the same revision of a window has the
+	// same snapshot whatever the batch boundaries, so a consumer keeping
+	// the highest revision converges on Windows().
+	t.Run("OutboxRevisionsIndependentOfBatchBoundaries", func(t *testing.T) {
+		spec := window.Spec{Size: 30 * time.Second, Slide: 10 * time.Second, OutOfOrder: 5 * time.Second, Lateness: 10 * time.Second}
+		stream := DisorderedStream(rand.New(rand.NewPCG(3, 5)), 300)
+		type rk struct {
+			k   state.WindowKey
+			rev int64
+		}
+		runs := map[int]map[rk]state.Window{}
+		for _, n := range []int{1, 100} {
+			s, stage, ep := setupSpec(t, spec)
+			ob := outboxOf(t, s)
+			drain(t, ob, stage)
+			snaps := map[rk]state.Window{}
+			latest := map[state.WindowKey]state.Window{}
+			for i := 0; i < len(stream); i += n {
+				chunk := stream[i:min(i+n, len(stream))]
+				mustApply(t, s, bs(stage, spec, ep, chunk[len(chunk)-1].Offset+1, chunk...))
+				for _, r := range drain(t, ob, stage) {
+					k := r.Window.Key
+					k.Stage = ""
+					if _, dup := snaps[rk{k, r.Window.Revision}]; dup {
+						t.Fatalf("batch size %d: revision %d of %+v emitted twice", n, r.Window.Revision, k)
+					}
+					snaps[rk{k, r.Window.Revision}] = r.Window
+					if l, ok := latest[k]; !ok || r.Window.Revision > l.Revision {
+						latest[k] = r.Window
+					}
+				}
+			}
+			for _, tenant := range []string{"t1", "t2"} {
+				ws, _ := s.Windows(ctx, stage, tenant, 0)
+				for _, w := range ws {
+					k := w.Key
+					k.Stage = ""
+					l, ok := latest[k]
+					l.Key.Stage, l.Status = w.Key.Stage, w.Status
+					if !ok || !sameSnapshot(l, w) {
+						t.Fatalf("batch size %d: latest revision %+v != window %+v", n, l, w)
+					}
+				}
+			}
+			runs[n] = snaps
+		}
+		for k, w := range runs[100] {
+			w1, ok := runs[1][k]
+			w1.Key.Stage = w.Key.Stage
+			if !ok || !sameSnapshot(w, w1) {
+				t.Fatalf("revision %d of %+v differs between batch sizes 100 and 1:\n%+v\n%+v", k.rev, k.k, w, w1)
+			}
+		}
+		if len(runs[1]) <= len(runs[100]) {
+			t.Fatalf("batch size 1 emitted %d revisions, 100 emitted %d", len(runs[1]), len(runs[100]))
 		}
 	})
 
@@ -843,7 +1117,7 @@ func Run(t *testing.T, open Open) {
 						}
 						cs = append(cs, C("t1", id, fmt.Sprintf("p%d-k%d", p, n%2), base.Add(time.Duration(n)*time.Second), int64(n), state.Metric{Name: "v", Micro: int64(n)}))
 					}
-					bt := state.Batch{Stage: stage, Partition: ptp, Epoch: ep, Window: lenient, MaxOpenWindows: 100, Contributions: cs, NextOffset: int64((b + 1) * (perPart / batches))}
+					bt := state.Batch{Stage: stage, Partition: ptp, Epoch: ep, Window: lenient, MaxOpenWindows: 100, MaxPendingOutbox: 1_000_000, Contributions: cs, NextOffset: int64((b + 1) * (perPart / batches))}
 					var r state.ApplyResult
 					for attempt := 0; ; attempt++ {
 						r, err = s.Apply(ctx, bt)

@@ -30,7 +30,7 @@ func TestStateCommand(t *testing.T) {
 		t.Fatal(err)
 	}
 	at := time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC)
-	if _, err := s.Apply(ctx, state.Batch{Stage: "agg.v2", Partition: tp, Epoch: ep, Window: spec, MaxOpenWindows: 10, NextOffset: 2,
+	if _, err := s.Apply(ctx, state.Batch{Stage: "agg.v2", Partition: tp, Epoch: ep, Window: spec, MaxOpenWindows: 10, MaxPendingOutbox: 1_000_000, NextOffset: 2,
 		Contributions: []state.Contribution{statetest.C("t1", "e1", "k", at, 0), statetest.C("t1", "e2", "k2", at, 1)}}); err != nil {
 		t.Fatal(err)
 	}
@@ -41,6 +41,9 @@ func TestStateCommand(t *testing.T) {
 			t.Fatalf("%v: exit %d: %s", args, code, errb.String())
 		}
 		return out.String()
+	}
+	if out := cli("outbox"); !strings.Contains(out, "outbox: 2 unpublished rows (0 parked), oldest unpublished ") {
+		t.Fatalf("outbox: %s", out)
 	}
 	if out := cli("watermarks"); !strings.Contains(out, "1 streams, 2 open windows") || !strings.Contains(out, "tenant t1 max_event_time 2026-03-01T00:00:00Z open_windows 2") {
 		t.Fatalf("watermarks: %s", out)
@@ -59,6 +62,9 @@ func TestStateCommand(t *testing.T) {
 		if w.Status != window.Final || w.FinalizedBy != state.FinalizedByEndOfInput {
 			t.Fatalf("after end of input: %+v", w)
 		}
+	}
+	if out := cli("outbox"); !strings.Contains(out, "outbox: 4 unpublished rows") { // plus the two final snapshots
+		t.Fatalf("outbox after end of input: %s", out)
 	}
 	if out := cli("watermarks"); !strings.Contains(out, "0 open windows") || !strings.Contains(out, "end_of_input true") {
 		t.Fatalf("watermarks after: %s", out)

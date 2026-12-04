@@ -16,7 +16,8 @@ Last updated: 2026-12-04. This file is the recovery point for resumed sessions: 
 | 7 | Backpressure, fail-closed retries, DLQ fallback, crash/overload tests | done, pushed | 491cf53 |
 | 8 | PostgreSQL state: inbox, exact windows, progress, fencing, migrations, `serve aggregator` | done, pushed | d6b818b |
 | 9 | Event-time windows: watermarks, late policy, sliding windows | done, pushed | f4c69e3, 63212f8, ae734cb, fe8c551 |
-| 10–18 | see docs/development/IMPLEMENTATION_PLAN.md | planned | — |
+| 10 | Transactional outbox, content-derived revisions, relay to `sf.aggregate.v1` | done, pushed | (this commit) |
+| 11–18 | see docs/development/IMPLEMENTATION_PLAN.md | planned | — |
 
 Each pushed SHA was verified with `git ls-remote origin main` after the push.
 
@@ -60,6 +61,7 @@ could continue; the user may veto it:
 | M8, after the pull (434 MB image) | 30.90 GB (fluctuation of the host dominates the image size) |
 | M8, after the full integration lifecycle (stack and volumes removed) | 29.10 GB (27,750 MiB) |
 | M9, after the full integration lifecycle (stack and volumes removed) | 28.82 GB (27,489 MiB) |
+| M10, after the full integration lifecycle (stack and volumes removed) | 28.37 GB (27,056 MiB) |
 
 ## Validation evidence (milestone 1)
 
@@ -205,6 +207,24 @@ Same compose stack as milestone 8. Rows marked "in-process" use the memory broke
 | race: whole unit suite; state, window, aggregator and e2e ×5; integration packages (state, e2e, app, cmd) in the compose network | pass |
 | review fixes: end of input could leave a non-final window on a partition acquired for the first time mid-command (batches now read the stage row `FOR SHARE`); the default consumer group moved with the stage (`sf-aggregator-v2`) so a new stage does not start from the old stage's offsets | fixed |
 | bugs found while testing: the Kafka crash-replay test registered its stage for the default topic and stalled (`ErrStageMismatch`, fail closed as designed); fixed in the test | fixed |
+
+## Validation evidence (milestone 10)
+
+Same compose stack. Design and failure table: [outbox](docs/architecture/outbox.md).
+
+| Check | Result |
+|-------|--------|
+| store contract, 25 cases on the in-memory fake **and** PostgreSQL. New in M10: one outbox snapshot per changed window (a window updated and finalized in one batch gets only its final snapshot); claims are leases (concurrent owners get disjoint rows, leased rows are not claimed again, release and lease expiry make rows claimable, marking is idempotent and decrements the backlog once, parked rows are never claimed, pruning deletes only published rows); backlog limit (`ErrOutboxFull`, nothing written, processing resumes after the relay drains); end of input writes final snapshots; revisions independent of batch boundaries (one disordered stream at batch sizes 1, 7 and 100 gives identical snapshots, revisions included) | pass on both |
+| relay (`internal/outbox`): every revision published exactly once without failures; crash after publish before mark republishes exactly the unmarked batch (25 records), byte-identical; broker outage loses nothing; three concurrent relays publish every revision exactly once; a permanently refused record is parked, the rest is published; `Run` stops on cancel and prunes | pass |
+| **mutation check**: marking rows published before the broker acknowledgement | fails `TestBrokerOutageLosesNothing` |
+| aggregate records: strict decoding, revision rule and `output_id` validated; `View` keeps the highest revision, counts equal duplicates and stale records, reports divergent duplicates | pass |
+| PostgreSQL: 9 tables after migrations; `TestUpgradeFrom0001` (revision renumbered to 2, backfilled outbox row with partition -1 and sum 3.500000, final snapshot at revision 3 after end of input); CHECK constraint on the revision rule | pass |
+| aggregator: a full outbox stalls the partition (batch not applied, offsets not committed) and resumes after the relay drains | pass |
+| e2e in-process + PostgreSQL: the M9 crash/takeover/rebalance scenario with two relays running throughout; the aggregate topic reduced to the highest revision per window equals the store byte for byte, no extra windows | pass on both stores |
+| Kafka + PostgreSQL: a relay published 50 records to a real topic and died before marking; two relays took over after the lease and published the 837 pending rows; 887 records read back = 504 windows + exactly 50 byte-identical duplicates; latest revisions equal PostgreSQL | pass |
+| services end to end: `serve aggregator`'s relay drained all 9 window revisions of the run; `/status` reports `outbox.published` equal to `stats.outbox_emitted` and `pending` 0; `streamforge state outbox` against PostgreSQL | pass |
+| full integration lifecycle, staticcheck with the integration tag, `scripts/check.sh` (vet, staticcheck, govulncheck, gitleaks tree and history, buf) | pass |
+| race: whole unit suite; outbox, aggregate, state, aggregator and e2e ×5; integration packages (state, e2e, app, cmd) in the compose network | pass |
 
 ## Blockers / notes
 

@@ -178,6 +178,21 @@ type Aggregator struct {
 	MaxOpenWindows int64 `json:"max_open_windows" env:"SF_AGG_MAX_OPEN_WINDOWS"`
 	// MaxFutureSkew dead-letters events later than now + skew.
 	MaxFutureSkew Duration `json:"max_future_skew" env:"SF_AGG_MAX_FUTURE_SKEW"`
+	// MaxPendingOutbox bounds unpublished outbox rows per input partition;
+	// beyond it the partition stalls until the relay catches up.
+	MaxPendingOutbox int64 `json:"max_pending_outbox" env:"SF_AGG_MAX_PENDING_OUTBOX"`
+	Relay            Relay `json:"relay"`
+}
+
+// Relay configures the outbox relay that runs inside the aggregator.
+type Relay struct {
+	Enabled bool `json:"enabled" env:"SF_RELAY_ENABLED"`
+	Batch   int  `json:"batch" env:"SF_RELAY_BATCH"`
+	// Lease must exceed the broker produce timeout (validated: at least twice).
+	Lease      Duration `json:"lease" env:"SF_RELAY_LEASE"`
+	Interval   Duration `json:"interval" env:"SF_RELAY_INTERVAL"`
+	PruneAfter Duration `json:"prune_after" env:"SF_RELAY_PRUNE_AFTER"`
+	PruneEvery Duration `json:"prune_every" env:"SF_RELAY_PRUNE_EVERY"`
 }
 
 // Window returns the configured window definition.
@@ -200,8 +215,10 @@ func DefaultAggregator() Aggregator {
 		// agg.v2: the event-time definition (milestone 9) is a new stage; the
 		// milestone-8 stage agg.v1 had no watermark or lateness.
 		StateStage: "agg.v2", WindowSize: Duration{time.Minute}, WindowSlide: Duration{time.Minute},
-		OutOfOrder: Duration{10 * time.Second}, AllowedLateness: Duration{time.Minute}, MaxOpenWindows: 10_000,
+		OutOfOrder: Duration{10 * time.Second}, AllowedLateness: Duration{time.Minute}, MaxOpenWindows: 10_000, MaxPendingOutbox: 100_000,
 		MaxFutureSkew: Duration{5 * time.Minute},
+		Relay: Relay{Enabled: true, Batch: 500, Lease: Duration{30 * time.Second}, Interval: Duration{200 * time.Millisecond},
+			PruneAfter: Duration{24 * time.Hour}, PruneEvery: Duration{time.Minute}},
 	}
 }
 
@@ -240,6 +257,20 @@ func (c *Aggregator) Validate() error {
 	}
 	if c.MaxFutureSkew.Duration <= 0 || c.MaxFutureSkew.Duration > 24*time.Hour {
 		return errors.New("config: max_future_skew must be in (0,24h]")
+	}
+	if c.MaxPendingOutbox < 1 || c.MaxPendingOutbox > 100_000_000 {
+		return errors.New("config: max_pending_outbox must be in [1,100000000]")
+	}
+	r := c.Relay
+	switch {
+	case r.Batch < 1 || r.Batch > 10_000:
+		return errors.New("config: relay.batch must be in [1,10000]")
+	case r.Lease.Duration < 2*c.Broker.ProduceTimeout.Duration:
+		// A publish still in flight when its lease expires is claimed and
+		// published again by another relay.
+		return errors.New("config: relay.lease must be at least twice broker.produce_timeout")
+	case r.Interval.Duration <= 0 || r.PruneEvery.Duration <= 0 || r.PruneAfter.Duration < 0:
+		return errors.New("config: relay.interval and relay.prune_every must be positive, relay.prune_after not negative")
 	}
 	return nil
 }

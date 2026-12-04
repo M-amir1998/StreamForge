@@ -37,18 +37,23 @@ For each batch of one partition, `Store.Apply` runs a single READ COMMITTED tran
    planned, another partition inserted one of them concurrently; the batch fails with a transient
    error and the retry sees it as stored.
 7. Window deltas are folded into `sf_window_state` with one upsert in key order: count and sum
-   add up, min takes LEAST, max takes GREATEST, revision increments. The update applies only if
+   add up, min takes LEAST, max takes GREATEST, and the revision becomes the new count (see
+   [revisions](outbox.md#revisions-come-from-content)). The update applies only if
    the row belongs to this partition and is not final; otherwise fewer rows come back and the
    batch fails with `ErrOwnership` (whole transaction rolled back).
 8. `sf_watermark` advances (GREATEST of the maximum event time) and counts the windows the batch
    created. Windows of those streams whose end is at most `max_event_time − out_of_order −
-   allowed_lateness` are marked final (`finalized_at`, `finalized_by = 'watermark'`) and leave the
-   open count. If a stream now has more than `max_open_windows` non-final windows, the batch
-   fails with `ErrStateLimit`.
-9. `sf_partition_progress` advances monotonically (`GREATEST`).
-10. COMMIT.
+   allowed_lateness` are marked final (`finalized_at`, `finalized_by = 'watermark'`, revision
+   count + 1) and leave the open count. If a stream now has more than `max_open_windows`
+   non-final windows, the batch fails with `ErrStateLimit`.
+9. Every window the batch changed (updated or finalized) gets one snapshot row in `sf_outbox`
+   (the [transactional outbox](outbox.md)), read back from `sf_window_state` in key order.
+10. `sf_partition_progress` advances monotonically (`GREATEST`) and adds the new outbox rows to
+    the partition's `outbox_pending` counter. Above `max_pending_outbox` the batch fails with
+    `ErrOutboxFull` and the partition stalls until the relay catches up.
+11. COMMIT.
 
-Only after step 10 may the consumer runtime commit the batch's Kafka offsets.
+Only after step 11 may the consumer runtime commit the batch's Kafka offsets.
 
 Why READ COMMITTED is enough:
 
@@ -177,7 +182,7 @@ Why per partition and tenant:
 | Status | Condition | Meaning |
 |--------|-----------|---------|
 | open | watermark < end | more on-time events expected |
-| closed | end ≤ watermark < end + allowed_lateness | on-time result complete; late events still update it (revision increments) |
+| closed | end ≤ watermark < end + allowed_lateness | on-time result complete; late events still update it (new revision) |
 | final | watermark ≥ end + allowed_lateness, or end of input | never changes again; `finalized_at` and `finalized_by` are recorded |
 
 **Late policy.** An event updates every window containing it that is not final. If some of its
@@ -215,7 +220,8 @@ streamforge state end-of-input -config configs/local/aggregator.json -yes      #
 ```
 
 End of input takes every ownership lock of the stage, then sets `sf_stage.end_of_input_at` and
-finalizes all non-final windows (`finalized_by = 'end_of_input'`). Every batch reads the stage
+finalizes all non-final windows (`finalized_by = 'end_of_input'`), writing their final snapshots
+to the outbox in the same transaction. Every batch reads the stage
 row `FOR SHARE`, so a batch in flight, even on a partition acquired for the first time during
 the command, either commits before the flag is set (and its windows are finalized) or sees the
 flag. Afterwards every new event
@@ -266,6 +272,12 @@ Tables:
   - adds `partition`, `window_end`, `finalized_at`, `finalized_by` to `sf_window_state`, plus the
     partial index `sf_window_state_open (stage, partition, tenant_id, window_end) WHERE
     finalized_at IS NULL` used by finalization
+- `0003_outbox.sql`:
+  - `sf_outbox` (one row per window revision, with relay lease and publish state)
+  - adds `outbox_pending` to `sf_partition_progress`
+  - renumbers existing revisions to the content rule (count, or count + 1 once final), adds the
+    CHECK constraint `sf_window_state_revision`, and backfills one outbox row per existing
+    window (see [upgrade](outbox.md#upgrade-from-milestone-9))
 
 Migrations are embedded SQL files named `NNNN_name.sql` and forward-only. The migrator:
 
@@ -337,6 +349,11 @@ Neither has retention or an overflow policy in this milestone:
   (export to the analytics store, milestone 11; retention, milestone 12) is not implemented yet.
   Non-final windows are bounded per stream by `max_open_windows`. Late events are not in the
   inbox, so inbox retention must cover the replay horizon, not the lateness bound.
+
+The outbox is bounded separately: unpublished rows per input partition by `max_pending_outbox`
+(default 100,000; the partition stalls above it), published rows by the relay's pruning
+(`relay.prune_after`, default 24 h). Rows the broker refused permanently are parked and kept for
+an operator.
 
 Until then, the local workloads are bounded by design (synthetic generators with fixed event
 counts). A long-running deployment would grow without bound, so this is a known limitation, not

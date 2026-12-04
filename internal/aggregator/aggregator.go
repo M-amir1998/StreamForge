@@ -33,12 +33,16 @@
 //     future_event_time (it would otherwise advance the watermark and make
 //     every on-time event late).
 //
+// Every changed window is written to the transactional outbox in the same
+// transaction (package outbox publishes it).
+//
 // Infrastructure failures (database or DLQ unavailable, timeouts, ambiguous
 // commits) fail closed: nothing is committed and the batch is retried. So do
-// the two explicit capacity/partitioning failures: an open-window limit
-// (state.ErrStateLimit) and a window owned by another partition
-// (state.ErrOwnership) stall the partition with an error instead of
-// silently dropping or mis-assigning data.
+// the explicit capacity/partitioning failures: an open-window limit
+// (state.ErrStateLimit), a full outbox backlog (state.ErrOutboxFull) and a
+// window owned by another partition (state.ErrOwnership) stall the
+// partition with an error instead of silently dropping or mis-assigning
+// data.
 package aggregator
 
 import (
@@ -83,6 +87,8 @@ type Config struct {
 	MaxOpenWindows int64
 	// MaxFutureSkew rejects events whose time is later than now + skew.
 	MaxFutureSkew time.Duration
+	// MaxPendingOutbox bounds unpublished outbox rows per partition.
+	MaxPendingOutbox int64
 	// Owner identifies this member in the ownership table (diagnostics).
 	Owner string
 }
@@ -104,6 +110,9 @@ func (c Config) Validate() error {
 	if c.MaxFutureSkew <= 0 || c.MaxFutureSkew > 24*time.Hour {
 		return errors.New("aggregator: max_future_skew must be in (0,24h]")
 	}
+	if c.MaxPendingOutbox <= 0 {
+		return errors.New("aggregator: max_pending_outbox must be positive")
+	}
 	if c.Owner == "" {
 		return errors.New("aggregator: owner is required")
 	}
@@ -118,6 +127,8 @@ type Stats struct {
 	// the window was final (partially late events count here too), windows
 	// finalized, future-time rejections, limit and ownership failures.
 	Late, LateWindowDrops, Finalized, FutureEvents, LimitErrors, OwnershipErrors atomic.Int64
+	// Outbox: rows written; batches refused because the backlog was full.
+	Emitted, OutboxFull atomic.Int64
 }
 
 // Aggregator is a consumer.Handler and consumer.Sessions.
@@ -205,6 +216,7 @@ func (a *Aggregator) Handle(ctx context.Context, tp broker.TopicPartition, recs 
 	a.Stats.Duplicates.Add(int64(res.Duplicates))
 	a.Stats.LateWindowDrops.Add(int64(res.LateWindowDrops))
 	a.Stats.Finalized.Add(int64(res.Finalized))
+	a.Stats.Emitted.Add(int64(res.Emitted))
 	byOffset := map[int64]*broker.Record{}
 	for _, r := range recs {
 		byOffset[r.Offset] = r
@@ -263,7 +275,7 @@ func (a *Aggregator) publishWithoutOriginal(ctx context.Context, l *broker.Recor
 
 func (a *Aggregator) apply(ctx context.Context, tp broker.TopicPartition, epoch int64, cs []state.Contribution, next int64) (state.ApplyResult, error) {
 	res, err := a.store.Apply(ctx, state.Batch{Stage: a.cfg.StateStage, Partition: tp, Epoch: epoch, Window: a.cfg.Window,
-		MaxOpenWindows: a.cfg.MaxOpenWindows, Contributions: cs, NextOffset: next})
+		MaxOpenWindows: a.cfg.MaxOpenWindows, MaxPendingOutbox: a.cfg.MaxPendingOutbox, Contributions: cs, NextOffset: next})
 	switch {
 	case errors.Is(err, state.ErrFenced):
 		a.Stats.Fenced.Add(1)
@@ -271,6 +283,9 @@ func (a *Aggregator) apply(ctx context.Context, tp broker.TopicPartition, epoch 
 	case errors.Is(err, state.ErrStateLimit):
 		a.Stats.LimitErrors.Add(1)
 		return res, fmt.Errorf("aggregator: %s: more than %d open windows for a tenant (raise max_open_windows or lower allowed_lateness): %w", tp, a.cfg.MaxOpenWindows, err)
+	case errors.Is(err, state.ErrOutboxFull):
+		a.Stats.OutboxFull.Add(1)
+		return res, fmt.Errorf("aggregator: %s: outbox backlog above %d rows (the relay is behind or down): %w", tp, a.cfg.MaxPendingOutbox, err)
 	case errors.Is(err, state.ErrOwnership):
 		a.Stats.OwnershipErrors.Add(1)
 		return res, fmt.Errorf("aggregator: %s: aggregation key seen on two partitions (was the topic repartitioned?): %w", tp, err)
@@ -306,6 +321,7 @@ func (a *Aggregator) isolate(ctx context.Context, tp broker.TopicPartition, epoc
 		total.Late = append(total.Late, res.Late...)
 		total.LateWindowDrops += res.LateWindowDrops
 		total.Finalized += res.Finalized
+		total.Emitted += res.Emitted
 	}
 	// Record progress for the whole batch (including dead-lettered records).
 	if _, err := a.apply(ctx, tp, epoch, nil, next); err != nil {

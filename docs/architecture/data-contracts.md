@@ -53,8 +53,34 @@ The golden value in `internal/event/event_test.go` was reproduced independently 
 ## Derived identifiers
 
 `DeriveID(namespace, parts...)` = first 128 bits of SHA-256 over length-prefixed parts, formatted as an RFC 9562
-version-8 UUID. Used for normalized events (`sf.normalized`, transform version, tenant, event_id), aggregate
-revisions and outbox records, so retries and replays reproduce identical identifiers.
+version-8 UUID. Used for normalized events (`sf.normalized`, transform version, tenant, event_id), so retries
+and replays reproduce identical identifiers.
+
+Aggregate records use `output_id` = the first 32 hex digits of SHA-256 over the NUL-terminated fields stage,
+tenant, aggregation key, metric, window size in ms, window start in Unix microseconds and revision. The same
+window revision therefore always has the same `output_id`.
+
+## Aggregate records (`sf.aggregate.v1`)
+
+The outbox relay publishes one JSON record per window revision (`internal/aggregate`, format version 1), keyed
+`tenant_id|aggregation_key`:
+
+| Field | Meaning |
+|-------|---------|
+| `aggregate_version` | 1 |
+| `output_id` | identity of this window revision (above) |
+| `stage`, `tenant_id`, `aggregation_key`, `event_type`, `entity`, `metric` | what is aggregated |
+| `window_start`, `window_end`, `window_size_ms` | the window (UTC, RFC 3339) |
+| `revision` | `count` while provisional, `count + 1` once final |
+| `status` | `provisional` or `final` |
+| `finalized_by` | `watermark` or `end_of_input` (final records only) |
+| `count`, `sum`, `min`, `max` | the accumulator; decimals as strings with 6 fractional digits; mean = sum / count |
+| `source_partition` | input partition that owns the window; -1 for windows written before milestone 9 |
+
+Decoding is strict (unknown fields and trailing data are rejected) and validates the revision rule and the
+`output_id`. Consumers keep the highest revision per window and never add revisions together; two records of
+one window revision must be identical (`aggregate.View` reports `ErrDivergent` otherwise). Topic order is not
+meaningful: a lower revision can arrive after a higher one. See [outbox](outbox.md).
 
 ## Event types (schema registry)
 

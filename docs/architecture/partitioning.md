@@ -6,7 +6,7 @@
 |-------|-----|-------------------------|
 | `sf.raw.v1` | `partition_key` (default `tenant/source_id`) | events of one (tenant, partition key) |
 | `sf.normalized.v1` | `tenant|event_type|entity` (aggregation key) | events of one aggregation group |
-| `sf.aggregate.v1` | `tenant|window key` | revisions of one window |
+| `sf.aggregate.v1` | `tenant|aggregation_key` | all revisions of one window (and of the group's other windows) |
 | `sf.dlq.v1` | `tenant/event_id` | — |
 | `sf.quarantine.v1` | `quarantine/topic/partition/offset` | — |
 

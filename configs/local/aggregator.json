@@ -36,5 +36,14 @@
   "out_of_order": "10s",
   "allowed_lateness": "1m",
   "max_open_windows": 10000,
-  "max_future_skew": "5m"
+  "max_future_skew": "5m",
+  "max_pending_outbox": 100000,
+  "relay": {
+    "enabled": true,
+    "batch": 500,
+    "lease": "30s",
+    "interval": "200ms",
+    "prune_after": "24h",
+    "prune_every": "1m"
+  }
 }
