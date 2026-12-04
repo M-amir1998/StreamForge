@@ -27,6 +27,9 @@ It is not a Kafka clone and not a Flink replacement.
 | Jenkins pipeline definition (no GitHub Actions) | defined, not yet run on a Jenkins server |
 | Versioned event contracts: strict JSON, canonical payloads, semantic hash, derived IDs, 4 synthetic schemas, protobuf envelope ([data contracts](docs/architecture/data-contracts.md)) | implemented, unit + fuzz tested |
 
+| Deterministic in-memory Kafka-semantics broker (synthetic, for tests) and pure processing pipeline with explicit dispositions | implemented, unit + race tested |
+| `streamforge demo native` — in-process ingest → process → normalized/DLQ/quarantine with exact reconciliation | implemented |
+
 Everything else in the [implementation plan](docs/development/IMPLEMENTATION_PLAN.md) is planned.
 
 ## Quickstart (native, no Docker)
@@ -39,6 +42,7 @@ go build ./...
 go test ./...
 go run ./cmd/streamforge doctor
 go run ./cmd/streamforge storage status
+go run ./cmd/streamforge demo native   # synthetic in-process run, no services
 ```
 
 Full local gate: `scripts/check.sh` (bash) or `powershell -File scripts/check.ps1`.

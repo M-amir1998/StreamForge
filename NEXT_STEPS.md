@@ -1,6 +1,7 @@
 # Next steps
 
-1. Milestone 3: in-memory broker with partitions/offsets/fault injection; pipeline stages with dispositions.
+1. Milestone 4: REST + gRPC ingress (bounded bodies, batch, timeouts), token auth with scopes, tenant mapping,
+   per-tenant and global rate limiting, OpenAPI spec, sample clients.
 
 Resume commands:
 

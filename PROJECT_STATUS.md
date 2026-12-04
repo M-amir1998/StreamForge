@@ -9,7 +9,8 @@ Last updated: 2026-12-04. This file is the recovery point for resumed sessions: 
 |---|-----------|-------|--------|
 | 1 | Foundation | done | see git log (`chore: bootstrap StreamForge Go workspace`) |
 | 2 | Event contracts | done | `feat(event): define versioned event contracts and validation` |
-| 3–18 | see docs/development/IMPLEMENTATION_PLAN.md | planned | — |
+| 3 | Native pipeline + deterministic broker | done | `feat(pipeline): add deterministic event processing core` |
+| 4–18 | see docs/development/IMPLEMENTATION_PLAN.md | planned | — |
 
 ## Environment actually used
 
@@ -45,6 +46,16 @@ free-disk reserve 30 GiB. Docker images are outside these areas and are tracked 
 | fuzz smoke `FuzzDecodeEnvelope`, `FuzzCanonicalize` (20 s each) | pass after fix |
 | bug found by fuzzing: duplicate / case-variant JSON keys accepted, payload bytes altered by HTML escaping | fixed, regression fixture committed |
 | `buf lint` + generated code consistency (`scripts/test/proto-check.sh`) | pass |
+
+## Validation evidence (milestone 3)
+
+| Check | Result |
+|-------|--------|
+| memory broker: Kafka murmur2 vectors, cooperative rebalance, commit fencing, retention, pause, fault injection | pass |
+| pipeline: dispositions, deterministic IDs, config-versioned lineage, filters/enrich/redact/route, order-independence property | pass |
+| processor: effects acknowledged before commit; ambiguous DLQ ack stops the safe prefix | pass |
+| `streamforge demo native` reconciliation test (counts match exactly) | pass |
+| race tests (`scripts/test/race.sh ./internal/...`) | pass |
 
 ## Blockers / notes
 

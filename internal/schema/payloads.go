@@ -212,3 +212,17 @@ func (p InfraHealthV1) Metrics() []Metric {
 	}
 	return []Metric{{Name: "cpu_pct", Value: p.CPUPct}, {Name: "mem_pct", Value: p.MemPct}, {Name: "unhealthy", Value: unhealthy}}
 }
+
+// Normalizer is implemented by payloads that have a canonical unit or
+// representation different from what producers may send.
+type Normalizer interface {
+	Normalize() Payload
+}
+
+// Normalize converts the reading to Celsius, rounded to 1e-6 so the result is
+// deterministic and free of conversion noise (e.g. 71.6°F → 22 °C exactly).
+func (p TemperatureV1) Normalize() Payload {
+	p.Value = math.Round(p.Celsius()*1e6) / 1e6
+	p.Unit = "C"
+	return p
+}

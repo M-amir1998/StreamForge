@@ -34,6 +34,7 @@ func commands() map[string]command {
 		"doctor":  {"run read-only environment checks", runDoctor},
 		"storage": {"storage status | clean [--dry-run|--yes]", runStorage},
 		"schema":  {"schema list | validate [-tenant t] file.json...", runSchema},
+		"demo":    {"demo native [-events n -seed s ...] (in-process pipeline demo)", runDemo},
 	}
 }
 

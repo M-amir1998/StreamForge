@@ -10,4 +10,7 @@ All notable changes are recorded here. The project has not made a release yet.
 - Event contracts: envelope, strict JSON decoding (duplicate/case-variant keys rejected), schema registry with
   four synthetic types, canonical payloads, semantic hash v1, deterministic derived IDs, protobuf API,
   `streamforge schema list|validate`.
+- Deterministic in-memory broker (Kafka partitioner, cooperative rebalance, fencing, fault injection),
+  pipeline stages with ACCEPTED/FILTERED/REJECTED/RETRYABLE_ERROR/TERMINAL_ERROR dispositions, processor with
+  DLQ/quarantine before commit, synthetic workload generator, `streamforge demo native`.
 - Local quality gate scripts, containerized race tests, fuzz smoke runner, Jenkinsfile.
