@@ -18,7 +18,7 @@ Last updated: 2026-12-05. This file is the recovery point for resumed sessions: 
 | 9 | Event-time windows: watermarks, late policy, sliding windows | done, pushed | f4c69e3, 63212f8, ae734cb, fe8c551 |
 | 10 | Transactional outbox, content-derived revisions, relay to `sf.aggregate.v1` | done, pushed | c130345, 234eb75 |
 | 11 | Analytics projection (PostgreSQL backend; ClickHouse blocked by disk), sink, reconciliation | done, pushed | 8f46aea, 24092f1 |
-| 12 | Query API (projection and state backends), DLQ list/replay with audit, event accounting, projection pruning | done (commit pending) | — |
+| 12 | Query API (projection and state backends), DLQ list/replay with audit, event accounting, projection pruning | done, pushed | 63ff295 |
 | 13–18 | see docs/development/IMPLEMENTATION_PLAN.md | planned | — |
 
 Each pushed SHA was verified with `git ls-remote origin main` after the push.
