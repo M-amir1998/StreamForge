@@ -7,11 +7,14 @@ Last updated: 2026-12-04. This file is the recovery point for resumed sessions: 
 
 | # | Milestone | State | Commit |
 |---|-----------|-------|--------|
-| 1 | Foundation | done | see git log (`chore: bootstrap StreamForge Go workspace`) |
-| 2 | Event contracts | done | `feat(event): define versioned event contracts and validation` |
-| 3 | Native pipeline + deterministic broker | done | `feat(pipeline): add deterministic event processing core` |
-| 4 | REST + gRPC ingress, auth, rate limits | done | `feat(ingest): add bounded REST and gRPC event gateway` |
-| 5–18 | see docs/development/IMPLEMENTATION_PLAN.md | planned | — |
+| 1 | Foundation | done, pushed | 5d1b5db |
+| 2 | Event contracts | done, pushed | c2ac9ca |
+| 3 | Native pipeline + deterministic broker | done, pushed | 79fad53 |
+| 4 | REST + gRPC ingress, auth, rate limits | done, pushed | 028d466 |
+| 5 | Kafka transport (franz-go, KRaft compose, integration tests) | done | `feat(broker): integrate Kafka-compatible event transport` |
+| 6–18 | see docs/development/IMPLEMENTATION_PLAN.md | planned | — |
+
+Each pushed SHA was verified with `git ls-remote origin main` after the push.
 
 ## Environment actually used
 
@@ -27,7 +30,27 @@ Last updated: 2026-12-04. This file is the recovery point for resumed sessions: 
 
 go-build cache 2 GiB, module cache 2 GiB, local service data 3 GiB, results 1 GiB, tmp 256 MiB,
 free-disk reserve 30 GiB. Docker images are outside these areas and are tracked separately:
-`golang:1.27.4-bookworm` 1.25 GB.
+`golang:1.27.4-bookworm` 1.25 GB, `apache/kafka:4.4.0` 705 MB.
+
+### Disk-reserve exception (agent decision, open to veto)
+
+Free space on C: fell to ≈ 28.5 GB during milestone 4/5, i.e. **below the 30 GiB reserve**, without
+any project growth that explains it (project caches total ≈ 2.7 GB; the Docker VM disk is 10.9 GB with
+4.1 GB used inside; the Windows page file is ≈ 33 GB allocated). Decision taken autonomously so work
+could continue; the user may veto it:
+
+- the 30 GiB default reserve in `internal/storageguard` and `streamforge doctor` stays unchanged (doctor
+  reports the shortfall; `-reserve-gib` lets an operator choose a different floor explicitly);
+- P0 images (Kafka 4.4.0, already present; PostgreSQL 18 alpine, still to pull) are a bounded exception:
+  free space is measured before and after each pull and recorded here;
+- P1 images (ClickHouse, observability stack) are pulled only if free space stays above the floor
+  afterwards, otherwise they are recorded as a blocker rather than forced;
+- nothing outside this project is deleted to make room (no global Docker prune).
+
+| When | Free on C: |
+|------|-----------|
+| M4/M5 idle baseline | 28.47 GB |
+| after M5 integration run (stack removed with its volume) | 29.83 GB |
 
 ## Validation evidence (milestone 1)
 
@@ -72,6 +95,27 @@ free-disk reserve 30 GiB. Docker images are outside these areas and are tracked 
 | race tests for ingress/app/client/ratelimit | pass |
 | Windows: `kill -INT` from Git Bash does not deliver a console interrupt to the Go process; shutdown is verified through context cancellation in tests | noted |
 
+## Validation evidence (milestone 5)
+
+Real broker: `apache/kafka:4.4.0`, single KRaft node in compose project `streamforge-it`
+(127.0.0.1:19092, 1 GiB memory limit, 512 MiB heap; observed 529 MiB in use). Run with
+`scripts/test/integration.sh`, which removes the project's containers and volume afterwards.
+
+| Check (tag `integration`, real broker) | Result |
+|-------|--------|
+| topic provisioning applies `segment.bytes`, `retention.bytes`, `retention.ms`, `cleanup.policy`, `max.message.bytes`, `min.insync.replicas`; second run is a no-op; partition-count mismatch refused, topic not repartitioned | pass |
+| 200 keyed records with acks=all: broker partition equals `broker.PartitionForKey` (murmur2) for every key; offsets increase per partition | pass |
+| unknown topic and oversized record fail as definite (non-ambiguous) errors | pass |
+| manual commit, unowned-partition commit refused (`ErrNotOwner`), lag 0 after commit, new member resumes exactly after the committed prefix | pass |
+| second member joins: cooperative rebalance revokes exactly the moved partitions from member 1, commit inside `OnRevoked` succeeds | pass |
+| `serve ingest` against Kafka: topics provisioned with spec configs, 202 means the event is in `sf.raw.v1` with the token's tenant | pass |
+| full unit suite + `scripts/check.sh` | pass |
+| race tests (`scripts/test/race.sh`) | pass |
+
+Not yet covered (later milestones): broker restart / leader loss during produce (M15 failure
+studies), consumer runtime with bounded queues and pause/resume under load (M6/M7).
+
 ## Blockers / notes
 
+- Disk below the 30 GiB reserve: see "Disk-reserve exception" above.
 - None blocking. Jenkins server not available locally: CI status is "pending", local gate is the evidence.

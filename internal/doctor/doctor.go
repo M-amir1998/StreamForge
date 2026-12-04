@@ -33,8 +33,9 @@ type Result struct {
 
 // Options configure Run.
 type Options struct {
-	Root  string
-	Ports []int // local ports the integration profile expects to bind
+	Root         string
+	ReserveBytes int64 // free-disk reserve; default storageguard.DefaultReserveBytes
+	Ports        []int // local ports the integration profile expects to bind
 }
 
 // Run executes all checks with bounded timeouts.
@@ -42,7 +43,10 @@ func Run(ctx context.Context, opt Options) []Result {
 	var out []Result
 	out = append(out, Result{Name: "go-runtime", Severity: OK,
 		Detail: fmt.Sprintf("%s %s/%s GOMAXPROCS=%d NumCPU=%d", runtime.Version(), runtime.GOOS, runtime.GOARCH, runtime.GOMAXPROCS(0), runtime.NumCPU())})
-	out = append(out, storage(opt.Root))
+	if opt.ReserveBytes <= 0 {
+		opt.ReserveBytes = storageguard.DefaultReserveBytes
+	}
+	out = append(out, storage(opt.Root, opt.ReserveBytes))
 	out = append(out, command(ctx, "docker-engine", Warn, "docker", "info", "--format", "{{.ServerVersion}} mem={{.MemTotal}} cpus={{.NCPU}}"))
 	out = append(out, command(ctx, "docker-compose", Warn, "docker", "compose", "version", "--short"))
 	out = append(out, command(ctx, "git", Warn, "git", "--version"))
@@ -52,8 +56,8 @@ func Run(ctx context.Context, opt Options) []Result {
 	return out
 }
 
-func storage(root string) Result {
-	g, err := storageguard.New(root, storageguard.DefaultAreas(), storageguard.DefaultReserveBytes)
+func storage(root string, reserve int64) Result {
+	g, err := storageguard.New(root, storageguard.DefaultAreas(), reserve)
 	if err != nil {
 		return Result{Name: "disk", Severity: Fail, Detail: err.Error()}
 	}

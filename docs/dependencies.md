@@ -16,6 +16,20 @@ moved up when adopted (and verified) in their milestone.
 | Module | Version | License | Purpose |
 |--------|---------|---------|---------|
 | golang.org/x/sys | v0.50.0 | BSD-3-Clause | free-disk queries for the storage guard |
+| golang.org/x/sync | v0.25.0 | BSD-3-Clause | errgroup for service lifecycles |
+| google.golang.org/grpc | v1.85.0 | Apache-2.0 | gRPC ingestion API |
+| google.golang.org/protobuf | v1.36.12 | BSD-3-Clause | protobuf wire contracts |
+| github.com/twmb/franz-go (kgo, kerr) | v1.22.4 | BSD-3-Clause | Kafka producer / consumer-group client |
+| github.com/twmb/franz-go/pkg/kadm | v1.20.1 | BSD-3-Clause | topic provisioning, offsets, lag |
+| github.com/twmb/franz-go/pkg/kmsg | v1.15.3 | BSD-3-Clause | commit response inspection |
+| golang.org/x/net (indirect) | v0.62.0 | BSD-3-Clause | raised from the gRPC default to clear govulncheck findings |
+
+## Container images in use
+
+| Image | Tag | Size on disk | License |
+|-------|-----|--------------|---------|
+| apache/kafka (KRaft) | 4.4.0 | 705 MB | Apache-2.0 |
+| golang (race tests only) | 1.27.4-bookworm | 1.25 GB | BSD-3-Clause + Debian |
 
 ## Tools (separate `tools/go.mod`, invoked with `go tool -modfile=tools/go.mod`)
 
@@ -24,6 +38,9 @@ moved up when adopted (and verified) in their milestone.
 | honnef.co/go/tools/cmd/staticcheck | v0.8.2 | MIT |
 | golang.org/x/vuln/cmd/govulncheck | v1.10.0 | BSD-3-Clause |
 | github.com/zricethezav/gitleaks/v8 | v8.30.1 | MIT |
+| github.com/bufbuild/buf/cmd/buf | v1.74.0 | Apache-2.0 |
+| google.golang.org/protobuf/cmd/protoc-gen-go | v1.36.12 | BSD-3-Clause |
+| google.golang.org/grpc/cmd/protoc-gen-go-grpc | v1.6.2 | Apache-2.0 |
 
 staticcheck plus `go vet` is the "narrowly scoped equivalent" of golangci-lint chosen to keep the
 tool dependency footprint small.
@@ -32,15 +49,10 @@ tool dependency footprint small.
 
 | Module / image | Version | License |
 |----------------|---------|---------|
-| github.com/twmb/franz-go (+ pkg/kadm) | v1.22.4 / v1.20.1 | BSD-3-Clause |
 | github.com/jackc/pgx/v5 | v5.13.0 | MIT |
 | github.com/ClickHouse/clickhouse-go/v2 | v2.52.0 | Apache-2.0 |
 | github.com/prometheus/client_golang | v1.25.0 | Apache-2.0 |
-| google.golang.org/grpc | v1.85.0 | Apache-2.0 |
-| google.golang.org/protobuf | v1.36.12 | BSD-3-Clause |
 | go.opentelemetry.io/otel (+sdk) | v1.48.0 | Apache-2.0 |
-| golang.org/x/sync | v0.25.0 | BSD-3-Clause |
-| apache/kafka (KRaft) image | 4.4.0 | Apache-2.0 |
 | postgres image | 18.x alpine | PostgreSQL License |
 | clickhouse/clickhouse-server image | 26.8 (LTS) alpine | Apache-2.0 |
 
@@ -49,3 +61,8 @@ tool dependency footprint small.
 Apache Kafka 4.x (KRaft, no ZooKeeper) is the single mandatory integration target: Apache-2.0
 licensed, reference implementation of the protocol, transactions and KIP-848 consumer groups.
 Redpanda is not tested and therefore not claimed compatible.
+
+Consumer groups use the classic protocol with the cooperative-sticky balancer. franz-go v1.22
+offers KIP-848 server-side assignment (`ServerSideBalancer`), but only with range/sticky
+balancers and with a documented STALE_MEMBER_EPOCH commit hazard before Kafka 4.3; the classic
+protocol is the conservative choice here and is what the integration tests exercise.

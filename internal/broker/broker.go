@@ -86,10 +86,13 @@ func (a Assignment) TopicPartitions() []TopicPartition {
 	return out
 }
 
-// GroupListener receives partition ownership changes. Callbacks run on the
-// goroutine that calls Poll, before Poll returns records from the new
-// assignment, so a listener can stop workers and commit synchronously in
-// OnRevoked while the member still owns the partitions.
+// GroupListener receives partition ownership changes. In the memory broker
+// callbacks run on the goroutine that calls Poll; in the Kafka adapter they run
+// on the client's group-management goroutine and may run concurrently with
+// Poll. Both guarantee that once OnRevoked returns, later Polls return no
+// records of the revoked partitions, and that commits made inside OnRevoked
+// are valid. Callers must therefore drop already-polled work for revoked
+// partitions themselves.
 type GroupListener interface {
 	// OnAssigned is called when partitions are newly owned.
 	OnAssigned(ctx context.Context, a Assignment)

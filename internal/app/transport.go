@@ -5,8 +5,10 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"time"
 
 	"github.com/M-amir1998/StreamForge/internal/broker"
+	"github.com/M-amir1998/StreamForge/internal/broker/kafka"
 	"github.com/M-amir1998/StreamForge/internal/broker/memory"
 	"github.com/M-amir1998/StreamForge/internal/config"
 	"github.com/M-amir1998/StreamForge/internal/topics"
@@ -72,7 +74,44 @@ func MetricsHandler() http.Handler { return metricsHandler }
 
 var metricsHandler http.Handler
 
-// openKafka is replaced when the Kafka adapter is linked in.
-var openKafka = func(context.Context, config.Broker, *slog.Logger) (*Transport, error) {
-	return nil, fmt.Errorf("app: kafka transport not available in this build")
+func kafkaConfig(cfg config.Broker, log *slog.Logger) kafka.Config {
+	return kafka.Config{
+		Brokers: cfg.Brokers, ClientID: cfg.ClientID,
+		ProduceTimeout: cfg.ProduceTimeout.Duration, MaxBufferedRecords: cfg.MaxBufferedRecords,
+		Logger: log,
+	}
+}
+
+// openKafka connects the franz-go producer and admin clients. Consumers are
+// created per group on demand.
+func openKafka(ctx context.Context, cfg config.Broker, log *slog.Logger) (*Transport, error) {
+	kc := kafkaConfig(cfg, log)
+	adm, err := kafka.NewAdmin(kc)
+	if err != nil {
+		return nil, err
+	}
+	prod, err := kafka.NewProducer(kc)
+	if err != nil {
+		adm.Close()
+		return nil, err
+	}
+	pctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	if err := adm.Ping(pctx); err != nil {
+		// Not fatal: readiness reports the broker as unavailable until it answers.
+		log.Warn("kafka not reachable at startup", "err", err)
+	}
+	return &Transport{
+		Producer: prod,
+		NewConsumer: func(group string, names []string, l broker.GroupListener) (broker.GroupConsumer, error) {
+			return kafka.NewConsumer(kc, group, names, l)
+		},
+		Admin:  adm,
+		ensure: adm.EnsureTopics,
+		ping:   adm.Ping,
+		close: func() {
+			prod.Close()
+			adm.Close()
+		},
+	}, nil
 }

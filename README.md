@@ -30,8 +30,9 @@ It is not a Kafka clone and not a Flink replacement.
 | Deterministic in-memory Kafka-semantics broker (synthetic, for tests) and pure processing pipeline with explicit dispositions | implemented, unit + race tested |
 | `streamforge demo native` — in-process ingest → process → normalized/DLQ/quarantine with exact reconciliation | implemented |
 
-| Ingestion gateway: REST + gRPC, bearer-token auth with scopes, tenant from principal, per-tenant/global rate limits, bounded bodies/batches/in-flight work, explicit accepted/rejected/unknown outcomes ([ingestion](docs/architecture/ingestion.md), [OpenAPI](api/openapi/streamforge.v1.yaml)) | implemented; real-broker integration pending (milestone 5) |
+| Ingestion gateway: REST + gRPC, bearer-token auth with scopes, tenant from principal, per-tenant/global rate limits, bounded bodies/batches/in-flight work, explicit accepted/rejected/unknown outcomes ([ingestion](docs/architecture/ingestion.md), [OpenAPI](api/openapi/streamforge.v1.yaml)) | implemented, integration tested against Kafka 4.4 |
 | Sample producer clients (`streamforge send`): retry with jitter, stable IDs | implemented |
+| Kafka transport (franz-go): acks=all idempotent producer, murmur2 key placement verified against the real broker, cooperative consumer groups with manual commits, topic provisioning with bounded retention ([local stack](docs/development/local-stack.md)) | implemented, integration tested against Kafka 4.4 KRaft |
 
 Everything else in the [implementation plan](docs/development/IMPLEMENTATION_PLAN.md) is planned.
 
@@ -50,6 +51,18 @@ go run ./cmd/streamforge demo native   # synthetic in-process run, no services
 
 Full local gate: `scripts/check.sh` (bash) or `powershell -File scripts/check.ps1`.
 Race detector: `scripts/test/race.sh` (runs inside `golang:1.27.4-bookworm`; cgo is required).
+
+## Local stack (Docker)
+
+```bash
+docker compose --profile core up -d          # Kafka 4.4 KRaft on 127.0.0.1:9092 (1 GiB limit)
+streamforge auth gen-token -tenant tenant-a -scopes ingest   # follow the printed instructions
+SF_TOKENS_FILE=tmp/tokens.json go run ./cmd/streamforge serve ingest
+scripts/test/integration.sh                  # isolated stack on :19092, tests, then removed
+docker compose --profile core down -v        # deletes only this project's volumes
+```
+
+See [docs/development/local-stack.md](docs/development/local-stack.md) for limits and disk bounds.
 
 ## License
 

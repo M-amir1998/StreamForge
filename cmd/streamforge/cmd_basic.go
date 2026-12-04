@@ -29,10 +29,11 @@ func runDoctor(ctx context.Context, args []string, stdout, stderr io.Writer) err
 	fs := newFlags("doctor", stderr)
 	root := fs.String("root", ".", "project root")
 	asJSON := fs.Bool("json", false, "print JSON")
+	reserve := fs.Int64("reserve-gib", storageguard.DefaultReserveBytes>>30, "free-disk reserve in GiB (an explicit, recorded override of the default)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	res := doctor.Run(ctx, doctor.Options{Root: *root, Ports: []int{8080, 8081, 8090, 9090, 9092, 5432}})
+	res := doctor.Run(ctx, doctor.Options{Root: *root, ReserveBytes: *reserve << 30, Ports: []int{8080, 8090, 9181, 9092, 5432}})
 	failed := false
 	if *asJSON {
 		if err := json.NewEncoder(stdout).Encode(res); err != nil {

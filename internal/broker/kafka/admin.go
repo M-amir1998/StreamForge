@@ -1,0 +1,171 @@
+package kafka
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strconv"
+
+	"github.com/twmb/franz-go/pkg/kadm"
+	"github.com/twmb/franz-go/pkg/kerr"
+	"github.com/twmb/franz-go/pkg/kgo"
+
+	"github.com/M-amir1998/StreamForge/internal/broker"
+	"github.com/M-amir1998/StreamForge/internal/topics"
+)
+
+// Admin provisions topics and reports lag.
+type Admin struct {
+	adm *kadm.Client
+}
+
+// NewAdmin connects an admin client.
+func NewAdmin(cfg Config) (*Admin, error) {
+	if len(cfg.Brokers) == 0 {
+		return nil, errors.New("kafka: no brokers configured")
+	}
+	cl, err := kgo.NewClient(cfg.common()...)
+	if err != nil {
+		return nil, fmt.Errorf("kafka: admin: %w", err)
+	}
+	return &Admin{adm: kadm.NewClient(cl)}, nil
+}
+
+// Close releases the client.
+func (a *Admin) Close() { a.adm.Close() }
+
+// Ping lists brokers to check reachability.
+func (a *Admin) Ping(ctx context.Context) error {
+	_, err := a.adm.ListBrokers(ctx)
+	return err
+}
+
+// TopicConfigs returns the configuration a spec asks the broker to apply.
+func TopicConfigs(s topics.Spec) map[string]*string {
+	str := func(v string) *string { return &v }
+	return map[string]*string{
+		"retention.ms":        str(strconv.FormatInt(s.RetentionMS, 10)),
+		"retention.bytes":     str(strconv.FormatInt(s.RetentionBytes, 10)),
+		"segment.bytes":       str(strconv.FormatInt(int64(s.SegmentBytes), 10)),
+		"cleanup.policy":      str(s.CleanupPolicy),
+		"max.message.bytes":   str(strconv.FormatInt(int64(s.MaxMessageBytes), 10)),
+		"min.insync.replicas": str(strconv.FormatInt(int64(s.MinInSyncReplicas), 10)),
+	}
+}
+
+// ErrPartitionMismatch is returned when an existing topic has a different
+// partition count than its spec. Provisioning never repartitions: changing
+// the partition count changes key placement and breaks per-key ordering and
+// window ownership, so it requires an explicit migration.
+var ErrPartitionMismatch = errors.New("kafka: existing topic partition count differs from spec")
+
+// EnsureTopics creates missing topics with their configs. Existing topics are
+// left untouched apart from a partition-count check.
+func (a *Admin) EnsureTopics(ctx context.Context, specs []topics.Spec) error {
+	for _, s := range specs {
+		if err := s.Validate(); err != nil {
+			return err
+		}
+		resp, err := a.adm.CreateTopics(ctx, s.Partitions, s.ReplicationFactor, TopicConfigs(s), s.Name)
+		if err != nil {
+			return fmt.Errorf("kafka: create topic %s: %w", s.Name, err)
+		}
+		r := resp[s.Name]
+		switch {
+		case r.Err == nil:
+			continue
+		case errors.Is(r.Err, kerr.TopicAlreadyExists):
+			td, err := a.adm.ListTopics(ctx, s.Name)
+			if err != nil {
+				return fmt.Errorf("kafka: describe topic %s: %w", s.Name, err)
+			}
+			d, ok := td[s.Name]
+			if !ok || d.Err != nil {
+				return fmt.Errorf("kafka: describe topic %s: %v", s.Name, d.Err)
+			}
+			if n := int32(len(d.Partitions)); n != s.Partitions { //nolint:gosec // bounded by broker
+				return fmt.Errorf("%w: %s has %d, spec %d", ErrPartitionMismatch, s.Name, n, s.Partitions)
+			}
+		default:
+			return fmt.Errorf("kafka: create topic %s: %w (%s)", s.Name, r.Err, r.ErrMessage)
+		}
+	}
+	return nil
+}
+
+// DescribeConfigs returns the explicitly-set (non-default) config values of a topic.
+func (a *Admin) DescribeConfigs(ctx context.Context, topic string) (map[string]string, error) {
+	rc, err := a.adm.DescribeTopicConfigs(ctx, topic)
+	if err != nil {
+		return nil, err
+	}
+	c, err := rc.On(topic, nil)
+	if err != nil {
+		return nil, err
+	}
+	if c.Err != nil {
+		return nil, c.Err
+	}
+	out := map[string]string{}
+	for _, kv := range c.Configs {
+		if kv.Value != nil {
+			out[kv.Key] = *kv.Value
+		}
+	}
+	return out, nil
+}
+
+// Partitions returns the partition count of a topic.
+func (a *Admin) Partitions(ctx context.Context, topic string) (int32, error) {
+	td, err := a.adm.ListTopics(ctx, topic)
+	if err != nil {
+		return 0, err
+	}
+	d, ok := td[topic]
+	if !ok || errors.Is(d.Err, kerr.UnknownTopicOrPartition) {
+		return 0, broker.ErrUnknownTopic
+	}
+	if d.Err != nil {
+		return 0, d.Err
+	}
+	return int32(len(d.Partitions)), nil //nolint:gosec // bounded by broker
+}
+
+// Lag reports end and committed offsets for every partition of topic.
+func (a *Admin) Lag(ctx context.Context, group, topic string) (map[int32]broker.PartitionLag, error) {
+	ends, err := a.adm.ListEndOffsets(ctx, topic)
+	if err != nil {
+		return nil, err
+	}
+	if err := ends.Error(); err != nil {
+		if errors.Is(err, kerr.UnknownTopicOrPartition) {
+			return nil, broker.ErrUnknownTopic
+		}
+		return nil, err
+	}
+	starts, err := a.adm.ListStartOffsets(ctx, topic)
+	if err != nil {
+		return nil, err
+	}
+	committed, err := a.adm.FetchOffsets(ctx, group)
+	if err != nil && !errors.Is(err, kerr.GroupIDNotFound) {
+		return nil, err
+	}
+	out := map[int32]broker.PartitionLag{}
+	for p, e := range ends[topic] {
+		pl := broker.PartitionLag{End: e.Offset, Committed: -1, Lag: -1}
+		from := int64(0)
+		if s, ok := starts.Lookup(topic, p); ok && s.Err == nil {
+			from = s.Offset
+		}
+		if c, ok := committed.Lookup(topic, p); ok && c.Err == nil && c.At >= 0 {
+			pl.Committed = c.At
+			from = max(from, c.At)
+		}
+		if e.Err == nil && e.Offset >= 0 {
+			pl.Lag = max(0, e.Offset-from)
+		}
+		out[p] = pl
+	}
+	return out, nil
+}

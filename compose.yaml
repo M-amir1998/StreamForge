@@ -1,0 +1,64 @@
+# StreamForge local stack. Development only: single broker, RF=1, no TLS/SASL.
+# Every port binds to 127.0.0.1. Resource and disk limits are deliberate; see
+# docs/development/local-stack.md.
+#
+#   docker compose --profile core up -d      # Kafka only
+#   docker compose --profile core down       # keep volumes
+#   docker compose --profile core down -v    # also delete this project's volumes
+name: ${SF_COMPOSE_PROJECT:-streamforge}
+
+x-logging: &logging
+  driver: json-file
+  options: { max-size: "10m", max-file: "2" }
+
+services:
+  kafka:
+    profiles: ["core"]
+    image: apache/kafka:4.4.0
+    hostname: kafka
+    restart: "no"
+    mem_limit: 1g
+    cpus: 2.0
+    logging: *logging
+    ports:
+      - "127.0.0.1:${SF_KAFKA_HOST_PORT:-9092}:9092"
+    environment:
+      CLUSTER_ID: "c2YtbG9jYWwtY2x1c3Rlcg"
+      KAFKA_NODE_ID: "1"
+      KAFKA_PROCESS_ROLES: "broker,controller"
+      KAFKA_LISTENERS: "PLAINTEXT://:9092,INTERNAL://:19093,CONTROLLER://:9093"
+      # Host clients use 127.0.0.1:<host port>; containers on the compose
+      # network use kafka:19093.
+      KAFKA_ADVERTISED_LISTENERS: "PLAINTEXT://127.0.0.1:${SF_KAFKA_HOST_PORT:-9092},INTERNAL://kafka:19093"
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: "PLAINTEXT:PLAINTEXT,INTERNAL:PLAINTEXT,CONTROLLER:PLAINTEXT"
+      KAFKA_INTER_BROKER_LISTENER_NAME: "INTERNAL"
+      KAFKA_CONTROLLER_LISTENER_NAMES: "CONTROLLER"
+      KAFKA_CONTROLLER_QUORUM_VOTERS: "1@kafka:9093"
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: "1"
+      KAFKA_OFFSETS_TOPIC_NUM_PARTITIONS: "4"
+      KAFKA_OFFSETS_TOPIC_SEGMENT_BYTES: "8388608"
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: "1"
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: "1"
+      KAFKA_TRANSACTION_STATE_LOG_NUM_PARTITIONS: "4"
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: "0"
+      KAFKA_NUM_PARTITIONS: "1"
+      # Broker-wide bounds for any topic without overrides (e.g. test topics).
+      KAFKA_LOG_SEGMENT_BYTES: "8388608"
+      KAFKA_LOG_RETENTION_BYTES: "33554432"
+      KAFKA_LOG_RETENTION_HOURS: "72"
+      KAFKA_LOG_INDEX_SIZE_MAX_BYTES: "1048576"
+      KAFKA_METADATA_LOG_SEGMENT_BYTES: "8388608"
+      KAFKA_LOG_DIRS: "/var/lib/kafka/data"
+      KAFKA_HEAP_OPTS: "-Xmx512m -Xms512m"
+    volumes:
+      - kafka-data:/var/lib/kafka/data
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server kafka:19093 >/dev/null 2>&1"]
+      interval: 10s
+      timeout: 20s
+      retries: 12
+      start_period: 20s
+
+volumes:
+  kafka-data:

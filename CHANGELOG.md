@@ -16,4 +16,12 @@ All notable changes are recorded here. The project has not made a release yet.
 - Ingestion gateway (REST + gRPC), hashed bearer tokens with scopes, process-local token-bucket rate limits,
   bounded in-flight admission, typed config with env/file precedence and file-only secrets, admin
   health/readiness, ordered shutdown, sample HTTP/gRPC clients, OpenAPI spec.
+- Kafka transport: franz-go producer (acks=all, idempotent, murmur2 key partitioning, definite vs ambiguous
+  error classification), consumer group adapter (cooperative-sticky, manual commits with local ownership
+  fencing), kadm topic provisioning with retention/segment configs and no repartitioning, lag.
+- `compose.yaml` with a loopback-only, memory-limited Kafka 4.4.0 KRaft node; `scripts/test/integration.sh`
+  runs real-broker tests in an isolated compose project and removes its volume afterwards.
 - Local quality gate scripts, containerized race tests, fuzz smoke runner, Jenkinsfile.
+
+### Security
+- `golang.org/x/net` raised to v0.62.0 (from the version pulled in by gRPC) to clear govulncheck findings.
