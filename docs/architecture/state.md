@@ -155,6 +155,11 @@ The definition is immutable. Registering a different one under the same name fai
 therefore means a new `state_stage`. The default stage is `agg.v2`; `agg.v1` was the milestone-8
 definition, which had no watermark or lateness.
 
+A new stage needs a new consumer group too. Under the old group it would resume from the old
+stage's committed offsets and silently miss everything before them. The default group therefore
+moved with the stage, to `sf-aggregator-v2`; a new group starts at the earliest retained offset,
+so the new stage is rebuilt from the normalized topic within its retention.
+
 **Streams and watermarks.** A stream is one (input partition, tenant). Its watermark is the
 maximum event time applied so far minus `out_of_order`, persisted in `sf_watermark`. It never
 decreases. Before a stream's first event it has no watermark and nothing of it is final.
@@ -209,8 +214,11 @@ streamforge state end-of-input -config configs/local/aggregator.json           #
 streamforge state end-of-input -config configs/local/aggregator.json -yes      # finalizes every window
 ```
 
-End of input takes every ownership lock of the stage, finalizes all non-final windows
-(`finalized_by = 'end_of_input'`) and sets `sf_stage.end_of_input_at`. Afterwards every new event
+End of input takes every ownership lock of the stage, then sets `sf_stage.end_of_input_at` and
+finalizes all non-final windows (`finalized_by = 'end_of_input'`). Every batch reads the stage
+row `FOR SHARE`, so a batch in flight, even on a partition acquired for the first time during
+the command, either commits before the flag is set (and its windows are finalized) or sees the
+flag. Afterwards every new event
 of the stage is late; replays of applied events are still duplicates.
 
 **Future event times.** An event later than now + `max_future_skew` would advance its watermark
@@ -218,11 +226,15 @@ and make every on-time event of the tenant late. The aggregator dead-letters it
 (`future_event_time`) before it reaches the store. This is the one wall-clock check; the
 ingestion gateway enforces the same bound, so this is a second line of defense.
 
-**Bounded state.** `max_open_windows` bounds the non-final windows of a stream. A batch that
+**Bounded state.** `max_open_windows` bounds the non-final window *rows* of a stream: keys ×
+metrics × open windows. Overlap is bounded by the spec (at most 60 windows per event), row size
+by the contract's field limits, and the number of tenants by the token registry. A batch that
 would exceed it is rolled back and the partition stalls with an explicit error (`limit_errors`)
 instead of dropping data. Raising the limit, or lowering `allowed_lateness` and `out_of_order`,
 resolves it. With finalization, the open set is about (`window_size` + `out_of_order` +
-`allowed_lateness`) / `window_slide` windows per key and metric.
+`allowed_lateness`) / `window_slide` windows per key and metric: 2 to 3 with the defaults. The
+synthetic workload (4 entities per event type and tenant, at most 3 metrics) stays far below the
+default of 10,000.
 
 **Timestamps before 1970** are not supported: contracts reject them. The window arithmetic still
 floors correctly for them.
@@ -419,6 +431,7 @@ PostgreSQL-only tests cover:
 - a tampered checksum;
 - a failing migration rolling back;
 - an upgrade from 0001 with milestone-8 rows;
+- watermarks and final windows surviving a restart (new pool, new owner);
 - a database error after earlier statements rolling the whole transaction back (SQLSTATE 22021
   asserted);
 - an old owner writing during a takeover (none of its transactions commit after the takeover);

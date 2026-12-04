@@ -86,3 +86,7 @@ canonical JSON payload bytes. Round-trip tests verify JSON ↔ protobuf ↔ JSON
 `malformed_envelope`, `invalid_field`, `tenant_mismatch`, `unknown_event_type`, `unknown_schema_version`,
 `invalid_payload`, `payload_too_large`, `timestamp_out_of_range`, `future_timestamp`, `identity_conflict`.
 Codes are stable API.
+
+Later stages add their own dead-letter reasons, documented with the stage. The aggregator uses
+`invalid_normalized`, `invalid_contribution`, `identity_conflict`, `state_rejected`, `late_event` and
+`future_event_time` ([state](state.md#delivery-semantics)).

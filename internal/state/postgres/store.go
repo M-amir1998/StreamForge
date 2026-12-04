@@ -175,7 +175,7 @@ func (s *Store) Acquire(ctx context.Context, stage string, tp broker.TopicPartit
 
 // errConcurrentIdentity: another partition inserted one of the batch's
 // identities between the lookup and the insert. Transient: the retry sees it.
-var errConcurrentIdentity = errors.New("postgres: identity inserted concurrently by another partition; retry")
+var errConcurrentIdentity = errors.New("identity inserted concurrently by another partition; retry")
 
 // Apply implements state.Store.
 func (s *Store) Apply(ctx context.Context, b state.Batch) (state.ApplyResult, error) {
@@ -222,9 +222,12 @@ func (s *Store) applyTx(ctx context.Context, tx pgx.Tx, b state.Batch) (state.Ap
 	if err != nil {
 		return none, err
 	}
-	// The stage row is read after the ownership lock: EndOfInput takes every
-	// ownership lock of the stage before setting end_of_input_at.
-	st, err := scanStage(tx.QueryRow(ctx, `SELECT `+stageCols+` FROM sf_stage WHERE stage = $1`, b.Stage), b.Stage)
+	// The stage row is read FOR SHARE (concurrent Applies share it): an
+	// EndOfInput that sets end_of_input_at waits for this transaction, then
+	// finalizes the windows it wrote; an Apply that starts after that update
+	// waits for EndOfInput to commit and sees the flag. Ownership locks alone
+	// would not cover a partition acquired for the first time mid-command.
+	st, err := scanStage(tx.QueryRow(ctx, `SELECT `+stageCols+` FROM sf_stage WHERE stage = $1 FOR SHARE`, b.Stage), b.Stage)
 	if err != nil {
 		return none, err
 	}
@@ -459,7 +462,9 @@ func sortedByIdentity(cs []state.Contribution) []state.Contribution {
 func (s *Store) EndOfInput(ctx context.Context, stage string) (int64, error) {
 	var n int64
 	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
-		// Serialize with in-flight batches: take every ownership lock first.
+		// Serialize with in-flight batches: take every ownership lock, then
+		// the stage row (Apply holds it FOR SHARE); the window update below is
+		// a new statement, so it sees every batch committed before.
 		if _, err := tx.Exec(ctx, `SELECT 1 FROM sf_partition_owner WHERE stage = $1 ORDER BY topic, partition FOR UPDATE`, stage); err != nil {
 			return err
 		}

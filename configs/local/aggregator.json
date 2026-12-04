@@ -14,7 +14,7 @@
     "rebalance_timeout": "45s"
   },
   "consumer": {
-    "group": "sf-aggregator",
+    "group": "sf-aggregator-v2",
     "max_poll": 1000,
     "lanes": 1,
     "max_batch": 500,

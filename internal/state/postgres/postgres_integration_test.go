@@ -428,3 +428,44 @@ func TestUpgradeFrom0001(t *testing.T) {
 		t.Fatalf("legacy window after end of input: %+v", ws[0])
 	}
 }
+
+// TestWatermarksSurviveRestart: a new store (new pool, as after a process
+// restart) and a new owner continue with the persisted watermark: an event
+// that was on time before the restart's watermark advance is late after it,
+// and windows finalized before the restart stay final.
+func TestWatermarksSurviveRestart(t *testing.T) {
+	cfg := freshDB(t, "restart")
+	ctx := context.Background()
+	spec := window.Tumbling(time.Minute, 5*time.Second, 10*time.Second)
+	at := time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC)
+	b := func(ep int64, next int64, cs ...state.Contribution) state.Batch {
+		return state.Batch{Stage: "agg", Partition: tp0, Epoch: ep, Window: spec, MaxOpenWindows: 10, Contributions: cs, NextOffset: next}
+	}
+	s1 := openStore(t, cfg)
+	statetest.Register(t, s1, "agg", spec)
+	ep1, err := s1.Acquire(ctx, "agg", tp0, "first")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// wm = 90s - 5s = 85s ≥ end 60s + lateness 10s: [0,1m) becomes final.
+	r, err := s1.Apply(ctx, b(ep1, 2, statetest.C("t1", "a", "k", at.Add(10*time.Second), 0), statetest.C("t1", "b", "k", at.Add(90*time.Second), 1)))
+	if err != nil || r.Finalized != 1 {
+		t.Fatalf("before restart: %+v %v", r, err)
+	}
+	s1.Close()
+
+	s2 := openStore(t, cfg) // the process restarted
+	statetest.Register(t, s2, "agg", spec)
+	ep2, err := s2.Acquire(ctx, "agg", tp0, "second")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err = s2.Apply(ctx, b(ep2, 4, statetest.C("t1", "c", "k", at.Add(20*time.Second), 2), statetest.C("t1", "d", "k", at.Add(70*time.Second), 3)))
+	if err != nil || r.Applied != 1 || len(r.Late) != 1 || r.Late[0].Contribution.EventID != "c" || !r.Late[0].Watermark.Equal(at.Add(85*time.Second)) {
+		t.Fatalf("after restart: %+v %v", r, err)
+	}
+	ws, _ := s2.Windows(ctx, "agg", "t1", 0)
+	if len(ws) != 2 || ws[0].Count != 1 || ws[0].Status != window.Final || ws[1].Count != 2 || ws[1].Status != window.Open {
+		t.Fatalf("windows after restart: %+v", ws)
+	}
+}

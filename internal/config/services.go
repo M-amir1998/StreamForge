@@ -191,7 +191,9 @@ func DefaultAggregator() Aggregator {
 		Common: DefaultCommon("127.0.0.1:9183"), Broker: DefaultBroker(),
 		// One lane per partition: batches of a partition serialize on its
 		// ownership row anyway, and larger batches amortize transactions.
-		Consumer: Consumer{Group: "sf-aggregator", MaxPoll: 1000, Lanes: 1, MaxBatch: 500, HighWatermark: 5000, LowWatermark: 2500,
+		// The group changes with the stage: a new stage under the old group
+		// would start from the old stage's committed offsets and miss history.
+		Consumer: Consumer{Group: "sf-aggregator-v2", MaxPoll: 1000, Lanes: 1, MaxBatch: 500, HighWatermark: 5000, LowWatermark: 2500,
 			CommitInterval: Duration{time.Second}, DrainTimeout: Duration{10 * time.Second}},
 		Postgres: Postgres{DSN: "postgres://streamforge@127.0.0.1:5432/streamforge?sslmode=disable", MaxConns: 8,
 			TxTimeout: Duration{5 * time.Second}, LockTimeout: Duration{2 * time.Second}, Migrate: true},

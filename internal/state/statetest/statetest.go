@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -816,6 +817,7 @@ func Run(t *testing.T, open Open) {
 		o := NewOracle(size)
 		var omu sync.Mutex
 		var wg sync.WaitGroup
+		var retries, conflicts atomic.Int64
 		errs := make(chan error, parts)
 		for p := range parts {
 			wg.Add(1)
@@ -848,6 +850,8 @@ func Run(t *testing.T, open Open) {
 						if err == nil || attempt == 10 || errors.Is(err, state.ErrData) || errors.Is(err, state.ErrFenced) || errors.Is(err, state.ErrOwnership) {
 							break
 						}
+						retries.Add(1)
+						t.Logf("partition %d batch %d attempt %d: transient: %v", p, b, attempt, err)
 						time.Sleep(time.Duration(attempt+1) * 5 * time.Millisecond) // transient (lock wait, concurrent identity)
 					}
 					if err != nil {
@@ -855,6 +859,7 @@ func Run(t *testing.T, open Open) {
 						return
 					}
 					rejected := map[string]bool{}
+					conflicts.Add(int64(len(r.Conflicts)))
 					for _, cf := range r.Conflicts {
 						rejected[cf.EventID] = true
 					}
@@ -879,6 +884,7 @@ func Run(t *testing.T, open Open) {
 		if n, _ := s.InboxCount(ctx, stage); n != int64(len(o.seen)) {
 			t.Fatalf("inbox %d, want %d", n, len(o.seen))
 		}
+		t.Logf("concurrent partitions: %d transient errors retried, %d conflicts across partitions", retries.Load(), conflicts.Load())
 	})
 }
 
