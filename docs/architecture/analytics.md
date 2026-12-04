@@ -42,7 +42,9 @@ latest-revision index.
 
 The schema is separate (`sf_analytics`, with its own migration bookkeeping, `sf_analytics.schema_migrations`):
 
-- the sink's database is configured independently (`configs/local/sink.json`, `postgres.dsn`);
+- the sink's database is configured independently (`configs/local/sink.json`, `postgres.dsn`, environment
+  `SF_ANALYTICS_POSTGRES_DSN` and `SF_ANALYTICS_POSTGRES_PASSWORD_FILE`, distinct from the state database's
+  `SF_POSTGRES_*`);
 - it can be the state database, as in the local profile, or another server;
 - the sink never reads state tables.
 
@@ -53,7 +55,9 @@ The sink is a consumer-group member like the aggregator. For one batch of one pa
 1. decodes and validates every record (strict JSON, revision rule, `output_id` recomputed);
 2. inserts the valid ones in **one transaction**: `INSERT … ON CONFLICT (output_id) DO NOTHING`, then a check
    that every `output_id` of the batch is now stored **with the batch's content**;
-3. dead-letters records it can never accept (`invalid_aggregate`, `aggregate_divergent`), after the insert;
+3. sets aside records it can never accept, after the insert: undecodable ones go to quarantine
+   (`invalid_aggregate`, no trustworthy tenant), divergent ones to the DLQ under their tenant
+   (`aggregate_divergent`);
 4. returns. The consumer runtime commits the batch's offsets after that, never before.
 
 | Situation | Outcome |
@@ -123,7 +127,10 @@ Exit codes:
 - lag alone exits 0 with a note, or 1 with `-strict` (use `-strict` after the pipeline drained, for example in
   tests and release checks).
 
-Examples are capped at 10 lines.
+Examples are capped at 10 lines. The projection is read before the state, tenant by tenant. The projection
+only trails the state and revisions only grow, so a pipeline running during reconciliation appears as lag,
+never as divergence (`TestReconcileDuringLiveProgressReportsOnlyLag`; reading in the other order reported
+three windows `ahead` and three `extra` on a healthy pipeline).
 
 ```text
 $ streamforge analytics reconcile -state-config configs/local/aggregator.json -config configs/local/sink.json -strict

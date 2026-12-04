@@ -56,15 +56,20 @@ func (r *Report) example(format string, args ...any) {
 // Reconcile compares every window of stage, tenant by tenant (only the given
 // tenants, if any). It reads each tenant's windows whole from both sides, so
 // memory is bounded by the largest tenant's window count.
+//
+// The projection is read before the state, per tenant. The projection only
+// ever trails the state and revisions only grow, so a pipeline that keeps
+// running during reconciliation shows up as lag (missing, behind), never as
+// divergence (ahead, extra).
 func Reconcile(ctx context.Context, src WindowSource, p Projection, stage string, only ...string) (Report, error) {
 	rep := Report{Stage: stage}
 	candidates := only
 	if len(only) == 0 {
-		st, err := src.Tenants(ctx, stage)
+		pt, err := p.Tenants(ctx, stage)
 		if err != nil {
 			return rep, err
 		}
-		pt, err := p.Tenants(ctx, stage)
+		st, err := src.Tenants(ctx, stage)
 		if err != nil {
 			return rep, err
 		}
@@ -81,11 +86,11 @@ func Reconcile(ctx context.Context, src WindowSource, p Projection, stage string
 	sort.Strings(tenants)
 	rep.Tenants = len(tenants)
 	for _, tenant := range tenants {
-		ws, err := src.Windows(ctx, stage, tenant, 0)
+		proj, err := p.Latest(ctx, Query{Stage: stage, TenantID: tenant})
 		if err != nil {
 			return rep, err
 		}
-		proj, err := p.Latest(ctx, Query{Stage: stage, TenantID: tenant})
+		ws, err := src.Windows(ctx, stage, tenant, 0)
 		if err != nil {
 			return rep, err
 		}

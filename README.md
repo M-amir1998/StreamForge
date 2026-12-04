@@ -68,9 +68,10 @@ SF_TOKENS_FILE=tmp/tokens.json go run ./cmd/streamforge serve ingest
 go run ./cmd/streamforge serve processor -config configs/local/processor.json   # raw → normalized/DLQ
 SF_POSTGRES_PASSWORD_FILE=tmp/pg-password \
   go run ./cmd/streamforge serve aggregator -config configs/local/aggregator.json  # normalized → windows → sf.aggregate.v1
-SF_POSTGRES_PASSWORD_FILE=tmp/pg-password \
+SF_ANALYTICS_POSTGRES_PASSWORD_FILE=tmp/pg-password \
   go run ./cmd/streamforge serve sink -config configs/local/sink.json              # sf.aggregate.v1 → analytics projection
-SF_POSTGRES_PASSWORD_FILE=tmp/pg-password go run ./cmd/streamforge analytics reconcile \
+SF_POSTGRES_PASSWORD_FILE=tmp/pg-password SF_ANALYTICS_POSTGRES_PASSWORD_FILE=tmp/pg-password \
+  go run ./cmd/streamforge analytics reconcile \
   -state-config configs/local/aggregator.json -config configs/local/sink.json      # projection vs state
 scripts/test/integration.sh                  # isolated stack (:19092, :15432), tests, durability check, then removed
 docker compose --profile core --profile state down -v   # deletes only this project's volumes

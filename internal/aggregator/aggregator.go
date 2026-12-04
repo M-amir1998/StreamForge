@@ -363,11 +363,15 @@ func (a *Aggregator) letter(ctx context.Context, in *broker.Record, reason, deta
 		ProcessingVersion: a.cfg.StateStage, ReasonCode: reason, ErrorDetail: dlq.Truncate(detail, 1024),
 		Attempts: attempt, FirstFailureAt: first.UTC(), LastFailureAt: now}
 	d.SetOriginal(in.Value)
+	topic := topics.DLQ
+	if d.TenantID == "" { // undecodable: no trustworthy tenant, restricted quarantine
+		d.Kind, topic = dlq.KindQuarantine, topics.Quarantine
+	}
 	v, err := d.Encode()
 	if err != nil {
 		return nil, err
 	}
-	return &broker.Record{Topic: topics.DLQ, Key: d.Key(), Value: v}, nil
+	return &broker.Record{Topic: topic, Key: d.Key(), Value: v}, nil
 }
 
 var (

@@ -246,6 +246,7 @@ Same compose stack. Design: [analytics](docs/architecture/analytics.md).
 | services: ingest → processor → aggregator → relay → `serve sink` with real Kafka and PostgreSQL; projection reconciles for the run's tenant | pass |
 | `streamforge analytics reconcile` (lag exit 0, `-strict` exit 1, consistent, extra window exit 1), `counts`, `latest` against PostgreSQL | pass |
 | bugs found while testing: `ORDER BY 1 COLLATE "C"` collates the literal (both new `Tenants` queries, state store included) | fixed |
+| review fixes (after 8f46aea): reconciliation read the state before the projection, so a live pipeline showed up as divergence (new test reproduced 3 `ahead` + 3 `extra` on a healthy pipeline; now only lag); the projection database has its own variables `SF_ANALYTICS_POSTGRES_*` (it shared the state database's); undecodable records of the aggregator and the sink go to the restricted quarantine topic (no trustworthy tenant), like the processor's | fixed |
 
 ## Blockers / notes
 

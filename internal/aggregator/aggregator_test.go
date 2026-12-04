@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -60,7 +61,7 @@ func setup(t *testing.T, store state.Store, prod func(broker.Producer) broker.Pr
 func setupCfg(t *testing.T, cfg Config, store state.Store, prod func(broker.Producer) broker.Producer) *env {
 	t.Helper()
 	b := memory.New(memory.Config{})
-	for _, name := range []string{topics.Normalized, topics.DLQ} {
+	for _, name := range []string{topics.Normalized, topics.DLQ, topics.Quarantine} {
 		if err := b.CreateTopic(name, 1); err != nil {
 			t.Fatal(err)
 		}
@@ -91,16 +92,25 @@ func recs(vals ...[]byte) []*broker.Record {
 	return out
 }
 
+// dlq returns dead letters and quarantined records in source-offset order.
+// Records without a trustworthy tenant (undecodable) are quarantined; the
+// rest are dead letters.
 func (e *env) dlq(t *testing.T) []*dlq.Record {
 	t.Helper()
 	var out []*dlq.Record
-	for _, r := range e.b.Records(topics.DLQ, 0) {
-		d, err := dlq.Decode(r.Value)
-		if err != nil {
-			t.Fatal(err)
+	for _, topic := range []string{topics.DLQ, topics.Quarantine} {
+		for _, r := range e.b.Records(topic, 0) {
+			d, err := dlq.Decode(r.Value)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if (topic == topics.Quarantine) != (d.TenantID == "") || (topic == topics.Quarantine) != (d.Kind == dlq.KindQuarantine) {
+				t.Fatalf("record on %s: kind %s tenant %q", topic, d.Kind, d.TenantID)
+			}
+			out = append(out, d)
 		}
-		out = append(out, d)
 	}
+	sort.SliceStable(out, func(i, j int) bool { return out[i].SourceOffset < out[j].SourceOffset })
 	return out
 }
 

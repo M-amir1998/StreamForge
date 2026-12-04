@@ -18,9 +18,10 @@ import (
 var errReconcile = errors.New("reconciliation found differences")
 
 // runAnalytics implements `streamforge analytics reconcile | latest | counts`.
-// The projection database comes from the sink configuration, the state
-// database (reconcile only) from the aggregator configuration; passwords
-// only from SF_POSTGRES_PASSWORD_FILE.
+// The projection database comes from the sink configuration
+// (SF_ANALYTICS_POSTGRES_*), the state database (reconcile only) from the
+// aggregator configuration (SF_POSTGRES_*); passwords only from the
+// corresponding *_PASSWORD_FILE variables.
 func runAnalytics(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	if len(args) == 0 || (args[0] != "reconcile" && args[0] != "latest" && args[0] != "counts") {
 		return fmt.Errorf("%w: expected reconcile | latest | counts", errUsage)

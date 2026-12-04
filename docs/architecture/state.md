@@ -96,7 +96,7 @@ identities.
 | open-window limit exceeded, or a window owned by another partition | batch rolled back; partition stalls with an explicit error (`limit_errors`, `ownership_errors`) |
 | superseded owner still running (GC pause, partition) | its transactions fail with `ErrFenced`; its session stops for good |
 | record rejected by the database (constraint or value error) | batch retried record by record; only that record dead-lettered (`state_rejected`) |
-| undecodable or invalid normalized record | dead-lettered (`invalid_normalized` / `invalid_contribution`), never sent to the database |
+| undecodable or invalid normalized record | quarantined if undecodable (`invalid_normalized`, no trustworthy tenant), dead-lettered if invalid (`invalid_contribution`); never sent to the database |
 | database unavailable, timeout, lock timeout, deadlock | batch fails closed: nothing committed; retried with backoff, partition pauses when full |
 | DLQ unavailable while a conflict or late event must be reported | batch reported unhandled; the retry finds the same conflict or late event (the inbox is unchanged) and publishes again |
 

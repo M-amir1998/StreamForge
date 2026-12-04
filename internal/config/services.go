@@ -364,15 +364,38 @@ func (c *Ingest) Validate() error {
 	return nil
 }
 
+// AnalyticsPostgres configures the analytics projection's database. It has
+// its own environment variables (SF_ANALYTICS_POSTGRES_*), so a process can
+// address the state database and the projection database with different
+// servers and credentials. The password is accepted only from
+// SF_ANALYTICS_POSTGRES_PASSWORD_FILE.
+type AnalyticsPostgres struct {
+	DSN         string   `json:"dsn" env:"SF_ANALYTICS_POSTGRES_DSN"`
+	Password    string   `json:"-" env:"SF_ANALYTICS_POSTGRES_PASSWORD" secret:"true"`
+	MaxConns    int32    `json:"max_conns" env:"SF_ANALYTICS_POSTGRES_MAX_CONNS"`
+	TxTimeout   Duration `json:"tx_timeout" env:"SF_ANALYTICS_POSTGRES_TX_TIMEOUT"`
+	LockTimeout Duration `json:"lock_timeout" env:"SF_ANALYTICS_POSTGRES_LOCK_TIMEOUT"`
+	Migrate     bool     `json:"migrate" env:"SF_ANALYTICS_POSTGRES_MIGRATE"`
+}
+
+// Validate checks the projection database settings.
+func (p *AnalyticsPostgres) Validate() error {
+	if p.DSN == "" {
+		return errors.New("config: postgres.dsn (SF_ANALYTICS_POSTGRES_DSN) is required")
+	}
+	pg := Postgres(*p)
+	return pg.Validate()
+}
+
 // Sink configures the analytics sink (serve sink): it consumes the
 // aggregate topic into the analytics projection. Postgres is the
 // projection's database (schema sf_analytics); it may be the state
-// database or another one.
+// database or another server.
 type Sink struct {
 	Common
-	Broker   Broker   `json:"broker"`
-	Consumer Consumer `json:"consumer"`
-	Postgres Postgres `json:"postgres"`
+	Broker   Broker            `json:"broker"`
+	Consumer Consumer          `json:"consumer"`
+	Postgres AnalyticsPostgres `json:"postgres"`
 }
 
 // DefaultSink returns the sink defaults.
@@ -383,7 +406,7 @@ func DefaultSink() Sink {
 		// wins), so lanes may run in parallel within a partition.
 		Consumer: Consumer{Group: "sf-analytics-sink-v1", MaxPoll: 1000, Lanes: 2, MaxBatch: 500, HighWatermark: 5000, LowWatermark: 2500,
 			CommitInterval: Duration{time.Second}, DrainTimeout: Duration{10 * time.Second}},
-		Postgres: Postgres{DSN: "postgres://streamforge@127.0.0.1:5432/streamforge?sslmode=disable", MaxConns: 4,
+		Postgres: AnalyticsPostgres{DSN: "postgres://streamforge@127.0.0.1:5432/streamforge?sslmode=disable", MaxConns: 4,
 			TxTimeout: Duration{5 * time.Second}, LockTimeout: Duration{2 * time.Second}, Migrate: true},
 	}
 }

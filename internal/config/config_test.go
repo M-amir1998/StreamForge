@@ -132,11 +132,21 @@ func TestSinkConfig(t *testing.T) {
 		"dsn":        func(c *Sink) { c.Postgres.DSN = "" },
 		"group":      func(c *Sink) { c.Consumer.Group = "" },
 		"admin":      func(c *Sink) { c.AdminAddr = "0.0.0.0:9184" },
+		"max conns":  func(c *Sink) { c.Postgres.MaxConns = 0 },
 	} {
 		c := DefaultSink()
 		mut(&c)
 		if c.Validate() == nil {
 			t.Errorf("%s: accepted", name)
 		}
+	}
+	// The projection database has its own variables; the state database's
+	// do not leak into it.
+	s := DefaultSink()
+	if err := Load("", &s, env(map[string]string{"SF_POSTGRES_DSN": "postgres://state@h/db", "SF_ANALYTICS_POSTGRES_DSN": "postgres://proj@h2/db"})); err != nil || s.Postgres.DSN != "postgres://proj@h2/db" {
+		t.Fatalf("%v %q", err, s.Postgres.DSN)
+	}
+	if err := Load("", &s, env(map[string]string{"SF_ANALYTICS_POSTGRES_PASSWORD": "x"})); err == nil {
+		t.Fatal("inline projection password accepted")
 	}
 }

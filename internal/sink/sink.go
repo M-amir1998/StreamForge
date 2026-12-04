@@ -5,10 +5,12 @@
 // Handle returned, i.e. after the insert committed. A crash before the
 // offset commit replays the batch, possibly cut differently; the insert is
 // idempotent by output_id, so the projection ends the same. Records the
-// projection can never accept go to the DLQ:
+// projection can never accept are set aside:
 //
-//   - invalid_aggregate: not a valid aggregate record (decode or validation);
-//   - aggregate_divergent: a revision already stored has other content.
+//   - invalid_aggregate: not a valid aggregate record (decode or validation).
+//     No tenant can be trusted, so it goes to the restricted quarantine topic;
+//   - aggregate_divergent: a revision already stored has other content
+//     (dead-lettered under the record's tenant).
 //
 // Infrastructure errors (projection or DLQ unavailable) fail the batch, and
 // the runtime retries it with backoff (fail closed: nothing is skipped).
@@ -141,11 +143,15 @@ func (s *Sink) letter(ctx context.Context, in *broker.Record, reason, detail str
 		d.TenantID, d.EventID = a.TenantID, a.OutputID
 	}
 	d.SetOriginal(in.Value)
+	topic := topics.DLQ
+	if d.TenantID == "" { // undecodable: no trustworthy tenant, restricted quarantine
+		d.Kind, topic = dlq.KindQuarantine, topics.Quarantine
+	}
 	v, err := d.Encode()
 	if err != nil {
 		return nil, err
 	}
-	return &broker.Record{Topic: topics.DLQ, Key: d.Key(), Value: v}, nil
+	return &broker.Record{Topic: topic, Key: d.Key(), Value: v}, nil
 }
 
 var _ consumer.Handler = (*Sink)(nil)

@@ -69,5 +69,16 @@ All notable changes are recorded here. The project has not made a release yet.
   consumer reduction `View` (highest revision wins, identical duplicates, divergence detection).
 - Local quality gate scripts, containerized race tests, fuzz smoke runner, Jenkinsfile.
 
+### Changed
+- Undecodable records in the aggregator (`invalid_normalized`) and the sink (`invalid_aggregate`) go to the
+  restricted quarantine topic instead of the DLQ, like the processor's malformed envelopes: no tenant can be
+  trusted for them.
+- The analytics projection's database is configured with its own variables (`SF_ANALYTICS_POSTGRES_*`).
+
+### Fixed
+- `analytics reconcile` read the state before the projection, so a pipeline running during reconciliation
+  could be reported as divergence (`ahead`, `extra`); it now reads the projection first, and live progress
+  shows up only as lag.
+
 ### Security
 - `golang.org/x/net` raised to v0.62.0 (from the version pulled in by gRPC) to clear govulncheck findings.

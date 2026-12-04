@@ -5,6 +5,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -42,7 +43,12 @@ func TestAnalyticsCommand(t *testing.T) {
 		Contributions: []state.Contribution{statetest.C("t1", "e1", "k", at, 0), statetest.C("t1", "e2", "k2", at, 1)}}); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("SF_POSTGRES_DSN", db.DSN) // both configs read it; the password comes from SF_POSTGRES_PASSWORD_FILE
+	// The state and projection databases are configured separately; here
+	// both are the test database (passwords from the *_PASSWORD_FILE
+	// variables).
+	t.Setenv("SF_POSTGRES_DSN", db.DSN)
+	t.Setenv("SF_ANALYTICS_POSTGRES_DSN", db.DSN)
+	t.Setenv("SF_ANALYTICS_POSTGRES_PASSWORD_FILE", os.Getenv("SF_POSTGRES_PASSWORD_FILE"))
 	cli := func(args ...string) (string, int) {
 		var out, errb bytes.Buffer
 		code := run(ctx, append([]string{"analytics"}, args...), &out, &errb)

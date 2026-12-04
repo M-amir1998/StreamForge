@@ -57,7 +57,7 @@ func Local(partitions int32) []Spec {
 		{Normalized, partitions, 1, 3 * day, 32 * mib, seg, "delete", 1 << 20, 1, "processor", "validated normalized events, keyed by (tenant, aggregation key)"},
 		{Aggregate, partitions, 1, 7 * day, 16 * mib, seg, "delete", 1 << 20, 1, "aggregator (outbox relay)", "versioned window aggregate revisions"},
 		{DLQ, 1, 1, 14 * day, 16 * mib, seg, "delete", 1 << 20, 1, "processor/aggregator", "dead letters with tenant identity"},
-		{Quarantine, 1, 1, 14 * day, 8 * mib, small, "delete", 1 << 20, 1, "processor", "malformed records without trustworthy tenant (restricted)"},
+		{Quarantine, 1, 1, 14 * day, 8 * mib, small, "delete", 1 << 20, 1, "processor/aggregator/sink", "malformed records without trustworthy tenant (restricted)"},
 		{Audit, 1, 1, 30 * day, 8 * mib, small, "delete", 1 << 20, 1, "admin/replay CLI", "privileged action audit trail"},
 	}
 }

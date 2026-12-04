@@ -117,3 +117,10 @@ Later stages add their own dead-letter reasons, documented with the stage. The a
 `invalid_normalized`, `invalid_contribution`, `identity_conflict`, `state_rejected`, `late_event` and
 `future_event_time` ([state](state.md#delivery-semantics)). The analytics sink uses `invalid_aggregate` and
 `aggregate_divergent` ([analytics](analytics.md#write-path-and-its-guarantees)).
+
+Every stage follows one routing rule. A record that cannot be decoded has no trustworthy tenant, so it goes to
+the restricted quarantine topic `sf.quarantine.v1` (`kind: quarantine`, no tenant). This applies to the
+processor's malformed envelopes, the aggregator's undecodable `invalid_normalized` records and the sink's
+`invalid_aggregate` records. Everything else goes to `sf.dlq.v1` under its tenant. `stage` and `source_topic` say
+what `original` is: a raw event (processor), a normalized event (aggregator) or an aggregate record (sink).
+Replay tooling must select on them.

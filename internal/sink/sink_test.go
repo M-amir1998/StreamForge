@@ -21,7 +21,7 @@ import (
 func newBroker(t *testing.T) *memory.Broker {
 	t.Helper()
 	b := memory.New(memory.Config{MaxRecordsPerPartition: 1 << 20})
-	for _, s := range []string{topics.Aggregate, topics.DLQ} {
+	for _, s := range []string{topics.Aggregate, topics.DLQ, topics.Quarantine} {
 		if err := b.CreateTopic(s, 3); err != nil {
 			t.Fatal(err)
 		}
@@ -133,15 +133,17 @@ func TestCrashBeforeOffsetCommitReplaysIdempotently(t *testing.T) {
 func deadLetters(t *testing.T, b *memory.Broker) map[string]int {
 	t.Helper()
 	out := map[string]int{}
-	for _, r := range b.AllRecords(topics.DLQ) {
-		d, err := dlq.Decode(r.Value)
-		if err != nil {
-			t.Fatal(err)
+	for _, topic := range []string{topics.DLQ, topics.Quarantine} {
+		for _, r := range b.AllRecords(topic) {
+			d, err := dlq.Decode(r.Value)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if d.Stage != Stage || d.ProcessingVersion != Version || (topic == topics.Quarantine) != (d.TenantID == "") {
+				t.Fatalf("record on %s: %+v", topic, d)
+			}
+			out[d.ReasonCode]++
 		}
-		if d.Stage != Stage || d.ProcessingVersion != Version {
-			t.Fatalf("dead letter %+v", d)
-		}
-		out[d.ReasonCode]++
 	}
 	return out
 }
