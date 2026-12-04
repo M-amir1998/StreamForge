@@ -329,3 +329,34 @@ func TestConfigValidate(t *testing.T) {
 		}
 	}
 }
+
+// cancelAfter cancels the relay's context as soon as the broker acknowledged
+// (a graceful stop between publish and mark).
+type cancelAfter struct {
+	broker.Producer
+	cancel context.CancelFunc
+}
+
+func (p *cancelAfter) Produce(ctx context.Context, rs ...*broker.Record) []broker.ProduceResult {
+	out := p.Producer.Produce(ctx, rs...)
+	p.cancel()
+	return out
+}
+
+// A stop right after the acknowledgement still marks the batch, so a
+// restart does not republish it.
+func TestStopAfterAcknowledgementStillMarks(t *testing.T) {
+	s, b := state.NewMemory(), newBroker(t)
+	fill(t, s, "agg", 100)
+	before, _ := s.OutboxStats(context.Background())
+	ctx, cancel := context.WithCancel(context.Background())
+	r, _ := New(cfg("r"), s, &cancelAfter{Producer: b.Producer(), cancel: cancel})
+	n, err := r.Once(ctx)
+	if err != nil || n != 25 {
+		t.Fatalf("published %d: %v", n, err)
+	}
+	after, _ := s.OutboxStats(context.Background())
+	if before.Pending-after.Pending != 25 {
+		t.Fatalf("pending %d -> %d after a stop following the acknowledgement", before.Pending, after.Pending)
+	}
+}

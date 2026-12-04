@@ -87,6 +87,9 @@ func New(cfg Config, store state.Outbox, producer broker.Producer) (*Relay, erro
 	return &Relay{cfg: cfg, store: store, producer: producer}, nil
 }
 
+// finishTimeout bounds marking and releasing after the context is cancelled.
+const finishTimeout = 5 * time.Second
+
 // Once runs one cycle and returns the number of rows published. An error
 // means the cycle did not complete (nothing is lost: unmarked rows are
 // published again by a later cycle).
@@ -135,14 +138,19 @@ func (r *Relay) Once(ctx context.Context) (int, error) {
 	}
 	// Mark only what the broker acknowledged. If marking fails, the rows
 	// stay leased and are published again after the lease (duplicates).
-	if err := r.store.MarkPublished(ctx, acked); err != nil {
+	// Marking and releasing outlive a cancelled ctx (a graceful stop right
+	// after the acknowledgement), bounded by finishTimeout, so a restart
+	// does not republish the batch.
+	fctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), finishTimeout)
+	defer cancel()
+	if err := r.store.MarkPublished(fctx, acked); err != nil {
 		r.Stats.MarkErrors.Add(1)
 		return 0, fmt.Errorf("outbox: mark published: %w", err)
 	}
 	r.Stats.Published.Add(int64(len(acked)))
 	if len(failed) > 0 {
 		// Best effort: if the release fails too, the lease expires instead.
-		_ = r.store.Release(ctx, r.cfg.Owner, failed)
+		_ = r.store.Release(fctx, r.cfg.Owner, failed)
 		return len(acked), fmt.Errorf("outbox: %d of %d records not published: %w", len(failed), len(recs), firstErr)
 	}
 	return len(acked), nil

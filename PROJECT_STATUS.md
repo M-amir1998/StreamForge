@@ -225,6 +225,7 @@ Same compose stack. Design and failure table: [outbox](docs/architecture/outbox.
 | services end to end: `serve aggregator`'s relay drained all 9 window revisions of the run; `/status` reports `outbox.published` equal to `stats.outbox_emitted` and `pending` 0; `streamforge state outbox` against PostgreSQL | pass |
 | full integration lifecycle, staticcheck with the integration tag, `scripts/check.sh` (vet, staticcheck, govulncheck, gitleaks tree and history, buf) | pass |
 | race: whole unit suite; outbox, aggregate, state, aggregator and e2e ×5; integration packages (state, e2e, app, cmd) in the compose network | pass |
+| review fixes (after c130345): `MarkPublished` joined `sf_stage`, so a row backfilled for a never-registered milestone-8 stage was never marked and would have been republished after every lease (the upgrade test now asserts it is marked; it failed before the fix); marking and releasing now survive a graceful stop right after the acknowledgement (new test; fails if the cancelled context is used) | fixed |
 
 ## Blockers / notes
 

@@ -419,6 +419,11 @@ func TestUpgradeFrom0001(t *testing.T) {
 	if err := s.MarkPublished(ctx, []int64{rows[0].ID}); err != nil {
 		t.Fatal(err)
 	}
+	// The backfilled row is marked even though its stage was never
+	// registered (milestone-8 stage), so it is not republished forever.
+	if st, err := s.OutboxStats(ctx); err != nil || st.Pending != 0 {
+		t.Fatalf("backfilled row not marked published: %+v %v", st, err)
+	}
 	if p, err := s.Progress(ctx, "agg.v1", tp0); err != nil || p.NextOffset != 2 {
 		t.Fatalf("progress %+v %v", p, err)
 	}

@@ -68,6 +68,11 @@ window never changes again, so "highest revision wins" also means "final wins".
    `parked_at` and `last_error` are set, the row is kept, and the relay moves on. One bad record
    does not block the queue.
 
+Marking and releasing use a context detached from the relay's cancellation, bounded by 5 s, so a
+graceful stop that lands between the acknowledgement and the mark still records the batch
+(`TestStopAfterAcknowledgementStillMarks`). Without that, every restart would republish up to one
+batch.
+
 Failed cycles back off (`retry.Policy`, 100 ms to 5 s with jitter). A cycle that published a full
 batch is followed by the next one immediately; otherwise the relay waits `relay.interval`
 (200 ms).
@@ -81,7 +86,7 @@ example one per aggregator replica, skip each other's leased rows and do disjoin
 If a relay dies, its leased rows become claimable when the lease expires. The lease must exceed
 the longest a publish can take. Otherwise a slow but live relay's rows would be claimed and
 published a second time. Configuration validation requires `relay.lease` ≥ 2 ×
-`broker.produce_timeout` (default 30 s against 10 s).
+`broker.produce_timeout` (defaults: 30 s against 5 s).
 
 ### Delivery guarantee
 
@@ -91,6 +96,7 @@ Delivery to Kafka is **at least once**:
 |---------|--------|
 | relay dies after the broker acknowledged, before marking | rows stay leased; after the lease another relay publishes them again (byte-identical duplicates, at most one batch per failure) |
 | mark transaction fails | same as above |
+| graceful stop right after the acknowledgement | the batch is still marked (detached, bounded context) |
 | broker unavailable or produce times out | rows are released (or the lease expires) and republished; an ambiguous timeout may have been written, so this can duplicate too |
 | PostgreSQL unavailable | claim fails, the relay backs off; nothing is published or lost |
 | aggregator transaction rolls back | its outbox rows never existed |
@@ -174,7 +180,9 @@ Migration `0003_outbox.sql`:
 `TestUpgradeFrom0001` applies 0001, writes a window, applies the rest, and checks three things:
 
 - the revision is 2 (count 2, provisional);
-- the backfilled row (partition -1, sum 3.500000) is present;
+- the backfilled row (partition -1, sum 3.500000) is present, and marking it publishes it although
+  its milestone-8 stage was never registered (an earlier version joined `sf_stage` when marking
+  and would have republished such rows forever);
 - end of input then writes the final snapshot at revision 3.
 
 ## Evidence

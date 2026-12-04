@@ -771,9 +771,8 @@ func (s *Store) MarkPublished(ctx context.Context, ids []int64) error {
 	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
 		rows, err := tx.Query(ctx, `
 			UPDATE sf_outbox o SET published_at = now(), lease_owner = NULL, lease_until = NULL
-			FROM sf_stage s
-			WHERE o.id = ANY($1) AND o.published_at IS NULL AND s.stage = o.stage
-			RETURNING o.stage, s.topic, o.partition`, ids)
+			WHERE o.id = ANY($1) AND o.published_at IS NULL
+			RETURNING o.stage, (SELECT s.topic FROM sf_stage s WHERE s.stage = o.stage), o.partition`, ids)
 		if err != nil {
 			return err
 		}
@@ -784,13 +783,16 @@ func (s *Store) MarkPublished(ctx context.Context, ids []int64) error {
 		cnt := map[pk]int64{}
 		for rows.Next() {
 			var k pk
+			var topic *string
 			var p *int32
-			if err := rows.Scan(&k.stage, &k.topic, &p); err != nil {
+			if err := rows.Scan(&k.stage, &topic, &p); err != nil {
 				rows.Close()
 				return err
 			}
-			if p != nil {
-				k.part = *p
+			// Rows without a partition (backfilled from a milestone-8
+			// stage, possibly never registered) are not counted anywhere.
+			if p != nil && topic != nil {
+				k.topic, k.part = *topic, *p
 				cnt[k]++
 			}
 		}
