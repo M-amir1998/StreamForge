@@ -13,6 +13,13 @@
 // cannot change state: its transactions fail with state.ErrFenced, which
 // ends its session (consumer.ErrFenced).
 //
+// Event time (package window): each (partition, tenant) stream has a
+// watermark = max applied event time − out_of_order. An event updates every
+// window containing it that is not final yet (final = watermark ≥ end +
+// allowed_lateness); an event all of whose windows are final is late: it is
+// not applied and is dead-lettered (late_event). Results do not depend on
+// batch boundaries: the store judges events one by one in offset order.
+//
 // Record-level failures never block a partition:
 //   - an undecodable or invalid normalized record → dead letter
 //     (invalid_normalized / invalid_contribution);
@@ -20,10 +27,18 @@
 //     applied, dead letter identity_conflict (after the state commit);
 //   - a record the database rejects (constraint/value error) → the batch is
 //     retried record by record and only the offending record is dead-lettered
-//     (state_rejected).
+//     (state_rejected);
+//   - a late event → dead letter late_event (after the state commit);
+//   - an event time further in the future than max_future_skew → dead letter
+//     future_event_time (it would otherwise advance the watermark and make
+//     every on-time event late).
 //
 // Infrastructure failures (database or DLQ unavailable, timeouts, ambiguous
-// commits) fail closed: nothing is committed and the batch is retried.
+// commits) fail closed: nothing is committed and the batch is retried. So do
+// the two explicit capacity/partitioning failures: an open-window limit
+// (state.ErrStateLimit) and a window owned by another partition
+// (state.ErrOwnership) stall the partition with an error instead of
+// silently dropping or mis-assigning data.
 package aggregator
 
 import (
@@ -39,6 +54,7 @@ import (
 	"github.com/M-amir1998/StreamForge/internal/pipeline"
 	"github.com/M-amir1998/StreamForge/internal/state"
 	"github.com/M-amir1998/StreamForge/internal/topics"
+	"github.com/M-amir1998/StreamForge/internal/window"
 )
 
 // Stage is the DLQ stage name.
@@ -50,6 +66,8 @@ const (
 	ReasonInvalidContribution = "invalid_contribution"
 	ReasonIdentityConflict    = "identity_conflict"
 	ReasonStateRejected       = "state_rejected"
+	ReasonLateEvent           = "late_event"
+	ReasonFutureEventTime     = "future_event_time"
 )
 
 // Config configures the aggregator.
@@ -57,8 +75,14 @@ type Config struct {
 	// StateStage namespaces inbox, windows and progress; it carries the
 	// aggregation version (changing the window definition = new stage).
 	StateStage string
-	// WindowSize is the tumbling window size (whole seconds, 1s..7d).
-	WindowSize time.Duration
+	// Topic is the input topic (part of the registered stage definition).
+	Topic string
+	// Window is the stage's window definition (immutable per stage).
+	Window window.Spec
+	// MaxOpenWindows bounds non-final windows per (partition, tenant).
+	MaxOpenWindows int64
+	// MaxFutureSkew rejects events whose time is later than now + skew.
+	MaxFutureSkew time.Duration
 	// Owner identifies this member in the ownership table (diagnostics).
 	Owner string
 }
@@ -68,8 +92,17 @@ func (c Config) Validate() error {
 	if c.StateStage == "" || len(c.StateStage) > 128 {
 		return errors.New("aggregator: state_stage must be 1..128 bytes")
 	}
-	if c.WindowSize < time.Second || c.WindowSize > 7*24*time.Hour || c.WindowSize%time.Second != 0 {
-		return errors.New("aggregator: window_size must be whole seconds in [1s,7d]")
+	if c.Topic == "" {
+		return errors.New("aggregator: topic is required")
+	}
+	if err := c.Window.Validate(); err != nil {
+		return fmt.Errorf("aggregator: %w", err)
+	}
+	if c.MaxOpenWindows <= 0 {
+		return errors.New("aggregator: max_open_windows must be positive")
+	}
+	if c.MaxFutureSkew <= 0 || c.MaxFutureSkew > 24*time.Hour {
+		return errors.New("aggregator: max_future_skew must be in (0,24h]")
 	}
 	if c.Owner == "" {
 		return errors.New("aggregator: owner is required")
@@ -81,6 +114,10 @@ func (c Config) Validate() error {
 type Stats struct {
 	Received, Applied, Duplicates, Conflicts, Invalid, StateRejected, Fenced, StoreErrors, DLQFailures atomic.Int64
 	Sessions                                                                                           atomic.Int64
+	// Event time: late events (dead-lettered), window updates skipped because
+	// the window was final (partially late events count here too), windows
+	// finalized, future-time rejections, limit and ownership failures.
+	Late, LateWindowDrops, Finalized, FutureEvents, LimitErrors, OwnershipErrors atomic.Int64
 }
 
 // Aggregator is a consumer.Handler and consumer.Sessions.
@@ -101,6 +138,13 @@ func New(cfg Config, store state.Store, producer broker.Producer, now func() tim
 		now = time.Now
 	}
 	return &Aggregator{cfg: cfg, store: store, producer: producer, now: now}, nil
+}
+
+// Register registers the stage definition. It fails with
+// state.ErrStageMismatch when the stage exists with a different definition
+// (changing the window requires a new stage name).
+func (a *Aggregator) Register(ctx context.Context) error {
+	return a.store.Register(ctx, state.StageDef{Name: a.cfg.StateStage, Topic: a.cfg.Topic, Window: a.cfg.Window})
 }
 
 // StartSession implements consumer.Sessions: it acquires a new fencing epoch.
@@ -129,10 +173,16 @@ func (a *Aggregator) Handle(ctx context.Context, tp broker.TopicPartition, recs 
 	a.Stats.Received.Add(int64(len(recs)))
 	var cs []state.Contribution
 	var letters []*broker.Record
+	horizon := a.now().Add(a.cfg.MaxFutureSkew)
 	for _, r := range recs {
 		c, reason, err := contribution(r)
-		if err != nil {
+		if err == nil && c.EventTime.After(horizon) {
+			reason, err = ReasonFutureEventTime, fmt.Errorf("event_time %s is after now + max_future_skew (%s)", c.EventTime.UTC().Format(time.RFC3339Nano), horizon.UTC().Format(time.RFC3339Nano))
+			a.Stats.FutureEvents.Add(1)
+		} else if err != nil {
 			a.Stats.Invalid.Add(1)
+		}
+		if err != nil {
 			l, lerr := a.letter(ctx, r, reason, err.Error(), c)
 			if lerr != nil {
 				return 0, lerr
@@ -153,6 +203,8 @@ func (a *Aggregator) Handle(ctx context.Context, tp broker.TopicPartition, recs 
 	}
 	a.Stats.Applied.Add(int64(res.Applied))
 	a.Stats.Duplicates.Add(int64(res.Duplicates))
+	a.Stats.LateWindowDrops.Add(int64(res.LateWindowDrops))
+	a.Stats.Finalized.Add(int64(res.Finalized))
 	byOffset := map[int64]*broker.Record{}
 	for _, r := range recs {
 		byOffset[r.Offset] = r
@@ -161,6 +213,16 @@ func (a *Aggregator) Handle(ctx context.Context, tp broker.TopicPartition, recs 
 		a.Stats.Conflicts.Add(1)
 		detail := fmt.Sprintf("identity %s/%s already applied with semantic hash %s; this record has %s", cf.TenantID, cf.EventID, cf.ExistingHash, cf.NewHash)
 		l, lerr := a.letter(ctx, byOffset[cf.Offset], ReasonIdentityConflict, detail, state.Contribution{TenantID: cf.TenantID, EventID: cf.EventID})
+		if lerr != nil {
+			return 0, lerr
+		}
+		letters = append(letters, l)
+	}
+	for _, lt := range res.Late {
+		a.Stats.Late.Add(1)
+		detail := fmt.Sprintf("event_time %s: every window containing it is final (watermark %s, end_of_input %t)",
+			lt.Contribution.EventTime.UTC().Format(time.RFC3339Nano), lt.Watermark.UTC().Format(time.RFC3339Nano), lt.EndOfInput)
+		l, lerr := a.letter(ctx, byOffset[lt.Contribution.Offset], ReasonLateEvent, detail, lt.Contribution)
 		if lerr != nil {
 			return 0, lerr
 		}
@@ -176,7 +238,8 @@ func (a *Aggregator) Handle(ctx context.Context, tp broker.TopicPartition, recs 
 			}
 			if err != nil {
 				// The state commit is durable; the retry re-reports the same
-				// conflicts (the inbox is unchanged) and republishes.
+				// conflicts and late events (neither changed the inbox) and
+				// republishes.
 				a.Stats.DLQFailures.Add(1)
 				return 0, fmt.Errorf("aggregator: dead letter not acknowledged: %w", err)
 			}
@@ -199,11 +262,18 @@ func (a *Aggregator) publishWithoutOriginal(ctx context.Context, l *broker.Recor
 }
 
 func (a *Aggregator) apply(ctx context.Context, tp broker.TopicPartition, epoch int64, cs []state.Contribution, next int64) (state.ApplyResult, error) {
-	res, err := a.store.Apply(ctx, state.Batch{Stage: a.cfg.StateStage, Partition: tp, Epoch: epoch, WindowSize: a.cfg.WindowSize, Contributions: cs, NextOffset: next})
+	res, err := a.store.Apply(ctx, state.Batch{Stage: a.cfg.StateStage, Partition: tp, Epoch: epoch, Window: a.cfg.Window,
+		MaxOpenWindows: a.cfg.MaxOpenWindows, Contributions: cs, NextOffset: next})
 	switch {
 	case errors.Is(err, state.ErrFenced):
 		a.Stats.Fenced.Add(1)
 		return res, fmt.Errorf("aggregator: %s epoch %d: %w", tp, epoch, consumer.ErrFenced)
+	case errors.Is(err, state.ErrStateLimit):
+		a.Stats.LimitErrors.Add(1)
+		return res, fmt.Errorf("aggregator: %s: more than %d open windows for a tenant (raise max_open_windows or lower allowed_lateness): %w", tp, a.cfg.MaxOpenWindows, err)
+	case errors.Is(err, state.ErrOwnership):
+		a.Stats.OwnershipErrors.Add(1)
+		return res, fmt.Errorf("aggregator: %s: aggregation key seen on two partitions (was the topic repartitioned?): %w", tp, err)
 	case err != nil && !errors.Is(err, state.ErrData):
 		a.Stats.StoreErrors.Add(1)
 	}
@@ -233,6 +303,9 @@ func (a *Aggregator) isolate(ctx context.Context, tp broker.TopicPartition, epoc
 		total.Applied += res.Applied
 		total.Duplicates += res.Duplicates
 		total.Conflicts = append(total.Conflicts, res.Conflicts...)
+		total.Late = append(total.Late, res.Late...)
+		total.LateWindowDrops += res.LateWindowDrops
+		total.Finalized += res.Finalized
 	}
 	// Record progress for the whole batch (including dead-lettered records).
 	if _, err := a.apply(ctx, tp, epoch, nil, next); err != nil {

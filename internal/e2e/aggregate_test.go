@@ -21,6 +21,7 @@ import (
 	"github.com/M-amir1998/StreamForge/internal/state"
 	"github.com/M-amir1998/StreamForge/internal/state/statetest"
 	"github.com/M-amir1998/StreamForge/internal/topics"
+	"github.com/M-amir1998/StreamForge/internal/window"
 )
 
 const aggGroup = "sf-aggregator"
@@ -49,6 +50,30 @@ func genEvents(prefix string, n int) []genEvent {
 			cpu: int64(i*37) % 100, memHalf: int64(i*11) % 99, unhealthy: i%9 == 0, at: t0.Add(time.Duration(i) * 450 * time.Millisecond)}
 	}
 	return out
+}
+
+// genDisordered is genEvents with event-time disorder: about a fifth of the
+// events are up to 4s early, one in twenty up to 40s early (late for small
+// lateness), deterministic per index.
+func genDisordered(prefix string, n int) []genEvent {
+	gs := genEvents(prefix, n)
+	for i := range gs {
+		switch h := (i * 7919) % 100; {
+		case h < 5:
+			gs[i].at = gs[i].at.Add(-time.Duration((i*104729)%40_000) * time.Millisecond)
+		case h < 25:
+			gs[i].at = gs[i].at.Add(-time.Duration((i*1299709)%4_000) * time.Millisecond)
+		}
+	}
+	return gs
+}
+
+func (g genEvent) metrics(cpu int64) []state.Metric {
+	unhealthy := int64(0)
+	if g.unhealthy {
+		unhealthy = 1_000_000
+	}
+	return []state.Metric{{Name: "cpu_pct", Micro: cpu * 1_000_000}, {Name: "mem_pct", Micro: g.memHalf*1_000_000 + 500_000}, {Name: "unhealthy", Micro: unhealthy}}
 }
 
 func (g genEvent) envelope(cpuOverride int64) *event.Envelope {
@@ -80,19 +105,42 @@ func normalize(t *testing.T, p *pipeline.Pipeline, env *event.Envelope) *broker.
 	return &broker.Record{Topic: topics.Normalized, Key: o.Output.PartitionKey(), Value: v}
 }
 
-// expected computes the windows from the generator's integers (independent of
-// the pipeline, the aggregator's conversion and the store).
-func expected(gs []genEvent, size time.Duration) *statetest.Oracle {
-	o := statetest.NewOracle(size)
+// expectedFromLog replays the normalized log through the oracle the way the
+// store sees it: per partition, in offset order, with watermarks per
+// (partition, tenant). Values come from the generator's integers; only the
+// identity (event id) and semantic hash are read from the records, to tell
+// an original from a conflicting version (which aggInput publishes with
+// cpu+1). It returns the oracle and the ids it judged late.
+func expectedFromLog(t *testing.T, b *memory.Broker, gs []genEvent, spec window.Spec) (*statetest.Oracle, map[string]bool) {
+	t.Helper()
+	byID := map[string]genEvent{}
 	for _, g := range gs {
-		unhealthy := int64(0)
-		if g.unhealthy {
-			unhealthy = 1_000_000
-		}
-		o.Add(state.Contribution{TenantID: g.tenant, EventID: g.id, SemanticHash: "x", AggregationKey: "infra.health|" + g.host, EventTime: g.at,
-			Metrics: []state.Metric{{Name: "cpu_pct", Micro: g.cpu * 1_000_000}, {Name: "mem_pct", Micro: g.memHalf*1_000_000 + 500_000}, {Name: "unhealthy", Micro: unhealthy}}})
+		byID[g.id] = g
 	}
-	return o
+	o := statetest.NewSpecOracle(spec)
+	late := map[string]bool{}
+	first := map[string]string{} // id -> semantic hash of the first (original) record
+	for p := range int32(2) {
+		for _, r := range b.Records(topics.Normalized, p) {
+			n, err := pipeline.DecodeNormalized(r.Value)
+			if err != nil {
+				t.Fatal(err)
+			}
+			g := byID[n.EventID]
+			cpu := g.cpu
+			if h, ok := first[n.EventID]; !ok {
+				first[n.EventID] = n.SemanticHash
+			} else if h != n.SemanticHash {
+				cpu = (g.cpu + 1) % 100
+			}
+			c := state.Contribution{TenantID: g.tenant, EventID: g.id, SemanticHash: n.SemanticHash, AggregationKey: "infra.health|" + g.host,
+				EventTime: g.at, Metrics: g.metrics(cpu), Offset: r.Offset}
+			if o.AddPart(p, c) == "late" {
+				late[g.id] = true
+			}
+		}
+	}
+	return o, late
 }
 
 // aggInput publishes the normalized stream: every event once, every 10th
@@ -130,12 +178,28 @@ type aggMember struct {
 
 func startAggregator(t *testing.T, b *memory.Broker, store state.Store, stage string) *aggMember {
 	t.Helper()
-	agg, err := aggregator.New(aggregator.Config{StateStage: stage, WindowSize: time.Minute, Owner: t.Name()}, store, b.Producer(), nil)
+	return startAggregatorWith(t, b, store, stage, statetest.Lenient(time.Minute), 40)
+}
+
+// aggConfig is the aggregator configuration of the scenarios.
+func aggConfig(t *testing.T, stage string, spec window.Spec) aggregator.Config {
+	return aggregator.Config{StateStage: stage, Topic: topics.Normalized, Window: spec, MaxOpenWindows: 1000,
+		MaxFutureSkew: 24 * time.Hour, Owner: t.Name()}
+}
+
+func startAggregatorWith(t *testing.T, b *memory.Broker, store state.Store, stage string, spec window.Spec, maxBatch int) *aggMember {
+	t.Helper()
+	// The generator's event times are fixed in 2026, so "now" is pinned to
+	// keep the future-skew check deterministic.
+	agg, err := aggregator.New(aggConfig(t, stage, spec), store, b.Producer(), func() time.Time { return t0.Add(time.Hour) })
 	if err != nil {
 		t.Fatal(err)
 	}
+	if err := agg.Register(context.Background()); err != nil {
+		t.Fatal(err)
+	}
 	m := &aggMember{agg: agg, done: make(chan error, 1)}
-	cfg := consumer.Config{PollWait: 20 * time.Millisecond, CommitInterval: 10 * time.Millisecond, MaxBatch: 40,
+	cfg := consumer.Config{PollWait: 20 * time.Millisecond, CommitInterval: 10 * time.Millisecond, MaxBatch: maxBatch,
 		DrainTimeout: 200 * time.Millisecond, Retry: retry.Policy{Initial: 2 * time.Millisecond, Max: 20 * time.Millisecond}}
 	m.rt = consumer.New(cfg, agg, func(l broker.GroupListener) (broker.GroupConsumer, error) {
 		mc, err := b.NewConsumer(aggGroup, []string{topics.Normalized}, l, memory.ResetEarliest)
@@ -218,7 +282,7 @@ func (h *hookStore) Apply(ctx context.Context, b state.Batch) (state.ApplyResult
 
 func checkAggregates(t *testing.T, b *memory.Broker, store state.Store, stage string, gs []genEvent, conflicts int) {
 	t.Helper()
-	o := expected(gs, time.Minute)
+	o, _ := expectedFromLog(t, b, gs, statetest.Lenient(time.Minute))
 	o.Check(t, store, stage, "tenant-a")
 	o.Check(t, store, stage, "tenant-b")
 	if n, _ := store.InboxCount(context.Background(), stage); n != int64(len(gs)) {
@@ -246,6 +310,77 @@ func checkAggregates(t *testing.T, b *memory.Broker, store state.Store, stage st
 // against PostgreSQL.
 func aggregationScenarios(t *testing.T, open func(t *testing.T) state.Store) {
 	const n = 600
+
+	// Disordered input with late events, a crash after a state commit, a
+	// takeover and a rebalance, with members using different batch sizes
+	// (7, 1 and 100): results must equal the per-partition sequential oracle,
+	// i.e. not depend on batch boundaries, crashes or ownership changes.
+	t.Run("event_time_late_events_crash_rebalance", func(t *testing.T) {
+		store := open(t)
+		stage := aggStage(t)
+		spec := window.Spec{Size: 30 * time.Second, Slide: 10 * time.Second, OutOfOrder: 2 * time.Second, Lateness: 3 * time.Second}
+		b := newBroker(t, 2)
+		gs := genDisordered("late", n)
+		aggInput(t, b, gs)
+		o, late := expectedFromLog(t, b, gs, spec)
+		if len(late) == 0 || o.Drops <= o.Late*spec.Overlap() {
+			t.Fatalf("input does not exercise the late policy: late %d drops %d", len(late), o.Drops)
+		}
+		frozen := make(chan struct{})
+		var once sync.Once
+		hs := &hookStore{Store: store, target: gs[n/2].id, after: func(ctx context.Context) error {
+			once.Do(func() { close(frozen) })
+			<-ctx.Done()
+			return ctx.Err()
+		}}
+		m1 := startAggregatorWith(t, b, hs, stage, spec, 7)
+		select {
+		case <-frozen:
+		case <-time.After(10 * time.Second):
+			t.Fatal("crash point not reached")
+		}
+		m1.crash(t, b)
+		m2 := startAggregatorWith(t, b, store, stage, spec, 1)
+		waitFor(t, "m2 progressing", 5*time.Second, func() bool { return m2.agg.Stats.Applied.Load() > 0 })
+		m3 := startAggregatorWith(t, b, store, stage, spec, 100) // rebalance
+		waitFor(t, "all committed", 30*time.Second, aggCommitted(b))
+		m2.stop(t, true)
+		m3.stop(t, true)
+		o.Check(t, store, stage, "tenant-a")
+		o.Check(t, store, stage, "tenant-b")
+		if n, _ := store.InboxCount(context.Background(), stage); n != int64(o.Applied) {
+			t.Fatalf("inbox %d, want %d", n, o.Applied)
+		}
+		ms, err := store.Watermarks(context.Background(), stage)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, m := range ms {
+			if want := o.OpenWindows(m.Partition, m.TenantID); m.OpenWindows != want {
+				t.Fatalf("stream %d/%s: %d open windows, want %d", m.Partition, m.TenantID, m.OpenWindows, want)
+			}
+		}
+		// Every late event is dead-lettered at least once; nothing else is
+		// dead-lettered as late.
+		gotLate := map[string]bool{}
+		for _, r := range b.AllRecords(topics.DLQ) {
+			d, err := dlq.Decode(r.Value)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if d.ReasonCode == aggregator.ReasonLateEvent {
+				gotLate[d.EventID] = true
+			}
+		}
+		if len(gotLate) != len(late) {
+			t.Fatalf("%d distinct late dead letters, oracle judged %d late", len(gotLate), len(late))
+		}
+		for id := range late {
+			if !gotLate[id] {
+				t.Fatalf("late event %s not dead-lettered", id)
+			}
+		}
+	})
 
 	t.Run("steady_with_duplicates_and_rebalance", func(t *testing.T) {
 		store := open(t)

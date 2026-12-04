@@ -73,7 +73,10 @@ func TestIngestProcessorAggregatorKafkaPostgres(t *testing.T) {
 
 	// Event times inside one known minute, in the recent past (accepted by the time policy).
 	minute := time.Now().UTC().Truncate(time.Minute).Add(-2 * time.Minute)
-	o := statetest.NewOracle(time.Minute)
+	// The service's own window definition; events are in order per key, so
+	// none is late and the input partition does not affect the result.
+	o := statetest.NewSpecOracle(acfg.Window())
+	o.AnyPartition = true
 	var events []string
 	for i := range 30 {
 		id := fmt.Sprintf("agg-%d-%d", run, i)

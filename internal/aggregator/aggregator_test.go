@@ -16,6 +16,7 @@ import (
 	"github.com/M-amir1998/StreamForge/internal/state"
 	"github.com/M-amir1998/StreamForge/internal/state/statetest"
 	"github.com/M-amir1998/StreamForge/internal/topics"
+	"github.com/M-amir1998/StreamForge/internal/window"
 )
 
 var (
@@ -45,7 +46,18 @@ type env struct {
 	ctx   context.Context
 }
 
+// testConfig: 1-minute tumbling windows, 10s disorder, 30s allowed lateness.
+func testConfig() Config {
+	return Config{StateStage: "agg.v1", Topic: topics.Normalized, Window: window.Tumbling(time.Minute, 10*time.Second, 30*time.Second),
+		MaxOpenWindows: 100, MaxFutureSkew: 5 * time.Minute, Owner: "test"}
+}
+
 func setup(t *testing.T, store state.Store, prod func(broker.Producer) broker.Producer) *env {
+	t.Helper()
+	return setupCfg(t, testConfig(), store, prod)
+}
+
+func setupCfg(t *testing.T, cfg Config, store state.Store, prod func(broker.Producer) broker.Producer) *env {
 	t.Helper()
 	b := memory.New(memory.Config{})
 	for _, name := range []string{topics.Normalized, topics.DLQ} {
@@ -57,8 +69,11 @@ func setup(t *testing.T, store state.Store, prod func(broker.Producer) broker.Pr
 	if prod != nil {
 		p = prod(p)
 	}
-	a, err := New(Config{StateStage: "agg.v1", WindowSize: time.Minute, Owner: "test"}, store, p, func() time.Time { return base })
+	a, err := New(cfg, store, p, func() time.Time { return base })
 	if err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Register(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	ep, err := a.StartSession(context.Background(), tp)
@@ -254,19 +269,24 @@ func (f *failingProducer) Produce(ctx context.Context, rs ...*broker.Record) []b
 func TestDLQUnavailableFailsClosedAndRetryIsIdempotent(t *testing.T) {
 	var fp *failingProducer
 	e := setup(t, state.NewMemory(), func(p broker.Producer) broker.Producer { fp = &failingProducer{Producer: p, down: true}; return fp })
-	batch := recs(normalized(t, "t1", "e1", "d", base, 1), []byte(`garbage`))
+	batch := recs(normalized(t, "t1", "e1", "d", base, 1), []byte(`garbage`),
+		normalized(t, "t1", "e2", "d", base.Add(2*time.Minute), 1),  // finalizes [0,1m)
+		normalized(t, "t1", "e3", "d", base.Add(10*time.Second), 1)) // late
 	if n, err := e.agg.Handle(e.ctx, tp, batch); n != 0 || err == nil {
 		t.Fatalf("%d %v", n, err)
 	}
+	// The state commit happened; the late event was not recorded, so the
+	// retry judges it late again and republishes its dead letter.
 	fp.down = false
-	if n, err := e.agg.Handle(e.ctx, tp, batch); n != 2 || err != nil {
+	if n, err := e.agg.Handle(e.ctx, tp, batch); n != 4 || err != nil {
 		t.Fatalf("retry: %d %v", n, err)
 	}
-	if ws := e.window(t, "t1"); ws[0].Count != 1 {
+	if ws := e.window(t, "t1"); ws[0].Count != 1 || ws[0].Status != window.Final {
 		t.Fatalf("applied twice: %+v", ws)
 	}
-	if ls := e.dlq(t); len(ls) != 1 {
-		t.Fatalf("dead letters %d", len(ls))
+	ls := e.dlq(t)
+	if len(ls) != 2 || ls[0].ReasonCode != ReasonInvalidNormalized || ls[1].ReasonCode != ReasonLateEvent || ls[1].EventID != "e3" {
+		t.Fatalf("dead letters %+v", ls)
 	}
 }
 
@@ -302,9 +322,23 @@ func TestStateRejectedRecordIsIsolated(t *testing.T) {
 }
 
 func TestConfigValidate(t *testing.T) {
-	for _, c := range []Config{{}, {StateStage: "s", WindowSize: 1500 * time.Millisecond, Owner: "o"}, {StateStage: "s", WindowSize: time.Minute}} {
+	if err := testConfig().Validate(); err != nil {
+		t.Fatal(err)
+	}
+	for name, mut := range map[string]func(*Config){
+		"stage":    func(c *Config) { c.StateStage = "" },
+		"topic":    func(c *Config) { c.Topic = "" },
+		"window":   func(c *Config) { c.Window.Size = 1500 * time.Millisecond },
+		"slide":    func(c *Config) { c.Window.Slide = 7 * time.Second },
+		"open":     func(c *Config) { c.MaxOpenWindows = 0 },
+		"skew":     func(c *Config) { c.MaxFutureSkew = 0 },
+		"skew-max": func(c *Config) { c.MaxFutureSkew = 25 * time.Hour },
+		"owner":    func(c *Config) { c.Owner = "" },
+	} {
+		c := testConfig()
+		mut(&c)
 		if c.Validate() == nil {
-			t.Fatalf("%+v accepted", c)
+			t.Fatalf("%s: %+v accepted", name, c)
 		}
 	}
 }
@@ -343,5 +377,90 @@ func TestOversizedDeadLetterFallsBackWithoutOriginal(t *testing.T) {
 	ls := e.dlq(t)
 	if len(ls) != 1 || !ls[0].OriginalTruncated || ls[0].Original != nil || ls[0].ReasonCode != ReasonInvalidNormalized {
 		t.Fatalf("dead letters %+v", ls)
+	}
+}
+
+func TestLateEventsAreDeadLetteredNotApplied(t *testing.T) {
+	e := setup(t, state.NewMemory(), nil)
+	batch := recs(
+		normalized(t, "t1", "e1", "d", base.Add(5*time.Second), 1),
+		normalized(t, "t1", "e2", "d", base.Add(65*time.Second), 2),  // wm 55s
+		normalized(t, "t1", "e3", "d", base.Add(50*time.Second), 4),  // out of order, on time
+		normalized(t, "t1", "e4", "d", base.Add(100*time.Second), 8), // wm 90s: [0,1m) final (end 60s + lateness 30s)
+		normalized(t, "t1", "e5", "d", base.Add(59*time.Second), 16), // late
+	)
+	if n, err := e.agg.Handle(e.ctx, tp, batch); n != 5 || err != nil {
+		t.Fatalf("%d %v", n, err)
+	}
+	ws := e.window(t, "t1")
+	if len(ws) != 2 || ws[0].Count != 2 || state.FormatMicro(ws[0].Sum) != "5.000000" || ws[0].Status != window.Final || ws[1].Status != window.Open {
+		t.Fatalf("windows %+v", ws)
+	}
+	ls := e.dlq(t)
+	if len(ls) != 1 || ls[0].ReasonCode != ReasonLateEvent || ls[0].EventID != "e5" || ls[0].SourceOffset != 4 ||
+		!strings.Contains(ls[0].ErrorDetail, "watermark 2026-03-01T10:01:30Z") || ls[0].Original == nil {
+		t.Fatalf("dead letters %+v", ls)
+	}
+	if e.agg.Stats.Late.Load() != 1 || e.agg.Stats.Finalized.Load() != 1 || e.agg.Stats.LateWindowDrops.Load() != 1 {
+		t.Fatalf("stats late %d finalized %d drops %d", e.agg.Stats.Late.Load(), e.agg.Stats.Finalized.Load(), e.agg.Stats.LateWindowDrops.Load())
+	}
+	// Replay (crash before the offset commit): state unchanged, the late
+	// event is dead-lettered again (at-least-once, same identity and offset).
+	if n, err := e.agg.Handle(e.ctx, tp, batch); n != 5 || err != nil {
+		t.Fatalf("replay %d %v", n, err)
+	}
+	if ws2 := e.window(t, "t1"); ws2[0].Revision != ws[0].Revision || ws2[1].Revision != ws[1].Revision {
+		t.Fatalf("replay changed state %+v", ws2)
+	}
+	if ls = e.dlq(t); len(ls) != 2 || ls[1].EventID != "e5" {
+		t.Fatalf("dead letters after replay %+v", ls)
+	}
+}
+
+func TestFutureEventTimeIsDeadLettered(t *testing.T) {
+	e := setup(t, state.NewMemory(), nil)
+	batch := recs(
+		normalized(t, "t1", "e1", "d", base.Add(time.Hour), 1), // now is base, skew 5m
+		normalized(t, "t1", "e2", "d", base.Add(5*time.Second), 2),
+	)
+	if n, err := e.agg.Handle(e.ctx, tp, batch); n != 2 || err != nil {
+		t.Fatalf("%d %v", n, err)
+	}
+	// The rejected event did not advance the watermark: e2 is on time.
+	if ws := e.window(t, "t1"); len(ws) != 1 || ws[0].Count != 1 || ws[0].Status != window.Open {
+		t.Fatalf("windows %+v", ws)
+	}
+	ls := e.dlq(t)
+	if len(ls) != 1 || ls[0].ReasonCode != ReasonFutureEventTime || ls[0].EventID != "e1" || e.agg.Stats.FutureEvents.Load() != 1 {
+		t.Fatalf("dead letters %+v", ls)
+	}
+}
+
+func TestOpenWindowLimitStallsThePartition(t *testing.T) {
+	cfg := testConfig()
+	cfg.MaxOpenWindows = 2
+	e := setupCfg(t, cfg, state.NewMemory(), nil)
+	// Three open window rows (one per device) for one tenant.
+	batch := recs(normalized(t, "t1", "e1", "d1", base, 1), normalized(t, "t1", "e2", "d2", base, 1), normalized(t, "t1", "e3", "d3", base, 1))
+	n, err := e.agg.Handle(e.ctx, tp, batch)
+	if n != 0 || !errors.Is(err, state.ErrStateLimit) || e.agg.Stats.LimitErrors.Load() != 1 {
+		t.Fatalf("%d %v", n, err)
+	}
+	if len(e.window(t, "t1")) != 0 || len(e.dlq(t)) != 0 {
+		t.Fatal("a rejected batch changed state")
+	}
+}
+
+func TestChangedWindowDefinitionIsRefused(t *testing.T) {
+	store := state.NewMemory()
+	setup(t, store, nil)
+	cfg := testConfig()
+	cfg.Window.Lateness = time.Minute
+	a, err := New(cfg, store, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Register(context.Background()); !errors.Is(err, state.ErrStageMismatch) {
+		t.Fatalf("want ErrStageMismatch, got %v", err)
 	}
 }

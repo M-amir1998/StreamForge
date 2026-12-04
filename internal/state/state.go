@@ -7,16 +7,20 @@
 // Correctness model (one Apply call = one transaction):
 //  1. verify the caller's ownership epoch for (stage, partition) under a row
 //     lock; a superseded epoch fails with ErrFenced and changes nothing;
-//  2. insert each contribution's identity (tenant, stage, event_id) with its
-//     semantic hash into the inbox; identities already present are
-//     duplicates (same hash) or conflicts (different hash) and contribute
-//     nothing;
-//  3. add only newly inserted contributions to their window accumulators;
-//  4. advance partition progress monotonically;
-//  5. commit. Only then may the consumer commit the input offsets.
+//  2. walk the batch in offset order (see Plan). Each contribution is a
+//     duplicate (identity already applied with the same semantic hash), a
+//     conflict (same identity, different hash: never applied), late (every
+//     window it belongs to is final for its tenant's watermark: not applied,
+//     not recorded) or applied to its non-final windows, advancing the
+//     tenant's watermark;
+//  3. insert applied identities into the inbox, fold them into the window
+//     accumulators, advance watermarks, mark windows final whose end plus
+//     allowed lateness the watermark has passed, advance partition progress;
+//  4. commit. Only then may the consumer commit the input offsets.
 //
-// Replaying an already applied batch (crash before the offset commit, an
-// ambiguous commit, a rebalance) therefore changes nothing.
+// Every decision is a function of the partition's input sequence in offset
+// order, so results do not depend on how the input was split into batches,
+// and replaying an already applied batch changes nothing.
 package state
 
 import (
@@ -31,6 +35,7 @@ import (
 
 	"github.com/M-amir1998/StreamForge/internal/broker"
 	"github.com/M-amir1998/StreamForge/internal/event"
+	"github.com/M-amir1998/StreamForge/internal/window"
 )
 
 // Errors.
@@ -42,6 +47,18 @@ var (
 	ErrData = errors.New("state: record rejected by the store")
 	// ErrNotFound: no such row.
 	ErrNotFound = errors.New("state: not found")
+	// ErrOwnership: a window already belongs to another partition (the
+	// input is not partitioned by aggregation key, e.g. the topic was
+	// repartitioned). Processing stops rather than merge state.
+	ErrOwnership = errors.New("state: window owned by another partition")
+	// ErrStateLimit: the batch would exceed the open-window limit of a
+	// (partition, tenant). Nothing is applied; the partition stalls until the
+	// limit is raised or windows finalize.
+	ErrStateLimit = errors.New("state: open-window limit exceeded")
+	// ErrStageMismatch: the stage was registered with a different definition.
+	ErrStageMismatch = errors.New("state: stage registered with a different definition")
+	// ErrNotRegistered: Apply for a stage that was never registered.
+	ErrNotRegistered = errors.New("state: stage not registered")
 )
 
 // MicroScale is the fixed-point scale of metric values (6 decimal places,
@@ -184,13 +201,32 @@ func WindowStart(t time.Time, size time.Duration) time.Time {
 	return time.UnixMicro(q * s).UTC()
 }
 
-// Batch is the unit of one Apply transaction.
+// StageDef is the immutable definition of a processing stage. Changing the
+// window definition changes results, so it requires a new stage name.
+type StageDef struct {
+	Name   string
+	Topic  string // the input topic whose partitions own the windows
+	Window window.Spec
+}
+
+// Validate checks the definition.
+func (d StageDef) Validate() error {
+	if d.Name == "" || len(d.Name) > 128 || d.Topic == "" {
+		return errors.New("state: stage name (1..128 bytes) and topic are required")
+	}
+	return d.Window.Validate()
+}
+
+// Batch is the unit of one Apply transaction. Contributions are in offset
+// order (they are sorted by Offset defensively).
 type Batch struct {
-	Stage         string
-	Partition     broker.TopicPartition
-	Epoch         int64
-	WindowSize    time.Duration
-	Contributions []Contribution
+	Stage     string
+	Partition broker.TopicPartition
+	Epoch     int64
+	Window    window.Spec // must equal the registered definition
+	// MaxOpenWindows bounds non-final windows per (partition, tenant).
+	MaxOpenWindows int64
+	Contributions  []Contribution
 	// NextOffset is the offset after the last input of the batch (progress).
 	NextOffset int64
 }
@@ -201,11 +237,22 @@ type Conflict struct {
 	Offset                                   int64
 }
 
+// Late is a contribution that was not applied because every window it
+// belongs to was already final.
+type Late struct {
+	Contribution Contribution
+	Watermark    time.Time // the tenant's watermark when it was judged (zero with EndOfInput)
+	EndOfInput   bool
+}
+
 // ApplyResult summarizes an Apply.
 type ApplyResult struct {
-	Applied    int // contributions that changed window state
-	Duplicates int // identity already applied with the same hash (or repeated in the batch)
-	Conflicts  []Conflict
+	Applied         int // contributions that changed window state
+	Duplicates      int // identity already applied with the same hash
+	Conflicts       []Conflict
+	Late            []Late
+	LateWindowDrops int // (event, window) pairs skipped because the window was final
+	Finalized       int // windows that became final in this transaction
 }
 
 // WindowKey identifies one accumulator.
@@ -220,14 +267,32 @@ type WindowKey struct {
 
 // Window is an accumulator. Values are in micro-units.
 type Window struct {
-	Key       WindowKey
-	EventType string
-	Entity    string
-	Count     int64
-	Sum       *big.Int
-	Min       *big.Int
-	Max       *big.Int
-	Revision  int64
+	Key         WindowKey
+	End         time.Time
+	Partition   int32 // owning input partition; -1 for rows written before ownership was recorded
+	EventType   string
+	Entity      string
+	Count       int64
+	Sum         *big.Int
+	Min         *big.Int
+	Max         *big.Int
+	Revision    int64
+	Status      window.Status
+	FinalizedBy string // "watermark" or "end_of_input" when final
+}
+
+// Finalization causes.
+const (
+	FinalizedByWatermark  = "watermark"
+	FinalizedByEndOfInput = "end_of_input"
+)
+
+// StreamMark is the watermark state of one (partition, tenant) stream.
+type StreamMark struct {
+	Partition   int32
+	TenantID    string
+	Mark        window.Mark
+	OpenWindows int64
 }
 
 // Progress is a partition's durable processing position.
@@ -238,13 +303,22 @@ type Progress struct {
 
 // Store is the authoritative state store.
 type Store interface {
+	// Register records a stage definition, or verifies that it equals the
+	// recorded one (ErrStageMismatch otherwise). Idempotent.
+	Register(ctx context.Context, d StageDef) error
 	// Acquire makes owner the owner of (stage, partition) and returns a new,
 	// strictly larger epoch. Every Apply carrying an older epoch fails.
 	Acquire(ctx context.Context, stage string, tp broker.TopicPartition, owner string) (int64, error)
 	// Apply runs one batch transaction (see the package documentation).
 	Apply(ctx context.Context, b Batch) (ApplyResult, error)
+	// EndOfInput declares the stage's input complete: every open window
+	// becomes final (FinalizedByEndOfInput) and every later contribution is
+	// late. It returns the number of windows it finalized. Irreversible.
+	EndOfInput(ctx context.Context, stage string) (int64, error)
 	// Windows lists a tenant's accumulators of a stage, ordered by key.
 	Windows(ctx context.Context, stage, tenantID string, limit int) ([]Window, error)
+	// Watermarks lists the watermark state of every stream of a stage.
+	Watermarks(ctx context.Context, stage string) ([]StreamMark, error)
 	// Progress returns a partition's progress (ErrNotFound if none).
 	Progress(ctx context.Context, stage string, tp broker.TopicPartition) (Progress, error)
 	// InboxCount returns the number of applied identities of a stage (tests, reconciliation).
@@ -259,35 +333,12 @@ func FormatMicroInt(m int64) string { return FormatMicro(big.NewInt(m)) }
 // (store implementations use it; it is not part of the public API).
 type Delta struct {
 	Key       WindowKey
+	End       time.Time
 	EventType string
 	Entity    string
 	Count     int64
 	Sum       *big.Int
 	Min, Max  int64
-}
-
-// WindowDeltas groups newly applied contributions by accumulator, ordered by
-// key so concurrent transactions lock rows in the same order.
-func WindowDeltas(stage string, size time.Duration, cs []Contribution) []*Delta {
-	idx := map[WindowKey]*Delta{}
-	var out []*Delta
-	for _, c := range cs {
-		start := WindowStart(c.EventTime, size)
-		for _, m := range c.Metrics {
-			k := WindowKey{TenantID: c.TenantID, Stage: stage, AggregationKey: c.AggregationKey, Metric: m.Name, Size: size, Start: start}
-			d := idx[k]
-			if d == nil {
-				d = &Delta{Key: k, EventType: c.EventType, Entity: c.Entity, Sum: new(big.Int), Min: m.Micro, Max: m.Micro}
-				idx[k] = d
-				out = append(out, d)
-			}
-			d.Count++
-			d.Sum.Add(d.Sum, big.NewInt(m.Micro))
-			d.Min, d.Max = min(d.Min, m.Micro), max(d.Max, m.Micro)
-		}
-	}
-	sort.Slice(out, func(i, j int) bool { return lessKey(out[i].Key, out[j].Key) })
-	return out
 }
 
 func lessKey(a, b WindowKey) bool {
@@ -305,60 +356,126 @@ func lessKey(a, b WindowKey) bool {
 	}
 }
 
-// Prepared is a validated batch with in-batch repetitions resolved.
-type Prepared struct {
-	Unique     []Contribution // first occurrence per identity, ordered by (tenant, event_id)
-	Duplicates int
-	Conflicts  []Conflict
-}
-
-// Prepare validates the batch header and (if validate) every contribution,
-// and resolves identities repeated inside the batch. Stores call it before
-// opening a transaction.
-func Prepare(b *Batch, validate bool) (Prepared, error) {
-	var p Prepared
+// Validate checks the batch header and (if contributions) every
+// contribution. Stores call it before opening a transaction.
+func (b *Batch) Validate(contributions bool) error {
 	if b.Stage == "" || len(b.Stage) > 128 || b.Epoch <= 0 || b.NextOffset < 0 {
-		return p, fmt.Errorf("state: invalid batch header (stage %q, epoch %d)", b.Stage, b.Epoch)
+		return fmt.Errorf("state: invalid batch header (stage %q, epoch %d)", b.Stage, b.Epoch)
 	}
-	if b.WindowSize < time.Second || b.WindowSize > 7*24*time.Hour || b.WindowSize%time.Second != 0 {
-		return p, fmt.Errorf("state: window size %s must be whole seconds in [1s,7d]", b.WindowSize)
+	if err := b.Window.Validate(); err != nil {
+		return fmt.Errorf("state: %w", err)
 	}
-	seen := map[[2]string]string{}
-	for i := range b.Contributions {
-		c := b.Contributions[i]
-		if validate {
-			if err := c.Validate(); err != nil {
-				return p, fmt.Errorf("contribution %d (offset %d): %w", i, c.Offset, err)
+	if b.MaxOpenWindows <= 0 {
+		return errors.New("state: max open windows must be positive")
+	}
+	if contributions {
+		for i := range b.Contributions {
+			if err := b.Contributions[i].Validate(); err != nil {
+				return fmt.Errorf("contribution %d (offset %d): %w", i, b.Contributions[i].Offset, err)
 			}
 		}
-		id := [2]string{c.TenantID, c.EventID}
-		if h, ok := seen[id]; ok {
+	}
+	return nil
+}
+
+// Identity is a contribution's deduplication key within a stage.
+type Identity struct{ TenantID, EventID string }
+
+// Identities returns the distinct identities of the batch.
+func (b *Batch) Identities() []Identity {
+	seen := map[Identity]bool{}
+	var out []Identity
+	for _, c := range b.Contributions {
+		id := Identity{c.TenantID, c.EventID}
+		if !seen[id] {
+			seen[id] = true
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
+// Tenants returns the distinct tenants of the batch, sorted.
+func (b *Batch) Tenants() []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, c := range b.Contributions {
+		if !seen[c.TenantID] {
+			seen[c.TenantID] = true
+			out = append(out, c.TenantID)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// Plan is the outcome of walking a batch in offset order.
+type Plan struct {
+	Result  ApplyResult // Applied/Duplicates/Conflicts/Late/LateWindowDrops
+	Applied []Contribution
+	Deltas  []*Delta               // per accumulator, sorted by key
+	Marks   map[string]window.Mark // tenant -> mark after the batch (tenants with applied events)
+	MaxTime time.Time              // latest applied event time
+}
+
+// MakePlan resolves every contribution of b in offset order. existing maps
+// identities already in the inbox to their semantic hash; marks holds the
+// current mark of each tenant of the partition; ended reports end of input.
+// It is pure: stores apply the returned plan in one transaction.
+func MakePlan(b *Batch, existing map[Identity]string, marks map[string]window.Mark, ended bool) Plan {
+	cs := append([]Contribution(nil), b.Contributions...)
+	sort.SliceStable(cs, func(i, j int) bool { return cs[i].Offset < cs[j].Offset })
+	p := Plan{Marks: map[string]window.Mark{}}
+	applied := map[Identity]string{}
+	idx := map[WindowKey]*Delta{}
+	for _, c := range cs {
+		id := Identity{c.TenantID, c.EventID}
+		h, ok := existing[id]
+		if !ok {
+			h, ok = applied[id]
+		}
+		if ok {
 			if h == c.SemanticHash {
-				p.Duplicates++
+				p.Result.Duplicates++
 			} else {
-				p.Conflicts = append(p.Conflicts, Conflict{TenantID: c.TenantID, EventID: c.EventID, ExistingHash: h, NewHash: c.SemanticHash, Offset: c.Offset})
+				p.Result.Conflicts = append(p.Result.Conflicts, Conflict{TenantID: c.TenantID, EventID: c.EventID, ExistingHash: h, NewHash: c.SemanticHash, Offset: c.Offset})
 			}
 			continue
 		}
-		seen[id] = c.SemanticHash
-		p.Unique = append(p.Unique, c)
-	}
-	sort.SliceStable(p.Unique, func(i, j int) bool {
-		if p.Unique[i].TenantID != p.Unique[j].TenantID {
-			return p.Unique[i].TenantID < p.Unique[j].TenantID
+		m, touched := p.Marks[c.TenantID]
+		if !touched {
+			m = marks[c.TenantID]
 		}
-		return p.Unique[i].EventID < p.Unique[j].EventID
-	})
-	return p, nil
-}
-
-// MaxEventTime returns the latest event time of cs (zero if empty).
-func MaxEventTime(cs []Contribution) time.Time {
-	var t time.Time
-	for _, c := range cs {
-		if c.EventTime.After(t) {
-			t = c.EventTime
+		m.EndOfInput = ended
+		d := b.Window.Decide(c.EventTime, m)
+		p.Result.LateWindowDrops += d.Dropped
+		if d.Late() {
+			wm, _ := b.Window.Watermark(m)
+			p.Result.Late = append(p.Result.Late, Late{Contribution: c, Watermark: wm, EndOfInput: ended})
+			continue
+		}
+		applied[id] = c.SemanticHash
+		p.Applied = append(p.Applied, c)
+		p.Marks[c.TenantID] = m.Advance(c.EventTime)
+		if c.EventTime.After(p.MaxTime) {
+			p.MaxTime = c.EventTime
+		}
+		for _, start := range d.Apply {
+			for _, mt := range c.Metrics {
+				k := WindowKey{TenantID: c.TenantID, Stage: b.Stage, AggregationKey: c.AggregationKey, Metric: mt.Name, Size: b.Window.Size, Start: start}
+				dl := idx[k]
+				if dl == nil {
+					dl = &Delta{Key: k, End: b.Window.End(start), EventType: c.EventType, Entity: c.Entity, Sum: new(big.Int), Min: mt.Micro, Max: mt.Micro}
+					idx[k] = dl
+					p.Deltas = append(p.Deltas, dl)
+				}
+				dl.Count++
+				dl.Sum.Add(dl.Sum, big.NewInt(mt.Micro))
+				dl.Min, dl.Max = min(dl.Min, mt.Micro), max(dl.Max, mt.Micro)
+			}
 		}
 	}
-	return t
+	sort.Slice(p.Deltas, func(i, j int) bool { return lessKey(p.Deltas[i].Key, p.Deltas[j].Key) })
+	p.Result.Applied = len(p.Applied)
+	return p
 }

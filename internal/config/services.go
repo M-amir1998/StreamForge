@@ -8,6 +8,7 @@ import (
 
 	"github.com/M-amir1998/StreamForge/internal/pipeline"
 	"github.com/M-amir1998/StreamForge/internal/topics"
+	"github.com/M-amir1998/StreamForge/internal/window"
 )
 
 // Common settings shared by every service.
@@ -167,6 +168,21 @@ type Aggregator struct {
 	// version: changing the window definition requires a new stage.
 	StateStage string   `json:"state_stage" env:"SF_AGG_STATE_STAGE"`
 	WindowSize Duration `json:"window_size" env:"SF_AGG_WINDOW_SIZE"`
+	// WindowSlide < WindowSize gives sliding windows; equal means tumbling.
+	WindowSlide Duration `json:"window_slide" env:"SF_AGG_WINDOW_SLIDE"`
+	// OutOfOrder is the disorder bound: watermark = max event time − out_of_order.
+	OutOfOrder Duration `json:"out_of_order" env:"SF_AGG_OUT_OF_ORDER"`
+	// AllowedLateness keeps a window updatable after the watermark passed its end.
+	AllowedLateness Duration `json:"allowed_lateness" env:"SF_AGG_ALLOWED_LATENESS"`
+	// MaxOpenWindows bounds non-final window rows per (partition, tenant).
+	MaxOpenWindows int64 `json:"max_open_windows" env:"SF_AGG_MAX_OPEN_WINDOWS"`
+	// MaxFutureSkew dead-letters events later than now + skew.
+	MaxFutureSkew Duration `json:"max_future_skew" env:"SF_AGG_MAX_FUTURE_SKEW"`
+}
+
+// Window returns the configured window definition.
+func (c *Aggregator) Window() window.Spec {
+	return window.Spec{Size: c.WindowSize.Duration, Slide: c.WindowSlide.Duration, OutOfOrder: c.OutOfOrder.Duration, Lateness: c.AllowedLateness.Duration}
 }
 
 // DefaultAggregator returns the aggregator defaults.
@@ -179,7 +195,11 @@ func DefaultAggregator() Aggregator {
 			CommitInterval: Duration{time.Second}, DrainTimeout: Duration{10 * time.Second}},
 		Postgres: Postgres{DSN: "postgres://streamforge@127.0.0.1:5432/streamforge?sslmode=disable", MaxConns: 8,
 			TxTimeout: Duration{5 * time.Second}, LockTimeout: Duration{2 * time.Second}, Migrate: true},
-		StateStage: "agg.v1", WindowSize: Duration{time.Minute},
+		// agg.v2: the event-time definition (milestone 9) is a new stage; the
+		// milestone-8 stage agg.v1 had no watermark or lateness.
+		StateStage: "agg.v2", WindowSize: Duration{time.Minute}, WindowSlide: Duration{time.Minute},
+		OutOfOrder: Duration{10 * time.Second}, AllowedLateness: Duration{time.Minute}, MaxOpenWindows: 10_000,
+		MaxFutureSkew: Duration{5 * time.Minute},
 	}
 }
 
@@ -210,9 +230,14 @@ func (c *Aggregator) Validate() error {
 	if c.StateStage == "" || len(c.StateStage) > 128 {
 		return errors.New("config: state_stage must be 1..128 bytes")
 	}
-	w := c.WindowSize.Duration
-	if w < time.Second || w > 7*24*time.Hour || w%time.Second != 0 {
-		return errors.New("config: window_size must be whole seconds in [1s,7d]")
+	if err := c.Window().Validate(); err != nil {
+		return fmt.Errorf("config: %w", err)
+	}
+	if c.MaxOpenWindows < 1 || c.MaxOpenWindows > 10_000_000 {
+		return errors.New("config: max_open_windows must be in [1,10000000]")
+	}
+	if c.MaxFutureSkew.Duration <= 0 || c.MaxFutureSkew.Duration > 24*time.Hour {
+		return errors.New("config: max_future_skew must be in (0,24h]")
 	}
 	return nil
 }

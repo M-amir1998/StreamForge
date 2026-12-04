@@ -20,6 +20,7 @@ import (
 	"github.com/M-amir1998/StreamForge/internal/retry"
 	"github.com/M-amir1998/StreamForge/internal/state"
 	"github.com/M-amir1998/StreamForge/internal/state/postgres/pgtest"
+	"github.com/M-amir1998/StreamForge/internal/state/statetest"
 	"github.com/M-amir1998/StreamForge/internal/topics"
 )
 
@@ -100,8 +101,13 @@ func TestKafkaPostgresCrashReplay(t *testing.T) {
 	}
 	stage := aggStage(t)
 	start := func(st state.Store, gate *commitGate) (*consumer.Runtime, *aggregator.Aggregator, context.CancelFunc, chan error) {
-		agg, err := aggregator.New(aggregator.Config{StateStage: stage, WindowSize: time.Minute, Owner: "it"}, st, prod, nil)
+		acfg := aggConfig(t, stage, statetest.Lenient(time.Minute))
+		acfg.Topic = topic // the stage is registered for this test's input topic
+		agg, err := aggregator.New(acfg, st, prod, func() time.Time { return t0.Add(time.Hour) })
 		if err != nil {
+			t.Fatal(err)
+		}
+		if err := agg.Register(context.Background()); err != nil {
 			t.Fatal(err)
 		}
 		rt := consumer.New(consumer.Config{MaxBatch: 100, CommitInterval: 50 * time.Millisecond, DrainTimeout: time.Second,
@@ -168,4 +174,16 @@ func TestKafkaPostgresCrashReplay(t *testing.T) {
 	}
 	t.Logf("kafka+postgres crash replay: %d records (%d unique), member 1 applied %d before the crash, member 2 applied %d and skipped %d replayed duplicates, %d commits; windows equal the oracle",
 		len(recs), n, agg1.Stats.Applied.Load(), agg2.Stats.Applied.Load(), agg2.Stats.Duplicates.Load(), rt2.Stats.Commits.Load())
+}
+
+// expected computes the windows from the generator's integers (independent of
+// the pipeline, the aggregator's conversion and the store), for lenient
+// windows when the input partitions are unknown.
+func expected(gs []genEvent, size time.Duration) *statetest.Oracle {
+	o := statetest.NewOracle(size)
+	o.AnyPartition = true
+	for _, g := range gs {
+		o.Add(state.Contribution{TenantID: g.tenant, EventID: g.id, SemanticHash: "x", AggregationKey: "infra.health|" + g.host, EventTime: g.at, Metrics: g.metrics(g.cpu)})
+	}
+	return o
 }

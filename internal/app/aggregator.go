@@ -60,10 +60,16 @@ func RunAggregator(ctx context.Context, cfg config.Aggregator, log *slog.Logger)
 		return err
 	}
 	host, _ := os.Hostname()
-	agg, err := aggregator.New(aggregator.Config{StateStage: cfg.StateStage, WindowSize: cfg.WindowSize.Duration,
+	agg, err := aggregator.New(aggregator.Config{StateStage: cfg.StateStage, Topic: topics.Normalized, Window: cfg.Window(),
+		MaxOpenWindows: cfg.MaxOpenWindows, MaxFutureSkew: cfg.MaxFutureSkew.Duration,
 		Owner: fmt.Sprintf("%s/%d", host, os.Getpid())}, store, tr.Producer, nil)
 	if err != nil {
 		return err
+	}
+	// Fails when the stage exists with another window definition: changing
+	// the definition requires a new state_stage.
+	if err := agg.Register(ctx); err != nil {
+		return fmt.Errorf("aggregator: register stage %s: %w", cfg.StateStage, err)
 	}
 	rt := consumer.New(rcfg, agg, func(l broker.GroupListener) (broker.GroupConsumer, error) {
 		return tr.NewConsumer(cfg.Consumer.Group, []string{topics.Normalized}, l)
@@ -76,13 +82,18 @@ func RunAggregator(ctx context.Context, cfg config.Aggregator, log *slog.Logger)
 	mux.HandleFunc("GET /status", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"group": cfg.Consumer.Group, "state_stage": cfg.StateStage, "window_size": cfg.WindowSize.String(), "partitions": rt.Status(),
+			"group": cfg.Consumer.Group, "state_stage": cfg.StateStage, "partitions": rt.Status(),
+			"window": map[string]string{"size": cfg.WindowSize.String(), "slide": cfg.WindowSlide.String(), "out_of_order": cfg.OutOfOrder.String(),
+				"allowed_lateness": cfg.AllowedLateness.String()},
 			"stats": map[string]int64{
 				"handled": rt.Stats.Handled.Load(), "handler_errors": rt.Stats.HandlerErrors.Load(), "commits": rt.Stats.Commits.Load(),
 				"commit_errors": rt.Stats.CommitErrors.Load(), "pauses": rt.Stats.Pauses.Load(), "fenced_sessions": rt.Stats.FencedSessions.Load(),
 				"applied": agg.Stats.Applied.Load(), "duplicates": agg.Stats.Duplicates.Load(), "conflicts": agg.Stats.Conflicts.Load(),
 				"invalid": agg.Stats.Invalid.Load(), "state_rejected": agg.Stats.StateRejected.Load(), "store_errors": agg.Stats.StoreErrors.Load(),
 				"dlq_failures": agg.Stats.DLQFailures.Load(), "sessions": agg.Stats.Sessions.Load(),
+				"late": agg.Stats.Late.Load(), "late_window_drops": agg.Stats.LateWindowDrops.Load(), "finalized": agg.Stats.Finalized.Load(),
+				"future_events": agg.Stats.FutureEvents.Load(), "limit_errors": agg.Stats.LimitErrors.Load(),
+				"ownership_errors": agg.Stats.OwnershipErrors.Load(),
 			},
 		})
 	})
@@ -97,11 +108,12 @@ func RunAggregator(ctx context.Context, cfg config.Aggregator, log *slog.Logger)
 	})
 	g.Go(func() error {
 		health.SetReady(true)
-		log.Info("aggregator ready", "group", cfg.Consumer.Group, "state_stage", cfg.StateStage, "window_size", cfg.WindowSize.String())
+		log.Info("aggregator ready", "group", cfg.Consumer.Group, "state_stage", cfg.StateStage, "window_size", cfg.WindowSize.String(),
+			"window_slide", cfg.WindowSlide.String(), "out_of_order", cfg.OutOfOrder.String(), "allowed_lateness", cfg.AllowedLateness.String())
 		err := rt.Run(gctx)
 		health.SetReady(false)
 		log.Info("aggregator stopped", "applied", agg.Stats.Applied.Load(), "duplicates", agg.Stats.Duplicates.Load(),
-			"conflicts", agg.Stats.Conflicts.Load(), "invalid", agg.Stats.Invalid.Load(), "commits", rt.Stats.Commits.Load(),
+			"conflicts", agg.Stats.Conflicts.Load(), "invalid", agg.Stats.Invalid.Load(), "late", agg.Stats.Late.Load(), "commits", rt.Stats.Commits.Load(),
 			"fenced_sessions", rt.Stats.FencedSessions.Load(), "drain_timeouts", rt.Stats.DrainTimeouts.Load())
 		tr.Producer.Close()
 		sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cfg.ShutdownTimeout.Duration)

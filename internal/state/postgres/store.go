@@ -2,10 +2,11 @@
 //
 // Transactions run at READ COMMITTED. Correctness does not rely on snapshot
 // isolation: the ownership row is locked FOR UPDATE for the whole
-// transaction (serializing state changes per partition and fencing stale
-// owners), the inbox primary key decides first-writer-wins for identities,
-// and accumulator updates are atomic in-place upserts. Keys are written in a
-// fixed order so concurrent transactions acquire row locks consistently.
+// transaction (serializing all state changes of a partition, including its
+// watermarks, and fencing stale owners), the inbox primary key decides
+// first-writer-wins for identities, and accumulator updates are atomic
+// in-place upserts. Keys are written in a fixed order so concurrent
+// transactions acquire row locks consistently.
 package postgres
 
 import (
@@ -22,6 +23,7 @@ import (
 
 	"github.com/M-amir1998/StreamForge/internal/broker"
 	"github.com/M-amir1998/StreamForge/internal/state"
+	"github.com/M-amir1998/StreamForge/internal/window"
 )
 
 // Config configures the pool.
@@ -110,6 +112,53 @@ func (s *Store) Ping(ctx context.Context) error { return s.pool.Ping(ctx) }
 // Close implements state.Store.
 func (s *Store) Close() { s.pool.Close() }
 
+func ms(d time.Duration) int64 { return d.Milliseconds() }
+
+type stageRow struct {
+	def   state.StageDef
+	ended bool
+}
+
+func scanStage(row pgx.Row, name string) (stageRow, error) {
+	var r stageRow
+	var size, slide, ooo, late int64
+	var ended *time.Time
+	err := row.Scan(&r.def.Topic, &size, &slide, &ooo, &late, &ended)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return r, state.ErrNotRegistered
+	}
+	if err != nil {
+		return r, err
+	}
+	r.def.Name = name
+	r.def.Window = window.Spec{Size: time.Duration(size) * time.Millisecond, Slide: time.Duration(slide) * time.Millisecond,
+		OutOfOrder: time.Duration(ooo) * time.Millisecond, Lateness: time.Duration(late) * time.Millisecond}
+	r.ended = ended != nil
+	return r, nil
+}
+
+const stageCols = `topic, window_size_ms, slide_ms, out_of_order_ms, lateness_ms, end_of_input_at`
+
+// Register implements state.Store.
+func (s *Store) Register(ctx context.Context, d state.StageDef) error {
+	if err := d.Validate(); err != nil {
+		return err
+	}
+	w := d.Window
+	if _, err := s.pool.Exec(ctx, `INSERT INTO sf_stage (stage, topic, window_size_ms, slide_ms, out_of_order_ms, lateness_ms)
+		VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (stage) DO NOTHING`, d.Name, d.Topic, ms(w.Size), ms(w.Slide), ms(w.OutOfOrder), ms(w.Lateness)); err != nil {
+		return classify(err)
+	}
+	r, err := scanStage(s.pool.QueryRow(ctx, `SELECT `+stageCols+` FROM sf_stage WHERE stage = $1`, d.Name), d.Name)
+	if err != nil {
+		return classify(err)
+	}
+	if r.def != d {
+		return fmt.Errorf("%w: %s is registered as %+v", state.ErrStageMismatch, d.Name, r.def)
+	}
+	return nil
+}
+
 // Acquire implements state.Store.
 func (s *Store) Acquire(ctx context.Context, stage string, tp broker.TopicPartition, owner string) (int64, error) {
 	var epoch int64
@@ -124,10 +173,13 @@ func (s *Store) Acquire(ctx context.Context, stage string, tp broker.TopicPartit
 	return epoch, nil
 }
 
+// errConcurrentIdentity: another partition inserted one of the batch's
+// identities between the lookup and the insert. Transient: the retry sees it.
+var errConcurrentIdentity = errors.New("postgres: identity inserted concurrently by another partition; retry")
+
 // Apply implements state.Store.
 func (s *Store) Apply(ctx context.Context, b state.Batch) (state.ApplyResult, error) {
-	p, err := state.Prepare(&b, !s.cfg.SkipValidation)
-	if err != nil {
+	if err := b.Validate(!s.cfg.SkipValidation); err != nil {
 		return state.ApplyResult{}, err
 	}
 	ctx, cancel := context.WithTimeout(ctx, s.cfg.TxTimeout)
@@ -143,7 +195,7 @@ func (s *Store) Apply(ctx context.Context, b state.Batch) (state.ApplyResult, er
 		_ = tx.Rollback(rctx)
 		rcancel()
 	}()
-	res, err := s.applyTx(ctx, tx, b, p)
+	res, err := s.applyTx(ctx, tx, b)
 	if err != nil {
 		return state.ApplyResult{}, classify(err)
 	}
@@ -155,94 +207,107 @@ func (s *Store) Apply(ctx context.Context, b state.Batch) (state.ApplyResult, er
 	return res, nil
 }
 
-func (s *Store) applyTx(ctx context.Context, tx pgx.Tx, b state.Batch, p state.Prepared) (state.ApplyResult, error) {
+func (s *Store) applyTx(ctx context.Context, tx pgx.Tx, b state.Batch) (state.ApplyResult, error) {
+	var none state.ApplyResult
 	if _, err := tx.Exec(ctx, `SELECT set_config('lock_timeout', $1, true), set_config('statement_timeout', $2, true)`,
 		fmt.Sprintf("%dms", s.cfg.LockTimeout.Milliseconds()), fmt.Sprintf("%dms", s.cfg.TxTimeout.Milliseconds())); err != nil {
-		return state.ApplyResult{}, err
+		return none, err
 	}
 	var epoch int64
 	err := tx.QueryRow(ctx, `SELECT epoch FROM sf_partition_owner WHERE stage = $1 AND topic = $2 AND partition = $3 FOR UPDATE`,
 		b.Stage, b.Partition.Topic, b.Partition.Partition).Scan(&epoch)
 	if errors.Is(err, pgx.ErrNoRows) || err == nil && epoch != b.Epoch {
-		return state.ApplyResult{}, state.ErrFenced
+		return none, state.ErrFenced
 	}
 	if err != nil {
-		return state.ApplyResult{}, err
+		return none, err
 	}
-	res := state.ApplyResult{Duplicates: p.Duplicates, Conflicts: append([]state.Conflict(nil), p.Conflicts...)}
+	// The stage row is read after the ownership lock: EndOfInput takes every
+	// ownership lock of the stage before setting end_of_input_at.
+	st, err := scanStage(tx.QueryRow(ctx, `SELECT `+stageCols+` FROM sf_stage WHERE stage = $1`, b.Stage), b.Stage)
+	if err != nil {
+		return none, err
+	}
+	if st.def.Window != b.Window || st.def.Topic != b.Partition.Topic {
+		return none, state.ErrStageMismatch
+	}
+	part := b.Partition.Partition
 
-	// 1. Inbox: first writer wins per identity.
-	n := len(p.Unique)
-	tenants, ids, hashes, nids := make([]string, n), make([]string, n), make([]string, n), make([]string, n)
-	times, ingested, offs := make([]time.Time, n), make([]time.Time, n), make([]int64, n)
-	for i, c := range p.Unique {
-		tenants[i], ids[i], hashes[i], nids[i], times[i], ingested[i], offs[i] = c.TenantID, c.EventID, c.SemanticHash, c.NormalizedID, c.EventTime.UTC(), c.IngestedAt.UTC(), c.Offset
-	}
-	inserted := map[[2]string]bool{}
-	if n > 0 {
-		rows, err := tx.Query(ctx, `
-			INSERT INTO sf_inbox (tenant_id, stage, event_id, semantic_hash, normalized_id, event_time, ingested_at, source_topic, source_partition, source_offset)
-			SELECT u.t, $2, u.e, u.h, u.n, u.et, u.it, $3, $4, u.o
-			FROM unnest($1::text[], $5::text[], $6::text[], $7::text[], $8::timestamptz[], $9::timestamptz[], $10::bigint[]) AS u(t, e, h, n, et, it, o)
-			ON CONFLICT DO NOTHING
-			RETURNING tenant_id, event_id`,
-			tenants, b.Stage, b.Partition.Topic, b.Partition.Partition, ids, hashes, nids, times, ingested, offs)
-		if err != nil {
-			return res, err
+	// Inputs of the plan: identities already applied, current marks.
+	existing := map[state.Identity]string{}
+	if ids := b.Identities(); len(ids) > 0 {
+		ts, es := make([]string, len(ids)), make([]string, len(ids))
+		for i, id := range ids {
+			ts[i], es[i] = id.TenantID, id.EventID
 		}
-		for rows.Next() {
-			var t, e string
-			if err := rows.Scan(&t, &e); err != nil {
-				rows.Close()
-				return res, err
-			}
-			inserted[[2]string{t, e}] = true
-		}
-		rows.Close()
-		if err := rows.Err(); err != nil {
-			return res, err
-		}
-	}
-
-	// 2. Identities that were not inserted: duplicate or conflict.
-	var fresh []state.Contribution
-	var oldT, oldE []string
-	byID := map[[2]string]state.Contribution{}
-	for _, c := range p.Unique {
-		k := [2]string{c.TenantID, c.EventID}
-		if inserted[k] {
-			fresh = append(fresh, c)
-			continue
-		}
-		oldT, oldE = append(oldT, c.TenantID), append(oldE, c.EventID)
-		byID[k] = c
-	}
-	if len(oldT) > 0 {
 		rows, err := tx.Query(ctx, `
 			SELECT i.tenant_id, i.event_id, i.semantic_hash FROM sf_inbox i
 			JOIN unnest($1::text[], $2::text[]) AS u(t, e) ON i.tenant_id = u.t AND i.event_id = u.e
-			WHERE i.stage = $3`, oldT, oldE, b.Stage)
+			WHERE i.stage = $3`, ts, es, b.Stage)
 		if err != nil {
-			return res, err
+			return none, err
 		}
 		for rows.Next() {
-			var t, e, h string
-			if err := rows.Scan(&t, &e, &h); err != nil {
+			var id state.Identity
+			var h string
+			if err := rows.Scan(&id.TenantID, &id.EventID, &h); err != nil {
 				rows.Close()
-				return res, err
+				return none, err
 			}
-			c := byID[[2]string{t, e}]
-			if h == c.SemanticHash {
-				res.Duplicates++
-			} else {
-				res.Conflicts = append(res.Conflicts, state.Conflict{TenantID: t, EventID: e, ExistingHash: h, NewHash: c.SemanticHash, Offset: c.Offset})
-			}
+			existing[id] = h
 		}
 		rows.Close()
 		if err := rows.Err(); err != nil {
-			return res, err
+			return none, err
 		}
 	}
+	marks := map[string]window.Mark{}
+	open := map[string]int64{}
+	if tenants := b.Tenants(); len(tenants) > 0 {
+		rows, err := tx.Query(ctx, `SELECT tenant_id, max_event_time, open_windows FROM sf_watermark
+			WHERE stage = $1 AND partition = $2 AND tenant_id = ANY($3::text[])`, b.Stage, part, tenants)
+		if err != nil {
+			return none, err
+		}
+		for rows.Next() {
+			var t string
+			var mx time.Time
+			var n int64
+			if err := rows.Scan(&t, &mx, &n); err != nil {
+				rows.Close()
+				return none, err
+			}
+			marks[t], open[t] = window.Mark{MaxEventTime: mx.UTC()}, n
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return none, err
+		}
+	}
+	p := state.MakePlan(&b, existing, marks, st.ended)
+	res := p.Result
+
+	// 1. Inbox: applied identities only (late events are not recorded).
+	if n := len(p.Applied); n > 0 {
+		tenants, ids, hashes, nids := make([]string, n), make([]string, n), make([]string, n), make([]string, n)
+		times, ingested, offs := make([]time.Time, n), make([]time.Time, n), make([]int64, n)
+		for i, c := range sortedByIdentity(p.Applied) {
+			tenants[i], ids[i], hashes[i], nids[i], times[i], ingested[i], offs[i] = c.TenantID, c.EventID, c.SemanticHash, c.NormalizedID, c.EventTime.UTC(), c.IngestedAt.UTC(), c.Offset
+		}
+		tag, err := tx.Exec(ctx, `
+			INSERT INTO sf_inbox (tenant_id, stage, event_id, semantic_hash, normalized_id, event_time, ingested_at, source_topic, source_partition, source_offset)
+			SELECT u.t, $2, u.e, u.h, u.n, u.et, u.it, $3, $4, u.o
+			FROM unnest($1::text[], $5::text[], $6::text[], $7::text[], $8::timestamptz[], $9::timestamptz[], $10::bigint[]) AS u(t, e, h, n, et, it, o)
+			ON CONFLICT DO NOTHING`,
+			tenants, b.Stage, b.Partition.Topic, part, ids, hashes, nids, times, ingested, offs)
+		if err != nil {
+			return none, err
+		}
+		if tag.RowsAffected() != int64(n) {
+			return none, errConcurrentIdentity
+		}
+	}
+	// 2. Conflicts (idempotent).
 	if len(res.Conflicts) > 0 {
 		k := len(res.Conflicts)
 		ct, ce, ceh, cch, co := make([]string, k), make([]string, k), make([]string, k), make([]string, k), make([]int64, k)
@@ -252,43 +317,121 @@ func (s *Store) applyTx(ctx context.Context, tx pgx.Tx, b state.Batch, p state.P
 		if _, err := tx.Exec(ctx, `
 			INSERT INTO sf_inbox_conflict (tenant_id, stage, event_id, existing_hash, conflicting_hash, source_partition, source_offset)
 			SELECT u.t, $2, u.e, u.eh, u.ch, $3, u.o FROM unnest($1::text[], $4::text[], $5::text[], $6::text[], $7::bigint[]) AS u(t, e, eh, ch, o)
-			ON CONFLICT DO NOTHING`, ct, b.Stage, b.Partition.Partition, ce, ceh, cch, co); err != nil {
-			return res, err
+			ON CONFLICT DO NOTHING`, ct, b.Stage, part, ce, ceh, cch, co); err != nil {
+			return none, err
 		}
 	}
-
-	// 3. Accumulators: only newly applied contributions, in key order.
-	ds := state.WindowDeltas(b.Stage, b.WindowSize, fresh)
-	if len(ds) > 0 {
-		k := len(ds)
+	// 3. Accumulators, in key order. A row owned by another partition (or
+	// already final) is not updated, which the row count reveals.
+	created := map[string]int64{}
+	if k := len(p.Deltas); k > 0 {
 		wt, wk, wm, wet, wen, ws, wmin, wmax := make([]string, k), make([]string, k), make([]string, k), make([]string, k), make([]string, k), make([]string, k), make([]string, k), make([]string, k)
-		wst, wc := make([]time.Time, k), make([]int64, k)
-		for i, d := range ds {
-			wt[i], wk[i], wm[i], wst[i] = d.Key.TenantID, d.Key.AggregationKey, d.Key.Metric, d.Key.Start
+		wst, wend, wc := make([]time.Time, k), make([]time.Time, k), make([]int64, k)
+		for i, d := range p.Deltas {
+			wt[i], wk[i], wm[i], wst[i], wend[i] = d.Key.TenantID, d.Key.AggregationKey, d.Key.Metric, d.Key.Start, d.End
 			wet[i], wen[i], wc[i] = d.EventType, d.Entity, d.Count
 			ws[i], wmin[i], wmax[i] = state.FormatMicro(d.Sum), state.FormatMicroInt(d.Min), state.FormatMicroInt(d.Max)
 		}
-		if _, err := tx.Exec(ctx, `
-			INSERT INTO sf_window_state (tenant_id, stage, aggregation_key, metric, window_size_ms, window_start, event_type, entity, count, sum, min, max)
-			SELECT u.t, $2, u.k, u.m, $3, u.ws, u.et, u.en, u.c, u.s::numeric, u.mn::numeric, u.mx::numeric
-			FROM unnest($1::text[], $4::text[], $5::text[], $6::timestamptz[], $7::text[], $8::text[], $9::bigint[], $10::text[], $11::text[], $12::text[])
-			     AS u(t, k, m, ws, et, en, c, s, mn, mx)
+		rows, err := tx.Query(ctx, `
+			INSERT INTO sf_window_state (tenant_id, stage, aggregation_key, metric, window_size_ms, window_start, window_end, partition, event_type, entity, count, sum, min, max)
+			SELECT u.t, $2, u.k, u.m, $3, u.ws, u.we, $13, u.et, u.en, u.c, u.s::numeric, u.mn::numeric, u.mx::numeric
+			FROM unnest($1::text[], $4::text[], $5::text[], $6::timestamptz[], $7::timestamptz[], $8::text[], $9::text[], $10::bigint[], $11::text[], $12::text[], $14::text[])
+			     AS u(t, k, m, ws, we, et, en, c, s, mn, mx)
 			ON CONFLICT (tenant_id, stage, aggregation_key, metric, window_size_ms, window_start) DO UPDATE SET
 				count = sf_window_state.count + EXCLUDED.count,
 				sum = sf_window_state.sum + EXCLUDED.sum,
 				min = LEAST(sf_window_state.min, EXCLUDED.min),
 				max = GREATEST(sf_window_state.max, EXCLUDED.max),
 				revision = sf_window_state.revision + 1,
-				last_update = now()`,
-			wt, b.Stage, b.WindowSize.Milliseconds(), wk, wm, wst, wet, wen, wc, ws, wmin, wmax); err != nil {
-			return res, err
+				last_update = now()
+			WHERE sf_window_state.partition IS NOT DISTINCT FROM EXCLUDED.partition AND sf_window_state.finalized_at IS NULL
+			RETURNING tenant_id, (xmax = 0) AS inserted`,
+			wt, b.Stage, ms(b.Window.Size), wk, wm, wst, wend, wet, wen, wc, ws, wmin, part, wmax)
+		if err != nil {
+			return none, err
+		}
+		n := 0
+		for rows.Next() {
+			var t string
+			var ins bool
+			if err := rows.Scan(&t, &ins); err != nil {
+				rows.Close()
+				return none, err
+			}
+			n++
+			if ins {
+				created[t]++
+			}
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return none, err
+		}
+		if n != k {
+			return none, state.ErrOwnership
 		}
 	}
-
-	// 4. Progress, monotonic.
+	// 4. Watermarks of the streams with applied events; finalize; limits.
+	if len(p.Marks) > 0 {
+		var mt []string
+		var mx []time.Time
+		var mc []int64
+		for t, mk := range p.Marks {
+			mt, mx, mc = append(mt, t), append(mx, mk.MaxEventTime.UTC()), append(mc, created[t])
+		}
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO sf_watermark (stage, partition, tenant_id, max_event_time, open_windows)
+			SELECT $1, $2, u.t, u.mx, u.c FROM unnest($3::text[], $4::timestamptz[], $5::bigint[]) AS u(t, mx, c)
+			ON CONFLICT (stage, partition, tenant_id) DO UPDATE SET
+				max_event_time = GREATEST(sf_watermark.max_event_time, EXCLUDED.max_event_time),
+				open_windows = sf_watermark.open_windows + EXCLUDED.open_windows,
+				updated_at = now()`, b.Stage, part, mt, mx, mc); err != nil {
+			return none, err
+		}
+		// A window is final once watermark >= end + lateness, i.e.
+		// end <= max_event_time - out_of_order - lateness.
+		cut := make([]time.Time, len(mt))
+		for i, t := range mt {
+			cut[i] = p.Marks[t].MaxEventTime.Add(-b.Window.OutOfOrder - b.Window.Lateness).UTC()
+		}
+		rows, err := tx.Query(ctx, `
+			WITH fin AS (
+				UPDATE sf_window_state w SET finalized_at = now(), finalized_by = 'watermark'
+				FROM unnest($3::text[], $4::timestamptz[]) AS u(t, cut)
+				WHERE w.stage = $1 AND w.partition = $2 AND w.tenant_id = u.t AND w.finalized_at IS NULL AND w.window_end <= u.cut
+				RETURNING w.tenant_id
+			), cnt AS (SELECT tenant_id, count(*) AS n FROM fin GROUP BY tenant_id)
+			UPDATE sf_watermark m SET open_windows = m.open_windows - cnt.n
+			FROM cnt WHERE m.stage = $1 AND m.partition = $2 AND m.tenant_id = cnt.tenant_id
+			RETURNING cnt.n`, b.Stage, part, mt, cut)
+		if err != nil {
+			return none, err
+		}
+		for rows.Next() {
+			var n int64
+			if err := rows.Scan(&n); err != nil {
+				rows.Close()
+				return none, err
+			}
+			res.Finalized += int(n)
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return none, err
+		}
+		var over bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM sf_watermark WHERE stage = $1 AND partition = $2 AND tenant_id = ANY($3::text[]) AND open_windows > $4)`,
+			b.Stage, part, mt, b.MaxOpenWindows).Scan(&over); err != nil {
+			return none, err
+		}
+		if over {
+			return none, state.ErrStateLimit
+		}
+	}
+	// 5. Progress, monotonic.
 	var maxET *time.Time
-	if t := state.MaxEventTime(b.Contributions); !t.IsZero() {
-		u := t.UTC()
+	if !p.MaxTime.IsZero() {
+		u := p.MaxTime.UTC()
 		maxET = &u
 	}
 	if _, err := tx.Exec(ctx, `
@@ -296,20 +439,60 @@ func (s *Store) applyTx(ctx context.Context, tx pgx.Tx, b state.Batch, p state.P
 		ON CONFLICT (stage, topic, partition) DO UPDATE SET
 			next_offset = GREATEST(sf_partition_progress.next_offset, EXCLUDED.next_offset),
 			max_event_time = GREATEST(sf_partition_progress.max_event_time, EXCLUDED.max_event_time),
-			updated_at = now()`, b.Stage, b.Partition.Topic, b.Partition.Partition, b.NextOffset, maxET); err != nil {
-		return res, err
+			updated_at = now()`, b.Stage, b.Partition.Topic, part, b.NextOffset, maxET); err != nil {
+		return none, err
 	}
-	res.Applied = len(fresh)
 	return res, nil
 }
 
-// classify maps PostgreSQL errors: data and integrity violations are
-// record-level (state.ErrData); everything else (connection, timeout,
-// serialization, deadlock, lock timeout) is transient and retried by the
-// caller.
-func classify(err error) error {
-	if err == nil || errors.Is(err, state.ErrFenced) {
+func sortedByIdentity(cs []state.Contribution) []state.Contribution {
+	out := append([]state.Contribution(nil), cs...)
+	for i := 1; i < len(out); i++ { // insertion sort keeps this dependency-free and stable
+		for j := i; j > 0 && (out[j].TenantID < out[j-1].TenantID || out[j].TenantID == out[j-1].TenantID && out[j].EventID < out[j-1].EventID); j-- {
+			out[j], out[j-1] = out[j-1], out[j]
+		}
+	}
+	return out
+}
+
+// EndOfInput implements state.Store.
+func (s *Store) EndOfInput(ctx context.Context, stage string) (int64, error) {
+	var n int64
+	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		// Serialize with in-flight batches: take every ownership lock first.
+		if _, err := tx.Exec(ctx, `SELECT 1 FROM sf_partition_owner WHERE stage = $1 ORDER BY topic, partition FOR UPDATE`, stage); err != nil {
+			return err
+		}
+		tag, err := tx.Exec(ctx, `UPDATE sf_stage SET end_of_input_at = COALESCE(end_of_input_at, now()) WHERE stage = $1`, stage)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() == 0 {
+			return state.ErrNotRegistered
+		}
+		tag, err = tx.Exec(ctx, `UPDATE sf_window_state SET finalized_at = now(), finalized_by = 'end_of_input' WHERE stage = $1 AND finalized_at IS NULL`, stage)
+		if err != nil {
+			return err
+		}
+		n = tag.RowsAffected()
+		_, err = tx.Exec(ctx, `UPDATE sf_watermark SET open_windows = 0, updated_at = now() WHERE stage = $1`, stage)
 		return err
+	})
+	return n, classify(err)
+}
+
+// classify maps PostgreSQL errors: data and integrity violations are
+// record-level (state.ErrData); state errors pass through; everything else
+// (connection, timeout, serialization, deadlock, lock timeout) is transient
+// and retried by the caller.
+func classify(err error) error {
+	if err == nil {
+		return nil
+	}
+	for _, e := range []error{state.ErrFenced, state.ErrOwnership, state.ErrStateLimit, state.ErrStageMismatch, state.ErrNotRegistered, state.ErrNotFound} {
+		if errors.Is(err, e) {
+			return err
+		}
 	}
 	var pe *pgconn.PgError
 	if errors.As(err, &pe) {
@@ -326,8 +509,29 @@ func (s *Store) Windows(ctx context.Context, stage, tenantID string, limit int) 
 	if limit <= 0 || limit > 100000 {
 		limit = 100000
 	}
+	st, err := scanStage(s.pool.QueryRow(ctx, `SELECT `+stageCols+` FROM sf_stage WHERE stage = $1`, stage), stage)
+	registered := err == nil
+	if err != nil && !errors.Is(err, state.ErrNotRegistered) {
+		return nil, classify(err)
+	}
+	marks := map[int32]window.Mark{}
+	mrows, err := s.pool.Query(ctx, `SELECT partition, max_event_time FROM sf_watermark WHERE stage = $1 AND tenant_id = $2`, stage, tenantID)
+	if err != nil {
+		return nil, classify(err)
+	}
+	for mrows.Next() {
+		var p int32
+		var mx time.Time
+		if err := mrows.Scan(&p, &mx); err != nil {
+			mrows.Close()
+			return nil, err
+		}
+		marks[p] = window.Mark{MaxEventTime: mx.UTC()}
+	}
+	mrows.Close()
 	rows, err := s.pool.Query(ctx, `
-		SELECT aggregation_key, metric, window_size_ms, window_start, event_type, entity, count, sum::text, min::text, max::text, revision
+		SELECT aggregation_key, metric, window_size_ms, window_start, window_end, COALESCE(partition, -1), event_type, entity, count,
+		       sum::text, min::text, max::text, revision, COALESCE(finalized_by, '')
 		FROM sf_window_state WHERE stage = $1 AND tenant_id = $2
 		ORDER BY aggregation_key COLLATE "C", metric COLLATE "C", window_size_ms, window_start
 		LIMIT $3`, stage, tenantID, limit)
@@ -340,10 +544,11 @@ func (s *Store) Windows(ctx context.Context, stage, tenantID string, limit int) 
 		var w state.Window
 		var sizeMS int64
 		var sum, mn, mx string
-		if err := rows.Scan(&w.Key.AggregationKey, &w.Key.Metric, &sizeMS, &w.Key.Start, &w.EventType, &w.Entity, &w.Count, &sum, &mn, &mx, &w.Revision); err != nil {
+		if err := rows.Scan(&w.Key.AggregationKey, &w.Key.Metric, &sizeMS, &w.Key.Start, &w.End, &w.Partition, &w.EventType, &w.Entity, &w.Count,
+			&sum, &mn, &mx, &w.Revision, &w.FinalizedBy); err != nil {
 			return nil, err
 		}
-		w.Key.TenantID, w.Key.Stage, w.Key.Size, w.Key.Start = tenantID, stage, time.Duration(sizeMS)*time.Millisecond, w.Key.Start.UTC()
+		w.Key.TenantID, w.Key.Stage, w.Key.Size, w.Key.Start, w.End = tenantID, stage, time.Duration(sizeMS)*time.Millisecond, w.Key.Start.UTC(), w.End.UTC()
 		if w.Sum, err = state.ParseDecimal(sum); err != nil {
 			return nil, err
 		}
@@ -353,7 +558,41 @@ func (s *Store) Windows(ctx context.Context, stage, tenantID string, limit int) 
 		if w.Max, err = state.ParseDecimal(mx); err != nil {
 			return nil, err
 		}
+		switch {
+		case w.FinalizedBy != "":
+			w.Status = window.Final
+		case registered:
+			mk := marks[w.Partition]
+			mk.EndOfInput = st.ended
+			w.Status = st.def.Window.StatusOf(w.Key.Start, mk)
+		default:
+			w.Status = window.Open
+		}
 		out = append(out, w)
+	}
+	return out, rows.Err()
+}
+
+// Watermarks implements state.Store.
+func (s *Store) Watermarks(ctx context.Context, stage string) ([]state.StreamMark, error) {
+	var ended bool
+	if err := s.pool.QueryRow(ctx, `SELECT end_of_input_at IS NOT NULL FROM sf_stage WHERE stage = $1`, stage).Scan(&ended); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return nil, classify(err)
+	}
+	rows, err := s.pool.Query(ctx, `SELECT partition, tenant_id, max_event_time, open_windows FROM sf_watermark WHERE stage = $1 ORDER BY partition, tenant_id COLLATE "C"`, stage)
+	if err != nil {
+		return nil, classify(err)
+	}
+	defer rows.Close()
+	var out []state.StreamMark
+	for rows.Next() {
+		var m state.StreamMark
+		var mx time.Time
+		if err := rows.Scan(&m.Partition, &m.TenantID, &mx, &m.OpenWindows); err != nil {
+			return nil, err
+		}
+		m.Mark = window.Mark{MaxEventTime: mx.UTC(), EndOfInput: ended}
+		out = append(out, m)
 	}
 	return out, rows.Err()
 }

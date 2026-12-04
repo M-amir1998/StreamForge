@@ -21,6 +21,7 @@ import (
 	"github.com/M-amir1998/StreamForge/internal/state/postgres"
 	"github.com/M-amir1998/StreamForge/internal/state/postgres/pgtest"
 	"github.com/M-amir1998/StreamForge/internal/state/statetest"
+	"github.com/M-amir1998/StreamForge/internal/window"
 )
 
 // These tests need PostgreSQL: scripts/test/integration.sh starts one and
@@ -35,6 +36,16 @@ var (
 	freshDB      = pgtest.FreshDB
 	openStore    = pgtest.Open
 )
+
+// rawStore opens a store on a fresh, unmigrated database.
+func rawStore(t *testing.T, name string) *postgres.Store {
+	s, err := postgres.Open(context.Background(), freshDB(t, name))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(s.Close)
+	return s
+}
 
 func TestPostgresContract(t *testing.T) {
 	s := openStore(t, freshDB(t, "contract"))
@@ -77,7 +88,7 @@ func TestMigrateEmptyRepeatedAndConcurrent(t *testing.T) {
 		t.Fatalf("repeat: %v %v", again, err)
 	}
 	var n int
-	if err := s.Pool().QueryRow(ctx, `SELECT count(*) FROM information_schema.tables WHERE table_name LIKE 'sf\_%'`).Scan(&n); err != nil || n != 6 {
+	if err := s.Pool().QueryRow(ctx, `SELECT count(*) FROM information_schema.tables WHERE table_name LIKE 'sf\_%'`).Scan(&n); err != nil || n != 8 {
 		t.Fatalf("tables: %d %v", n, err)
 	}
 }
@@ -92,7 +103,7 @@ func TestMigrateDetectsEditedMigration(t *testing.T) {
 }
 
 func TestFailingMigrationRollsBack(t *testing.T) {
-	s := openStore(t, freshDB(t, "failmig"))
+	s := rawStore(t, "failmig")
 	ctx := context.Background()
 	b, _ := fs.ReadFile(postgres.Migrations(), "0001_state.sql")
 	bad := fstest.MapFS{
@@ -115,7 +126,10 @@ func TestFailingMigrationRollsBack(t *testing.T) {
 	}
 }
 
-var tp0 = broker.TopicPartition{Topic: "sf.events.normalized", Partition: 0}
+var (
+	tp0     = broker.TopicPartition{Topic: statetest.Topic, Partition: 0}
+	lenient = statetest.Lenient(time.Minute)
+)
 
 // A record the database rejects after earlier statements of the same
 // transaction succeeded: nothing of the batch may remain.
@@ -124,6 +138,7 @@ func TestDatabaseErrorRollsBackWholeTransaction(t *testing.T) {
 	cfg.SkipValidation = true
 	s := openStore(t, cfg)
 	ctx := context.Background()
+	statetest.Register(t, s, "agg", lenient)
 	ep, err := s.Acquire(ctx, "agg", tp0, "a")
 	if err != nil {
 		t.Fatal(err)
@@ -134,7 +149,7 @@ func TestDatabaseErrorRollsBackWholeTransaction(t *testing.T) {
 	// key is not stored in the inbox, so the inbox insert succeeds and the
 	// window upsert fails.
 	bad := statetest.C("t1", "bad", "k\x00", at, 1)
-	_, err = s.Apply(ctx, state.Batch{Stage: "agg", Partition: tp0, Epoch: ep, WindowSize: time.Minute,
+	_, err = s.Apply(ctx, state.Batch{Stage: "agg", Partition: tp0, Epoch: ep, Window: lenient, MaxOpenWindows: 100_000,
 		Contributions: []state.Contribution{good, bad}, NextOffset: 2})
 	if !errors.Is(err, state.ErrData) || !strings.Contains(err.Error(), "22021") {
 		t.Fatalf("want ErrData with SQLSTATE 22021 (invalid byte sequence), got %v", err)
@@ -149,7 +164,7 @@ func TestDatabaseErrorRollsBackWholeTransaction(t *testing.T) {
 		t.Fatalf("windows survived rollback: %d", len(ws))
 	}
 	// The connection pool is healthy afterwards.
-	if r, err := s.Apply(ctx, state.Batch{Stage: "agg", Partition: tp0, Epoch: ep, WindowSize: time.Minute,
+	if r, err := s.Apply(ctx, state.Batch{Stage: "agg", Partition: tp0, Epoch: ep, Window: lenient, MaxOpenWindows: 100_000,
 		Contributions: []state.Contribution{good}, NextOffset: 1}); err != nil || r.Applied != 1 {
 		t.Fatalf("after rollback: %+v %v", r, err)
 	}
@@ -160,6 +175,7 @@ func TestDatabaseErrorRollsBackWholeTransaction(t *testing.T) {
 func TestFencingUnderConcurrentOwners(t *testing.T) {
 	s := openStore(t, freshDB(t, "fence"))
 	ctx := context.Background()
+	statetest.Register(t, s, "agg", lenient)
 	epA, err := s.Acquire(ctx, "agg", tp0, "a")
 	if err != nil {
 		t.Fatal(err)
@@ -182,7 +198,7 @@ func TestFencingUnderConcurrentOwners(t *testing.T) {
 			}
 			c := statetest.C("t1", fmt.Sprintf("a%d", i), "k", time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC), int64(i))
 			start := time.Now()
-			_, err := s.Apply(ctx, state.Batch{Stage: "agg", Partition: tp0, Epoch: epA, WindowSize: time.Minute,
+			_, err := s.Apply(ctx, state.Batch{Stage: "agg", Partition: tp0, Epoch: epA, Window: lenient, MaxOpenWindows: 100_000,
 				Contributions: []state.Contribution{c}, NextOffset: int64(i + 1)})
 			mu.Lock()
 			attempts = append(attempts, attempt{start, err})
@@ -231,6 +247,7 @@ func TestFencingUnderConcurrentOwners(t *testing.T) {
 func TestExplainPlans(t *testing.T) {
 	s := openStore(t, freshDB(t, "explain"))
 	ctx := context.Background()
+	statetest.Register(t, s, "agg", lenient)
 	ep, _ := s.Acquire(ctx, "agg", tp0, "a")
 	at := time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC)
 	const total, per = 20_000, 1_000
@@ -241,7 +258,7 @@ func TestExplainPlans(t *testing.T) {
 			cs = append(cs, statetest.C(fmt.Sprintf("tenant-%d", n%8), fmt.Sprintf("e%06d", n), fmt.Sprintf("dev-%d", n%50),
 				at.Add(time.Duration(n)*time.Second), int64(n)))
 		}
-		if _, err := s.Apply(ctx, state.Batch{Stage: "agg", Partition: tp0, Epoch: ep, WindowSize: time.Minute, Contributions: cs, NextOffset: int64((b + 1) * per)}); err != nil {
+		if _, err := s.Apply(ctx, state.Batch{Stage: "agg", Partition: tp0, Epoch: ep, Window: lenient, MaxOpenWindows: 100_000, Contributions: cs, NextOffset: int64((b + 1) * per)}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -256,10 +273,14 @@ func TestExplainPlans(t *testing.T) {
 		"windows_query": `EXPLAIN (ANALYZE, BUFFERS, COSTS OFF, TIMING OFF, SUMMARY OFF)
 			SELECT aggregation_key, metric, window_start FROM sf_window_state WHERE stage = 'agg' AND tenant_id = 'tenant-3'
 			ORDER BY aggregation_key COLLATE "C", metric COLLATE "C", window_size_ms, window_start LIMIT 100`,
+		// The finalization step of Apply: non-final windows of one stream up to a cut.
+		"finalize_scan": `EXPLAIN (ANALYZE, BUFFERS, COSTS OFF, TIMING OFF, SUMMARY OFF)
+			SELECT tenant_id FROM sf_window_state w WHERE w.stage = 'agg' AND w.partition = 0 AND w.tenant_id = 'tenant-3'
+			AND w.finalized_at IS NULL AND w.window_end <= '2026-03-01T00:10:00Z'`,
 	}
 	var out strings.Builder
-	fmt.Fprintf(&out, "# EXPLAIN on synthetic data: %d inbox rows, 8 tenants, 50 keys, 1-minute windows\n", total)
-	for _, name := range []string{"inbox_lookup", "windows_query"} {
+	fmt.Fprintf(&out, "# EXPLAIN on synthetic data: %d inbox rows, 8 tenants, 50 keys, 1-minute tumbling windows\n", total)
+	for _, name := range []string{"inbox_lookup", "windows_query", "finalize_scan"} {
 		rows, err := s.Pool().Query(ctx, plans[name])
 		if err != nil {
 			t.Fatal(err)
@@ -271,10 +292,13 @@ func TestExplainPlans(t *testing.T) {
 			lines = append(lines, l)
 		}
 		rows.Close()
+		if err := rows.Err(); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
 		plan := strings.Join(lines, "\n")
 		fmt.Fprintf(&out, "\n## %s\n\n%s\n", name, plan)
-		if strings.Contains(plan, "Seq Scan on sf_inbox") {
-			t.Fatalf("%s scans the inbox sequentially:\n%s", name, plan)
+		if len(lines) == 0 || strings.Contains(plan, "Seq Scan on sf_") {
+			t.Fatalf("%s: missing plan or sequential scan:\n%s", name, plan)
 		}
 	}
 	t.Log(out.String())
@@ -316,11 +340,12 @@ func TestDurability(t *testing.T) {
 		adminExec(t, base, "DROP DATABASE IF EXISTS "+db+" WITH (FORCE)")
 		adminExec(t, base, "CREATE DATABASE "+db)
 		s := openStore(t, cfg)
+		statetest.Register(t, s, "agg", lenient)
 		ep, err := s.Acquire(ctx, "agg", tp0, "a")
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := s.Apply(ctx, state.Batch{Stage: "agg", Partition: tp0, Epoch: ep, WindowSize: time.Minute, Contributions: cs, NextOffset: 500}); err != nil {
+		if _, err := s.Apply(ctx, state.Batch{Stage: "agg", Partition: tp0, Epoch: ep, Window: lenient, MaxOpenWindows: 100_000, Contributions: cs, NextOffset: 500}); err != nil {
 			t.Fatal(err)
 		}
 	case "read":
@@ -336,5 +361,70 @@ func TestDurability(t *testing.T) {
 		t.Logf("durability read phase: %d inbox rows, %d windows, next offset %d match the oracle", n, len(ws), p.NextOffset)
 	default:
 		t.Fatalf("unknown phase %q", phase)
+	}
+}
+
+// TestUpgradeFrom0001 applies only migration 0001, writes rows the way the
+// milestone-8 store did, then upgrades to the full set: the rows keep their
+// values, window_end is backfilled and the unknown partition stays NULL.
+// Legacy windows are read-only for event-time processing (a new stage name
+// is the upgrade path); an explicit end of input finalizes them.
+func TestUpgradeFrom0001(t *testing.T) {
+	s := rawStore(t, "upgrade")
+	ctx := context.Background()
+	b, _ := fs.ReadFile(postgres.Migrations(), "0001_state.sql")
+	if got, err := postgres.Migrate(ctx, s.Pool(), fstest.MapFS{"0001_state.sql": {Data: b}}); err != nil || len(got) != 1 {
+		t.Fatalf("0001 only: %v %v", got, err)
+	}
+	at := time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC)
+	for _, q := range []string{
+		`INSERT INTO sf_partition_owner (stage, topic, partition, epoch, owner) VALUES ('agg.v1', 'sf.events.normalized', 0, 3, 'm8')`,
+		`INSERT INTO sf_partition_progress (stage, topic, partition, next_offset, max_event_time) VALUES ('agg.v1', 'sf.events.normalized', 0, 2, '2026-03-01T00:00:30Z')`,
+		`INSERT INTO sf_inbox (tenant_id, stage, event_id, semantic_hash, normalized_id, event_time, ingested_at, source_topic, source_partition, source_offset)
+		 VALUES ('t1', 'agg.v1', 'e1', repeat('a', 64), 'n-e1', '2026-03-01T00:00:10Z', '2026-03-01T00:00:11Z', 'sf.events.normalized', 0, 0),
+		        ('t1', 'agg.v1', 'e2', repeat('b', 64), 'n-e2', '2026-03-01T00:00:30Z', '2026-03-01T00:00:31Z', 'sf.events.normalized', 0, 1)`,
+		`INSERT INTO sf_window_state (tenant_id, stage, aggregation_key, metric, window_size_ms, window_start, event_type, entity, count, sum, min, max)
+		 VALUES ('t1', 'agg.v1', 'k', 'value', 60000, '2026-03-01T00:00:00Z', 'reading', 'device', 2, 3.5, 1.25, 2.25)`,
+	} {
+		if _, err := s.Pool().Exec(ctx, q); err != nil {
+			t.Fatalf("seed: %v", err)
+		}
+	}
+	got, err := postgres.Migrate(ctx, s.Pool(), postgres.Migrations())
+	if err != nil || len(got) == 0 || got[0] != 2 {
+		t.Fatalf("upgrade: %v %v", got, err)
+	}
+	var end time.Time
+	var part *int32
+	if err := s.Pool().QueryRow(ctx, `SELECT window_end, partition FROM sf_window_state WHERE stage = 'agg.v1'`).Scan(&end, &part); err != nil ||
+		!end.Equal(at.Add(time.Minute)) || part != nil {
+		t.Fatalf("backfill: end %v partition %v %v", end, part, err)
+	}
+	ws, err := s.Windows(ctx, "agg.v1", "t1", 0)
+	if err != nil || len(ws) != 1 || ws[0].Partition != -1 || ws[0].Count != 2 || state.FormatMicro(ws[0].Sum) != "3.500000" || ws[0].Status != window.Open {
+		t.Fatalf("legacy window after upgrade: %+v %v", ws, err)
+	}
+	if n, _ := s.InboxCount(ctx, "agg.v1"); n != 2 {
+		t.Fatalf("inbox %d", n)
+	}
+	if p, err := s.Progress(ctx, "agg.v1", tp0); err != nil || p.NextOffset != 2 {
+		t.Fatalf("progress %+v %v", p, err)
+	}
+	// Continuing the legacy stage under event time: the old window has no
+	// recorded owner, so writing to it is refused instead of guessing.
+	statetest.Register(t, s, "agg.v1", lenient)
+	ep, err := s.Acquire(ctx, "agg.v1", tp0, "m9")
+	if err != nil || ep != 4 {
+		t.Fatalf("acquire after upgrade: %d %v", ep, err)
+	}
+	if _, err := s.Apply(ctx, state.Batch{Stage: "agg.v1", Partition: tp0, Epoch: ep, Window: lenient, MaxOpenWindows: 10,
+		Contributions: []state.Contribution{statetest.C("t1", "e3", "k", at.Add(40*time.Second), 2, state.Metric{Name: "value", Micro: 1})}, NextOffset: 3}); !errors.Is(err, state.ErrOwnership) {
+		t.Fatalf("write to legacy window: %v", err)
+	}
+	if n, err := s.EndOfInput(ctx, "agg.v1"); err != nil || n != 1 {
+		t.Fatalf("end of input: %d %v", n, err)
+	}
+	if ws, _ = s.Windows(ctx, "agg.v1", "t1", 0); ws[0].Status != window.Final || ws[0].FinalizedBy != state.FinalizedByEndOfInput {
+		t.Fatalf("legacy window after end of input: %+v", ws[0])
 	}
 }

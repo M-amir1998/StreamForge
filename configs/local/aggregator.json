@@ -30,6 +30,11 @@
     "lock_timeout": "2s",
     "migrate": true
   },
-  "state_stage": "agg.v1",
-  "window_size": "1m"
+  "state_stage": "agg.v2",
+  "window_size": "1m",
+  "window_slide": "1m",
+  "out_of_order": "10s",
+  "allowed_lateness": "1m",
+  "max_open_windows": 10000,
+  "max_future_skew": "5m"
 }
