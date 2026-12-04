@@ -14,8 +14,9 @@ Last updated: 2026-12-04. This file is the recovery point for resumed sessions: 
 | 5 | Kafka transport (franz-go, KRaft compose, integration tests) | done, pushed | a0ed128 |
 | 6 | Consumer runtime: ownership, contiguous commits, rebalance, `serve processor` | done, pushed | 67f495c |
 | 7 | Backpressure, fail-closed retries, DLQ fallback, crash/overload tests | done, pushed | 491cf53 |
-| 8 | PostgreSQL state: inbox, exact windows, progress, fencing, migrations, `serve aggregator` | done | `feat(state): persist idempotent processing and window state` |
-| 9–18 | see docs/development/IMPLEMENTATION_PLAN.md | planned | — |
+| 8 | PostgreSQL state: inbox, exact windows, progress, fencing, migrations, `serve aggregator` | done, pushed | d6b818b |
+| 9 | Event-time windows: watermarks, late policy, sliding windows | in progress | — |
+| 10–18 | see docs/development/IMPLEMENTATION_PLAN.md | planned | — |
 
 Each pushed SHA was verified with `git ls-remote origin main` after the push.
 
