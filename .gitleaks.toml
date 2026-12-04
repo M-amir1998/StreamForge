@@ -1,0 +1,15 @@
+# Secret scanning configuration. Default gitleaks rules plus path
+# allowlisting for project-owned caches that are never committed.
+[extend]
+useDefault = true
+
+[allowlist]
+description = "untracked caches and local data"
+paths = [
+  '''^\.cache/''',
+  '''^\.data/''',
+  '''^results/''',
+  '''^bin/''',
+  '''^tmp/''',
+  '''(^|/)tools/\.cache/''',
+]

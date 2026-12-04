@@ -1,0 +1,42 @@
+# Build outputs
+/bin/
+/dist/
+*.exe
+*.test
+*.out
+*.prof
+*.pprof
+*.trace
+coverage.*
+
+# Project-owned caches and local data (never commit)
+/.cache/
+/.data/
+/results/
+/tmp/
+
+# Secrets and local environment
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.crt
+secrets/
+id_rsa*
+id_ed25519*
+
+# Prompt / private operational notes
+*_Master_Prompt.md
+
+# Editors / OS
+.idea/
+.vscode/
+*.swp
+.DS_Store
+Thumbs.db
+
+# Render intermediates (only optimized final assets are committed)
+/scripts/render/frames/
+__pycache__/
