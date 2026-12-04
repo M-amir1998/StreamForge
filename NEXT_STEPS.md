@@ -1,14 +1,15 @@
 # Next steps
 
-1. Milestone 9: event-time windowing. Covers:
-   - Per-partition watermarks: max event time seen minus allowed out-of-orderness, persisted with
-     partition progress. The group watermark is the minimum over the partitions that carry data;
-     idle partitions are handled explicitly.
-   - Window close and finalization state. Allowed lateness: late events inside the lateness bound
-     update a window again (revision++); events beyond it go to a late-event policy (dead-letter
-     or side output, counted).
-   - Sliding windows (size + slide) next to tumbling windows.
-   - Tests against an independent oracle for out-of-order and late streams, on both stores.
+1. Milestone 10: transactional outbox relay and revisions. Covers:
+   - An outbox table written in the same Apply transaction as the window changes: one versioned
+     aggregate event per changed window (tenant, stage, key, metric, window, revision, values,
+     status), so a committed state change always has its event and a rolled-back one never does.
+   - A relay that publishes outbox rows to Kafka in order per window key with the idempotent
+     producer, marks them published only after the broker acknowledged, survives crashes between
+     publish and mark (duplicates carry the same revision, consumers keep the highest), and is
+     fenced like the aggregator so two relays cannot interleave.
+   - Bounded outbox growth (published rows pruned after a retention), backlog metrics, and tests
+     that crash the relay at each step against both the in-memory fake and PostgreSQL + Kafka.
 
 Resume commands:
 

@@ -42,6 +42,15 @@ All notable changes are recorded here. The project has not made a release yet.
   handler contexts, permanent stop of fenced sessions.
 - Compose `state` profile (PostgreSQL 18.7, 512 MiB, loopback, password as compose secret from a gitignored file),
   `scripts/dev/pg-password.sh`; integration script runs PostgreSQL tests and a restart-durability check.
+- Event-time windows (`internal/window`, migration `0002_event_time.sql`): tumbling and sliding windows,
+  per-(partition, tenant) watermarks with an out-of-order bound, allowed lateness, window status
+  open/closed/final, immutable stage definitions (`sf_stage`), window ownership per input partition, a bound on
+  open windows per stream, explicit end of input. Records are judged one by one in offset order, so results do
+  not depend on batch boundaries.
+- Aggregator dead letters `late_event` and `future_event_time`; config `window_slide`, `out_of_order`,
+  `allowed_lateness`, `max_open_windows`, `max_future_skew`; default stage `agg.v2`; event-time counters in
+  `/status`.
+- `streamforge state watermarks | end-of-input [-yes]`.
 - Local quality gate scripts, containerized race tests, fuzz smoke runner, Jenkinsfile.
 
 ### Security

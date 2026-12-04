@@ -15,7 +15,7 @@ Last updated: 2026-12-04. This file is the recovery point for resumed sessions: 
 | 6 | Consumer runtime: ownership, contiguous commits, rebalance, `serve processor` | done, pushed | 67f495c |
 | 7 | Backpressure, fail-closed retries, DLQ fallback, crash/overload tests | done, pushed | 491cf53 |
 | 8 | PostgreSQL state: inbox, exact windows, progress, fencing, migrations, `serve aggregator` | done, pushed | d6b818b |
-| 9 | Event-time windows: watermarks, late policy, sliding windows | in progress | — |
+| 9 | Event-time windows: watermarks, late policy, sliding windows | done, pushed | see `git log` (feat(window) commits) |
 | 10–18 | see docs/development/IMPLEMENTATION_PLAN.md | planned | — |
 
 Each pushed SHA was verified with `git ls-remote origin main` after the push.
@@ -59,6 +59,7 @@ could continue; the user may veto it:
 | M8, before the `postgres:18.7-alpine` pull | 30.90 GB |
 | M8, after the pull (434 MB image) | 30.90 GB (fluctuation of the host dominates the image size) |
 | M8, after the full integration lifecycle (stack and volumes removed) | 29.10 GB (27,750 MiB) |
+| M9, after the full integration lifecycle (stack and volumes removed) | 28.82 GB (27,489 MiB) |
 
 ## Validation evidence (milestone 1)
 
@@ -186,6 +187,23 @@ after the suite. Rows marked "in-process" use the memory broker.
 | real Kafka + PostgreSQL crash replay: 1,650 records (1,500 unique); member 1 committed state then stopped committing offsets; member 2 replayed, skipped 1,179 duplicates, windows equal the oracle | pass |
 | race: unit suite; consumer/e2e/aggregator/state ×10 (×3 again after the final changes); integration packages (state, e2e, consumer, kafka) ×2, then once more on the final code including `internal/app`, inside the compose network | pass |
 | bugs found: `ParseDecimal` accepted `--1` (now digits only); tests: empty partition with 11 keys, cleanup closure captured the repointed DSN | fixed |
+
+## Validation evidence (milestone 9)
+
+Same compose stack as milestone 8. Rows marked "in-process" use the memory broker.
+
+| Check | Result |
+|-------|--------|
+| window model (`internal/window`): spec validation; window starts equal a brute-force scan for 8,000 random instants including pre-1970 ones (tumbling, sliding, 7 s windows); exact boundaries; watermark monotonic; final exactly at end + lateness (not 1 µs earlier); partially late events | pass |
+| store contract, 20 cases, against the in-memory fake **and** PostgreSQL. New in M9: sliding boundaries; out of order within the bound; allowed lateness then final; final windows unchanged by replays; late events stay late on replay; per-tenant watermarks; window ownership (`ErrOwnership`, nothing written); open-window limit (`ErrStateLimit`, nothing written; finalization frees capacity: 30 windows in a limit of 2); end of input; immutable stage definition; batch independence (one 400-record disordered stream with redeliveries, conflicts and late events at batch sizes 1, 7, 100 and 400 equals a sequential brute-force oracle in values, status, open-window counts and counters) | pass on both |
+| **mutation check**: judging records against the batch-start watermark instead of the running one | fails the per-tenant and batch-independence contract cases and the e2e event-time scenario |
+| PostgreSQL: upgrade from 0001 with milestone-8 rows (values kept, `window_end` backfilled, partition NULL, writes refused, end of input finalizes); 8 tables after migrations; finalization uses the partial index `sf_window_state_open` (index-only scan in EXPLAIN); concurrent partitions racing on shared identities (transient `concurrent identity` error retried) | pass |
+| aggregator: late events dead-lettered (`late_event`, watermark in the detail) after the commit and again on replay; future event times dead-lettered (`future_event_time`) without moving the watermark; open-window limit stalls the batch with nothing written; changed window definition refused at registration; DLQ outage with a late event in the batch: retry republishes it, state counted once | pass |
+| e2e in-process + PostgreSQL: disordered input (5 % up to 40 s early, 20 % up to 4 s), sliding 30 s/10 s windows, 2 s disorder, 3 s lateness; crash after a state commit, takeover, rebalance; members with batch sizes 7, 1 and 100; windows, status, inbox and open-window counts equal the per-partition oracle; every late event dead-lettered | pass on both stores |
+| `streamforge state watermarks` and `state end-of-input` (dry run changes nothing, `-yes` finalizes) against real PostgreSQL | pass |
+| full integration lifecycle (`scripts/test/integration.sh`): all packages, real Kafka + PostgreSQL crash replay (1,650 records, 1,179 duplicates skipped), real services end to end with the default event-time config, restart durability, backup/restore | pass |
+| race: whole unit suite; state, window, aggregator and e2e ×5; integration packages (state, e2e, app, cmd) in the compose network | pass |
+| bugs found while testing: the Kafka crash-replay test registered its stage for the default topic and stalled (`ErrStageMismatch`, fail closed as designed); fixed in the test | fixed |
 
 ## Blockers / notes
 
