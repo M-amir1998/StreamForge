@@ -156,6 +156,10 @@ All notable changes are recorded here. The project has not made a release yet.
   a 50-event REST batch -35%, a 500-record aggregator batch -42% (see `docs/benchmarks/results.md`).
 
 ### Fixed
+- Kafka producer: `Produce` waited for every record's acknowledgement regardless of its context. With the
+  broker stopped mid-request (failure study F), gateway requests outlived `publish_timeout` and held its
+  in-flight slots. It now returns when the context ends, with unacknowledged records reported as ambiguous
+  (`outcome_unknown`).
 - `streamforge load` ramp and burst shapes: the next batch time came from the rate at the current batch, so a
   ramp from zero sent one batch and a burst could start up to one base-rate interval late. The schedule now
   integrates the rate. Steady runs were not affected.

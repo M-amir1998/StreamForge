@@ -238,7 +238,9 @@ partition. If one raw partition stops (a processor dies without leaving the grou
 partitions wait for the session timeout before they are reassigned), the others keep pushing the
 watermark forward. When the stalled backlog is replayed, its events can be behind the watermark by
 the length of the stall. Events are only safe if `out_of_order` + `allowed_lateness` exceeds the
-longest upstream stall: session timeout + restart + the time to catch up. Failure study E measured
+longest upstream stall: session timeout + restart + the time to catch up. An immediate restart does
+not shorten the stall. The new process joins under a new member ID, and the dead member keeps its
+partitions until its session expires, as in studies D1 and D3. Failure study E measured
 this ([failure results](../benchmarks/failure-results.md#e-rebalance)). With a 15 s bound and the
 15 s session timeout, 132 on-time events of one window were dead-lettered as late. The defaults
 (10 s + 1 m against a 15 s session timeout) leave about 55 s of margin. Such events are not lost:

@@ -17,7 +17,8 @@ export SF_BENCH_SETTLE=180s
 COMMON=(-rate 1000 -batch 10 -in-flight 128 -sources 8 -entities 16 -seed 1 -tenants "$TENANT" -max-events 150000)
 # Event-time workload of the plan (D, E, G): disorder, resends and late events.
 ET=(-events -disorder 8s -duplicate-rate 0.05 -late-rate 0.01 -late-by 2m -late-after 5000)
-event_time_config() { export SF_AGG_WINDOW_SIZE=10s SF_AGG_WINDOW_SLIDE=10s SF_AGG_OUT_OF_ORDER=5s SF_AGG_ALLOWED_LATENESS=10s; }
+# SF_BENCH_ALLOWED_LATENESS overrides the plan's 10 s for runs reported as outside the plan.
+event_time_config() { export SF_AGG_WINDOW_SIZE=10s SF_AGG_WINDOW_SLIDE=10s SF_AGG_OUT_OF_ORDER=5s SF_AGG_ALLOWED_LATENESS=${SF_BENCH_ALLOWED_LATENESS:-10s}; }
 
 T0=0
 at() { while ((SECONDS - T0 < $1)); do sleep 0.2; done; } # seconds since the load started
@@ -164,7 +165,8 @@ rm -rf "$pre"; scrape "$pre"
 start_samplers "$samples"
 mark "scenario $name: load starts"
 T0=$SECONDS
-run_client "${COMMON[@]}" "${LOAD[@]}" -label "scenario=$name" >"$B/run.path" &
+run_client "${COMMON[@]}" "${LOAD[@]}" -label "scenario=$name" ${SF_BENCH_ALLOWED_LATENESS:+-label "allowed_lateness=$SF_BENCH_ALLOWED_LATENESS"} \
+  ${SF_BENCH_LABEL:+-label "$SF_BENCH_LABEL"} >"$B/run.path" &
 client=$!
 faults
 wait "$client"

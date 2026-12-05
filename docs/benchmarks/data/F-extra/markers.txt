@@ -1,0 +1,21 @@
+2026-12-05T03:40:18.102Z ingest started (pid 25856)
+2026-12-05T03:40:23.938Z ingest ready
+2026-12-05T03:40:25.057Z processor started (pid 8864)
+2026-12-05T03:40:25.605Z processor ready
+2026-12-05T03:40:26.733Z aggregator started (pid 10252)
+2026-12-05T03:40:27.225Z aggregator ready
+2026-12-05T03:40:28.354Z sink started (pid 3896)
+2026-12-05T03:40:28.887Z sink ready
+2026-12-05T03:40:30.002Z query started (pid 25140)
+2026-12-05T03:40:30.508Z query ready
+2026-12-05T03:40:31.101Z scenario F: load starts
+2026-12-05T03:40:51.263Z postgres stop
+2026-12-05T03:40:53.040Z postgres stopped
+2026-12-05T03:41:06.898Z postgres start
+2026-12-05T03:41:13.463Z postgres healthy
+2026-12-05T03:41:26.406Z kafka stop
+2026-12-05T03:41:31.517Z kafka stopped
+2026-12-05T03:41:44.140Z kafka start
+2026-12-05T03:41:55.740Z kafka healthy
+2026-12-05T03:42:01.537Z load ended (exit 0)
+2026-12-05T03:42:03.843Z analytics reconcile -strict exit 0 after 1s

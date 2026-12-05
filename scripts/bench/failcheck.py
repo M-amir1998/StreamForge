@@ -354,7 +354,9 @@ def main():
         recov = {}
         ok = all(v == 0 for v in exits.values())
         for dep in ("postgres", "kafka"):
-            back = first_marker(markers, r"^%s healthy" % dep)
+            # from the moment `docker compose start` returned; the compose health
+            # check ("<dep> healthy") passes later than the services' readiness
+            back = first_marker(markers, r"^%s start$" % dep)
             when = None
             if back:
                 by_t = {}
@@ -368,7 +370,7 @@ def main():
             recov[dep] = None if when is None else round(when, 2)
             ok = ok and when is not None and when <= 60
         rep.check("no_exit_and_ready_again", "no instance exited; all ready within 60 s of each dependency coming back", ok,
-                  {"samples_down": exits, "seconds_to_all_ready": recov})
+                  {"samples_down": exits, "seconds_from_start_to_all_ready": recov})
         rep.check("zero_loss", "accounting: every accepted event processed (unknown outcomes reported separately)",
                   acc.get("zero_loss") is True, {"classes": acc.get("classes"), "client_unknown": acc.get("client_unknown")})
         rec = kv_file(os.path.join(run, "drain.txt")).get("reconcile_strict_exit")
@@ -379,6 +381,11 @@ def main():
         rep.measure("not_ready_samples_while_up", nready)
         rep.measure("client_total_classes", (metrics.get("total") or {}).get("classes"))
         rep.measure("client_shed", (metrics.get("total") or {}).get("shed_events"))
+        retries = {}
+        for svc in ("processor", "aggregator", "sink"):
+            p = prom(os.path.join(run, "scrape-after", svc + ".prom"))
+            retries[svc] = int(sum(v for k, v in p.items() if k.startswith("streamforge_consumer_events_total{") and 'event="retry"' in k))
+        rep.measure("consumer_retry_events", retries)
 
     elif scenario == "J":
         other = open(os.path.join(run, "companion-run.txt"), encoding="utf-8").read().strip()

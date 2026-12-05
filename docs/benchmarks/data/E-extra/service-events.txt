@@ -1,0 +1,6 @@
+aggregator {"time":"2026-12-05T03:35:28.1663673Z","level":"INFO","msg":"aggregator ready","service":"aggregator","version":"dev","group":"sf-aggregator-v2","state_stage":"agg.v2","window_size":"10s","window_slide":"10s","out_of_order":"5s","allowed_lateness":"30s","lanes":1,"max_batch":500}
+ingest {"time":"2026-12-05T03:35:24.5419096Z","level":"INFO","msg":"ingest ready","service":"ingest","version":"dev","broker":"kafka"}
+processor-2 {"time":"2026-12-05T03:35:48.4585815Z","level":"INFO","msg":"processor ready","service":"processor","version":"dev","group":"sf-processor","transform_version":"v1+c0fcc8740062","lanes":4,"max_batch":100}
+processor {"time":"2026-12-05T03:35:26.5093987Z","level":"INFO","msg":"processor ready","service":"processor","version":"dev","group":"sf-processor","transform_version":"v1+c0fcc8740062","lanes":4,"max_batch":100}
+query {"time":"2026-12-05T03:35:31.2872614Z","level":"INFO","msg":"query ready","service":"query","version":"dev","stage":"agg.v2"}
+sink {"time":"2026-12-05T03:35:29.7429078Z","level":"INFO","msg":"sink ready","service":"sink","version":"dev","group":"sf-analytics-sink-v1","topic":"sf.aggregate.v1","lanes":2,"max_batch":500}

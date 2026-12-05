@@ -14,9 +14,9 @@
      "query": 0,
      "sink": 0
     },
-    "seconds_to_all_ready": {
-     "postgres": 0.37,
-     "kafka": 0.86
+    "seconds_from_start_to_all_ready": {
+     "postgres": 0.58,
+     "kafka": 10.11
     }
    }
   },
@@ -199,7 +199,12 @@
    "unavailable": 0,
    "unknown": 2560
   },
-  "client_shed": 17500
+  "client_shed": 17500,
+  "consumer_retry_events": {
+   "processor": 0,
+   "aggregator": 48,
+   "sink": 0
+  }
  },
  "pass": true
 }
