@@ -12,6 +12,8 @@ import (
 
 	"golang.org/x/sync/errgroup"
 
+	"github.com/jackc/pgx/v5/pgxpool"
+
 	"github.com/M-amir1998/StreamForge/internal/analytics"
 	"github.com/M-amir1998/StreamForge/internal/analytics/pgproj"
 	"github.com/M-amir1998/StreamForge/internal/broker"
@@ -37,7 +39,7 @@ func RunSink(ctx context.Context, cfg config.Sink, log *slog.Logger) error {
 		return err
 	}
 	health := lifecycle.NewHealth()
-	m, err := newTelemetry("sink", cfg.Common, health)
+	m, err := newTelemetry("sink", cfg.Common, health, log)
 	if err != nil {
 		return err
 	}
@@ -61,6 +63,7 @@ func RunSink(ctx context.Context, cfg config.Sink, log *slog.Logger) error {
 		}
 		log.Info("projection migrations", "applied", applied)
 	}
+	m.Pools(map[string]*pgxpool.Pool{"projection": db.Pool()})
 	proj := pgproj.New(db.Pool(), cfg.Postgres.TxTimeout.Duration)
 	tr, err := OpenTransport(ctx, cfg.Broker, log)
 	if err != nil {
@@ -122,7 +125,7 @@ func RunSink(ctx context.Context, cfg config.Sink, log *slog.Logger) error {
 			return nil
 		})
 	}
-	runProbes(gctx, lag)
+	m.runProbes(gctx, lag)
 	g.Go(func() error {
 		health.SetReady(true)
 		log.Info("sink ready", "group", cfg.Consumer.Group, "topic", topics.Aggregate)

@@ -407,7 +407,8 @@ Stop the aggregator first. `tmp/` is gitignored. A restored backup is older than
 those offsets would skip every event between the backup and the restore. After a restore, reset the
 aggregator's consumer group to each partition's `sf_partition_progress.next_offset`. Events after
 that point are re-read from Kafka (within topic retention), and the inbox makes any overlap
-harmless. Automating that reset is part of the replay tooling in milestone 12.
+harmless. The reset is not automated: [restore and replay](../runbooks/restore-replay.md) gives the
+procedure.
 
 ## Security
 

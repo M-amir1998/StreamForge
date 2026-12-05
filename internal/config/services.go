@@ -32,6 +32,11 @@ type Common struct {
 	TraceFile        string  `json:"trace_file" env:"SF_TRACE_FILE"`
 	TraceMaxBytes    int64   `json:"trace_max_bytes" env:"SF_TRACE_MAX_BYTES"`
 	TraceSampleRatio float64 `json:"trace_sample_ratio" env:"SF_TRACE_SAMPLE_RATIO"`
+	// DiskPath, if set, is a path on the filesystem the service depends on
+	// (its data or trace volume); a probe reports its free bytes against
+	// DiskReserveBytes. Unset: no disk metrics.
+	DiskPath         string `json:"disk_path" env:"SF_DISK_PATH"`
+	DiskReserveBytes int64  `json:"disk_reserve_bytes" env:"SF_DISK_RESERVE_BYTES"`
 }
 
 // Broker selects and configures the transport.
@@ -311,7 +316,7 @@ type Ingest struct {
 // DefaultCommon returns safe defaults (loopback binds).
 func DefaultCommon(adminAddr string) Common {
 	return Common{LogLevel: "info", AdminAddr: adminAddr, ShutdownTimeout: Duration{20 * time.Second}, ProbeInterval: Duration{15 * time.Second},
-		LogRepeatLimit: 20, TraceExporter: "none", TraceMaxBytes: 64 << 20, TraceSampleRatio: 1}
+		LogRepeatLimit: 20, TraceExporter: "none", TraceMaxBytes: 64 << 20, TraceSampleRatio: 1, DiskReserveBytes: 30 << 30}
 }
 
 // DefaultBroker returns local defaults.
@@ -344,6 +349,9 @@ func (c *Common) ValidateCommon() error {
 	}
 	if c.ProbeInterval.Duration < 100*time.Millisecond || c.ProbeInterval.Duration > 10*time.Minute {
 		return errors.New("config: probe_interval must be in [100ms,10m]")
+	}
+	if c.DiskReserveBytes < 0 {
+		return errors.New("config: disk_reserve_bytes must not be negative")
 	}
 	if c.LogRepeatLimit < 0 || c.LogRepeatLimit > 100_000 {
 		return errors.New("config: log_repeat_limit must be in [0,100000]")

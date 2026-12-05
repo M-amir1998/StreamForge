@@ -13,6 +13,8 @@ import (
 
 	"golang.org/x/sync/errgroup"
 
+	"github.com/jackc/pgx/v5/pgxpool"
+
 	"github.com/M-amir1998/StreamForge/internal/aggregator"
 	"github.com/M-amir1998/StreamForge/internal/broker"
 	"github.com/M-amir1998/StreamForge/internal/config"
@@ -38,7 +40,7 @@ func RunAggregator(ctx context.Context, cfg config.Aggregator, log *slog.Logger)
 		return err
 	}
 	health := lifecycle.NewHealth()
-	m, err := newTelemetry("aggregator", cfg.Common, health)
+	m, err := newTelemetry("aggregator", cfg.Common, health, log)
 	if err != nil {
 		return err
 	}
@@ -55,6 +57,7 @@ func RunAggregator(ctx context.Context, cfg config.Aggregator, log *slog.Logger)
 		return err
 	}
 	defer store.Close()
+	m.Pools(map[string]*pgxpool.Pool{"state": store.Pool()})
 	if cfg.Postgres.Migrate {
 		applied, err := postgres.Migrate(ctx, store.Pool(), postgres.Migrations())
 		if err != nil {
@@ -80,7 +83,7 @@ func RunAggregator(ctx context.Context, cfg config.Aggregator, log *slog.Logger)
 	host, _ := os.Hostname()
 	agg, err := aggregator.New(aggregator.Config{StateStage: cfg.StateStage, Topic: topics.Normalized, Window: cfg.Window(),
 		MaxOpenWindows: cfg.MaxOpenWindows, MaxFutureSkew: cfg.MaxFutureSkew.Duration, MaxPendingOutbox: cfg.MaxPendingOutbox,
-		Owner: fmt.Sprintf("%s/%d", host, os.Getpid())}, store, tr.Producer, nil)
+		Owner: fmt.Sprintf("%s/%d", host, os.Getpid()), CommitLatency: commitLatency(m)}, store, tr.Producer, nil)
 	if err != nil {
 		return err
 	}
@@ -159,7 +162,7 @@ func RunAggregator(ctx context.Context, cfg config.Aggregator, log *slog.Logger)
 	} else {
 		close(relayDone)
 	}
-	runProbes(gctx, probes...)
+	m.runProbes(gctx, probes...)
 	g.Go(func() error {
 		health.SetReady(true)
 		log.Info("aggregator ready", "group", cfg.Consumer.Group, "state_stage", cfg.StateStage, "window_size", cfg.WindowSize.String(),

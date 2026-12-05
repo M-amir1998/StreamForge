@@ -28,6 +28,10 @@ const Namespace = "streamforge"
 // DurationBuckets are histogram buckets in seconds, from 1 ms to 30 s.
 var DurationBuckets = []float64{0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30}
 
+// LatencyBuckets are histogram buckets in seconds for end-to-end latency
+// across services and batching, from 5 ms to 10 min.
+var LatencyBuckets = []float64{0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120, 300, 600}
+
 // SizeBuckets are histogram buckets in bytes, from 256 B to 16 MiB.
 var SizeBuckets = prometheus.ExponentialBuckets(256, 4, 9)
 

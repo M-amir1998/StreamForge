@@ -44,7 +44,7 @@ func RunProcessor(ctx context.Context, cfg config.Processor, log *slog.Logger) e
 		return err
 	}
 	health := lifecycle.NewHealth()
-	m, err := newTelemetry("processor", cfg.Common, health)
+	m, err := newTelemetry("processor", cfg.Common, health, log)
 	if err != nil {
 		return err
 	}
@@ -108,7 +108,7 @@ func RunProcessor(ctx context.Context, cfg config.Processor, log *slog.Logger) e
 		}
 		return nil
 	})
-	runProbes(gctx, lag)
+	m.runProbes(gctx, lag)
 	g.Go(func() error {
 		health.SetReady(true)
 		log.Info("processor ready", "group", cfg.Consumer.Group, "transform_version", pipe.TransformVersion(), "lanes", rcfg.Lanes)

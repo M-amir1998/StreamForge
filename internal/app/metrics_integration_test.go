@@ -85,7 +85,7 @@ func waitMetric(t *testing.T, adminAddr, key string, cond func(v float64, ok boo
 var allowedLabels = map[string]bool{
 	"service": true, "version": true, "quantile": true, "le": true,
 	"outcome": true, "reason": true, "kind": true, "event": true, "state": true, "result": true,
-	"group": true, "topic": true, "stage": true, "probe": true, "server": true, "route": true, "code": true, "method": true,
+	"group": true, "topic": true, "stage": true, "probe": true, "server": true, "route": true, "code": true, "method": true, "pool": true,
 }
 
 // checkLabels fails on a label name outside the allowlist, or on a label

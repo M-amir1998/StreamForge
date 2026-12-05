@@ -40,7 +40,7 @@ func TestLogRecordsCarryTheSpanContext(t *testing.T) {
 		t.Fatalf("%v", got)
 	}
 	if got[0]["trace_id"] != sc.TraceID().String() || got[0]["span_id"] != sc.SpanID().String() ||
-		got[0]["service"] != "processor" || got[0]["version"] != "v1" || got[0]["stage"] != "x" {
+		got[0]["service"] != "processor" || got[0]["version"] != "v1" || got[0]["stage"] != "x" || !strings.HasSuffix(got[0]["time"].(string), "Z") {
 		t.Fatalf("%v", got[0])
 	}
 	if _, ok := got[1]["trace_id"]; ok {

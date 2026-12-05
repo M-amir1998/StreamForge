@@ -100,8 +100,19 @@ All notable changes are recorded here. The project has not made a release yet.
   recorded span, without arguments; consumer spans follow a sampled upstream span.
 - JSON logs carry `trace_id`/`span_id` for records logged in a span (API request errors, handler retries);
   warnings and errors are limited per message per minute (`log_repeat_limit`, with a `suppressed` count).
+- Generated observability deployment files (`internal/obsgen` → `deploy/observability`): seven Grafana dashboards
+  (Pipeline Overview, Stream Health, Processing, Event-Time Windows, Storage, Go Runtime, Reliability) filtered by
+  a `traffic` label, Prometheus scrape configuration with fixed job names, SLO recording rules and 22 alerts with
+  runbook links. The services test checks every metric and label they use against real scrapes.
+- Runbooks (`docs/runbooks`), SLO definitions, alert thresholds, dependency graph and failure-mode table
+  (`docs/architecture/slo.md`).
+- Metrics: PostgreSQL pool statistics (`streamforge_db_pool_*`), free disk against `disk_reserve_bytes` (`disk_path`),
+  ingest-to-commit latency (`streamforge_aggregator_ingest_to_commit_seconds`) with clock-skew counting.
 
 ### Changed
+- `streamforge_ingest_events_total{outcome="rejected"}` no longer includes broker refusals: they are
+  `outcome="unavailable"` (retryable), so invalid input and service failures are told apart.
+- Service logs write times in UTC.
 - Undecodable records in the aggregator (`invalid_normalized`) and the sink (`invalid_aggregate`) go to the
   restricted quarantine topic instead of the DLQ, like the processor's malformed envelopes: no tenant can be
   trusted for them.

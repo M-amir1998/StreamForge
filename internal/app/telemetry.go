@@ -11,6 +11,7 @@ import (
 	"github.com/M-amir1998/StreamForge/internal/buildinfo"
 	"github.com/M-amir1998/StreamForge/internal/config"
 	"github.com/M-amir1998/StreamForge/internal/lifecycle"
+	"github.com/M-amir1998/StreamForge/internal/storageguard"
 	"github.com/M-amir1998/StreamForge/internal/telemetry"
 )
 
@@ -21,11 +22,12 @@ const probeTimeout = 5 * time.Second
 type svcTelemetry struct {
 	*telemetry.Metrics
 	tracing *telemetry.Tracing
+	disk    *telemetry.Probe // nil without disk_path
 }
 
 // newTelemetry creates a service's own registry (with its readiness gauge)
 // and tracer provider.
-func newTelemetry(service string, c config.Common, health *lifecycle.Health) (*svcTelemetry, error) {
+func newTelemetry(service string, c config.Common, health *lifecycle.Health, log *slog.Logger) (*svcTelemetry, error) {
 	tracing, err := telemetry.NewTracing(service, buildinfo.Get().Version, telemetry.TraceConfig{
 		Exporter: c.TraceExporter, File: c.TraceFile, MaxBytes: c.TraceMaxBytes, SampleRatio: c.TraceSampleRatio})
 	if err != nil {
@@ -40,7 +42,13 @@ func newTelemetry(service string, c config.Common, health *lifecycle.Health) (*s
 	})
 	m.CounterFunc("trace_spans_dropped_total", "Spans the file exporter did not write because the file reached trace_max_bytes.",
 		func() float64 { return float64(tracing.Dropped()) })
-	return &svcTelemetry{Metrics: m, tracing: tracing}, nil
+	t := &svcTelemetry{Metrics: m, tracing: tracing}
+	if c.DiskPath != "" {
+		path := c.DiskPath
+		t.disk = m.DiskProbe(func() (uint64, uint64, error) { return storageguard.DiskFree(path) }, c.DiskReserveBytes,
+			c.ProbeInterval.Duration, probeTimeout, log)
+	}
+	return t, nil
 }
 
 // wrapProducer instruments the transport's producer: produce metrics and
@@ -75,9 +83,26 @@ func (t *svcTelemetry) shutdown(log *slog.Logger) {
 	}
 }
 
-// runProbes runs the probes until ctx ends.
-func runProbes(ctx context.Context, ps ...*telemetry.Probe) {
-	for _, p := range ps {
+// commitLatency observes the aggregator's ingest-to-commit latency; values
+// below zero (gateway clock ahead of the aggregator's) are counted, not
+// observed.
+func commitLatency(m *svcTelemetry) func(time.Duration) {
+	h := m.Histogram("aggregator_ingest_to_commit_seconds",
+		"Commit wall clock minus the gateway's received_at, per contribution with a durable result (redeliveries included).",
+		telemetry.LatencyBuckets).WithLabelValues()
+	skew := m.Counter("aggregator_ingest_clock_skew_total", "Contributions whose received_at was after the aggregator's commit clock.").WithLabelValues()
+	return func(d time.Duration) {
+		if d < 0 {
+			skew.Inc()
+			return
+		}
+		h.Observe(d.Seconds())
+	}
+}
+
+// runProbes runs the service's own probes (disk) and ps until ctx ends.
+func (t *svcTelemetry) runProbes(ctx context.Context, ps ...*telemetry.Probe) {
+	for _, p := range append(ps, t.disk) {
 		if p != nil {
 			go p.Run(ctx)
 		}

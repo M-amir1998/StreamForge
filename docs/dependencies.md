@@ -27,7 +27,8 @@ moved up when adopted (and verified) in their milestone.
 | golang.org/x/net (indirect) | v0.62.0 | BSD-3-Clause | raised from the gRPC default to clear govulncheck findings |
 | github.com/prometheus/client_golang (prometheus, collectors, promhttp) | v1.25.0 | Apache-2.0 | per-service metric registries and the `/metrics` handler |
 | github.com/prometheus/common (expfmt) | v0.72.0 | Apache-2.0 | parsing scrapes in the services test |
-| github.com/prometheus/client_model, prometheus/procfs (indirect) | v0.6.3, v0.22.0 | Apache-2.0 | metric data model; process collector |
+| github.com/prometheus/client_model | v0.6.3 | Apache-2.0 | metric data model (metric types in the services test) |
+| github.com/prometheus/procfs (indirect) | v0.22.0 | Apache-2.0 | process collector |
 | github.com/beorn7/perks, cespare/xxhash/v2, munnerz/goautoneg (indirect) | v1.0.1, v2.3.0, v0.0.0-20191010083416 | MIT, MIT, BSD-3-Clause | dependencies of client_golang |
 | go.opentelemetry.io/otel, otel/trace, otel/sdk | v1.48.0 | Apache-2.0 | tracing API, W3C trace-context propagation, tracer provider and sampler |
 | go.opentelemetry.io/otel/exporters/stdout/stdouttrace | v1.48.0 | Apache-2.0 | span encoder for the bounded trace file |

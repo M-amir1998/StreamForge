@@ -35,7 +35,7 @@ func RunIngest(ctx context.Context, cfg config.Ingest, log *slog.Logger) error {
 		return err
 	}
 	health := lifecycle.NewHealth()
-	m, err := newTelemetry("ingest", cfg.Common, health)
+	m, err := newTelemetry("ingest", cfg.Common, health, log)
 	if err != nil {
 		return err
 	}
@@ -69,7 +69,7 @@ func RunIngest(ctx context.Context, cfg config.Ingest, log *slog.Logger) error {
 	}
 	is := &svc.Stats
 	m.Counters("ingest_events_total", "Submitted events by outcome: accepted (acknowledged by the broker), rejected (invalid), unknown (publication outcome ambiguous).",
-		"outcome", map[string]*atomic.Int64{"accepted": &is.Accepted, "rejected": &is.Rejected, "unknown": &is.Unknown})
+		"outcome", map[string]*atomic.Int64{"accepted": &is.Accepted, "rejected": &is.Rejected, "unavailable": &is.Unavailable, "unknown": &is.Unknown})
 	m.Counters("ingest_requests_refused_total", "Requests refused before admission by reason: rate_limited, overloaded (in-flight bound), backpressured (producer buffer near capacity).",
 		"reason", map[string]*atomic.Int64{"rate_limited": &is.RateLimited, "overloaded": &is.Overloaded, "backpressured": &is.Backpressured})
 	m.GaugeFunc("ingest_in_flight_requests", "Requests admitted and not yet answered.", nil, func() float64 { return float64(svc.InFlight()) })
@@ -78,6 +78,7 @@ func RunIngest(ctx context.Context, cfg config.Ingest, log *slog.Logger) error {
 	apiMetrics := m.NewHTTP().WithTracer(m.Tracer())
 
 	g, gctx := errgroup.WithContext(ctx)
+	m.runProbes(gctx)
 	serve := func(name string, srv *http.Server) {
 		if srv.Addr == "" {
 			return
@@ -132,7 +133,8 @@ func RunIngest(ctx context.Context, cfg config.Ingest, log *slog.Logger) error {
 		}
 		tr.Producer.Close()
 		_ = admin.Shutdown(sctx)
-		log.Info("shutdown complete", "accepted", svc.Stats.Accepted.Load(), "rejected", svc.Stats.Rejected.Load(), "unknown", svc.Stats.Unknown.Load())
+		log.Info("shutdown complete", "accepted", svc.Stats.Accepted.Load(), "rejected", svc.Stats.Rejected.Load(),
+			"unavailable", svc.Stats.Unavailable.Load(), "unknown", svc.Stats.Unknown.Load())
 		return nil
 	})
 	return g.Wait()

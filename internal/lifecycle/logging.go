@@ -10,19 +10,27 @@ import (
 	"go.opentelemetry.io/otel/trace"
 )
 
-// NewLoggerTo returns a JSON logger writing to w at level, with service and
+// NewLoggerTo returns a JSON logger writing to w at level (times in UTC), with service and
 // version on every record, trace_id and span_id on records logged with a
 // context carrying a span, and warning/error records limited to
 // repeatLimit per message per minute (0: unlimited).
 func NewLoggerTo(w io.Writer, service, version, level string, repeatLimit int) *slog.Logger {
 	var lv slog.Level
 	_ = lv.UnmarshalText([]byte(level))
-	var h slog.Handler = slog.NewJSONHandler(w, &slog.HandlerOptions{Level: lv})
+	var h slog.Handler = slog.NewJSONHandler(w, &slog.HandlerOptions{Level: lv, ReplaceAttr: utcTime})
 	h = traceHandler{h}
 	if repeatLimit > 0 {
 		h = newRepeatLimiter(h, repeatLimit, time.Minute, time.Now)
 	}
 	return slog.New(h).With("service", service, "version", version)
+}
+
+// utcTime writes record times in UTC, whatever the host's time zone.
+func utcTime(groups []string, a slog.Attr) slog.Attr {
+	if len(groups) == 0 && a.Key == slog.TimeKey && a.Value.Kind() == slog.KindTime {
+		a.Value = slog.TimeValue(a.Value.Time().UTC())
+	}
+	return a
 }
 
 // traceHandler adds the span context of the record's context.

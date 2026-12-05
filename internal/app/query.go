@@ -11,6 +11,8 @@ import (
 
 	"golang.org/x/sync/errgroup"
 
+	"github.com/jackc/pgx/v5/pgxpool"
+
 	"github.com/M-amir1998/StreamForge/internal/analytics/pgproj"
 	"github.com/M-amir1998/StreamForge/internal/auth"
 	"github.com/M-amir1998/StreamForge/internal/config"
@@ -40,7 +42,7 @@ func RunQuery(ctx context.Context, cfg config.Query, log *slog.Logger) error {
 		return err
 	}
 	health := lifecycle.NewHealth()
-	m, err := newTelemetry("query", cfg.Common, health)
+	m, err := newTelemetry("query", cfg.Common, health, log)
 	if err != nil {
 		return err
 	}
@@ -72,6 +74,7 @@ func RunQuery(ctx context.Context, cfg config.Query, log *slog.Logger) error {
 		return err
 	}
 
+	m.Pools(map[string]*pgxpool.Pool{"state": sdb.Pool(), "projection": pdb.Pool()})
 	health.AddCheck("state", sdb.Ping)
 	health.AddCheck("projection", pdb.Ping)
 	st := &svc.Stats
@@ -90,6 +93,7 @@ func RunQuery(ctx context.Context, cfg config.Query, log *slog.Logger) error {
 	admin := ingress.NewServer(cfg.AdminAddr, mux)
 	api := ingress.NewServer(cfg.HTTPAddr, m.NewHTTP().WithTracer(m.Tracer()).Wrap("query", svc.Handler()))
 	g, gctx := errgroup.WithContext(ctx)
+	m.runProbes(gctx)
 	for name, srv := range map[string]*http.Server{"admin": admin, "query": api} {
 		g.Go(func() error {
 			log.Info("listening", "listener", name, "addr", srv.Addr)

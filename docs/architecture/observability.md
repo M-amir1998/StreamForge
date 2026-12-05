@@ -49,6 +49,9 @@ Every service also exports the Go runtime and process collectors (`go_*`, `proce
 | `streamforge_probe_age_seconds` | gauge | probe | age of the values the probe serves (absent before the first success) |
 | `streamforge_probe_failures_total` | counter | probe | failed observations |
 | `streamforge_trace_spans_dropped_total` | counter | — | spans the trace file exporter did not write because the file reached `trace_max_bytes` |
+| `streamforge_disk_free_bytes` | gauge (probe) | — | free bytes available to the service on the filesystem of `disk_path` (only with `disk_path` set) |
+| `streamforge_disk_total_bytes` | gauge (probe) | — | size of that filesystem |
+| `streamforge_disk_reserve_bytes` | gauge | — | `disk_reserve_bytes` (default 30 GiB): free space below it raises `StreamForgeDiskReserve` |
 
 **HTTP and gRPC APIs** (ingest and query)
 
@@ -66,7 +69,7 @@ Every service also exports the Go runtime and process collectors (`go_*`, `proce
 
 | Metric | Type | Labels | Meaning |
 |--------|------|--------|---------|
-| `streamforge_ingest_events_total` | counter | outcome | `accepted` (acknowledged by the broker), `rejected` (invalid), `unknown` (publication ambiguous) |
+| `streamforge_ingest_events_total` | counter | outcome | `accepted` (acknowledged by the broker), `rejected` (invalid or too large), `unavailable` (the broker refused the write before it happened; retryable), `unknown` (publication ambiguous) |
 | `streamforge_ingest_requests_refused_total` | counter | reason | `rate_limited`, `overloaded` (in-flight bound), `backpressured` (producer buffer near capacity) |
 | `streamforge_ingest_in_flight_requests` | gauge | — | admitted requests not yet answered |
 | `streamforge_ingest_in_flight_capacity` | gauge | — | the bound (`max_in_flight`) |
@@ -112,6 +115,8 @@ Every service also exports the Go runtime and process collectors (`go_*`, `proce
 | `streamforge_aggregator_windows_finalized_total` | counter | — | windows finalized |
 | `streamforge_aggregator_errors_total` | counter | kind | batch failures: `store`, `dlq`, `fenced`, `limit`, `outbox_full`, `ownership` |
 | `streamforge_aggregator_sessions_total` | counter | — | partition ownership sessions started |
+| `streamforge_aggregator_ingest_to_commit_seconds` | histogram | — | commit wall clock minus the gateway's `received_at`, once per contribution with a durable result (applied or already applied; redeliveries included; conflicts and late events excluded) |
+| `streamforge_aggregator_ingest_clock_skew_total` | counter | — | contributions whose `received_at` was after the aggregator's commit clock (not observed as latency) |
 | `streamforge_outbox_rows_written_total` | counter | — | window revisions written to the outbox |
 | `streamforge_outbox_relay_cycles_total` | counter | — | relay cycles |
 | `streamforge_outbox_relay_rows_total` | counter | event | `claimed`, `published`, `parked`, `pruned` |
@@ -137,6 +142,18 @@ synthetic data it is large by construction.
 | `streamforge_projection_pruned_revisions_total` | counter | — | superseded revisions deleted |
 | `streamforge_projection_prune_errors_total` | counter | — | failed prune rounds |
 
+**PostgreSQL pools** (aggregator: `state`; sink: `projection`; query: both), read from pgxpool's
+in-memory statistics at scrape time
+
+| Metric | Type | Labels | Meaning |
+|--------|------|--------|---------|
+| `streamforge_db_pool_connections` | gauge | pool, state | `acquired`, `idle`, `constructing` |
+| `streamforge_db_pool_max_connections` | gauge | pool | configured maximum |
+| `streamforge_db_pool_acquires_total` | counter | pool | successful acquisitions |
+| `streamforge_db_pool_empty_acquires_total` | counter | pool | acquisitions that waited because no idle connection was available |
+| `streamforge_db_pool_empty_acquire_wait_seconds_total` | counter | pool | total time acquisitions waited |
+| `streamforge_db_pool_canceled_acquires_total` | counter | pool | acquisitions canceled by their context while waiting |
+
 **Query**
 
 | Metric | Type | Labels | Meaning |
@@ -152,6 +169,62 @@ The spec's list of suggested metrics includes some that are not exported:
   retried by the consumer runtime (`consumer_events_total{event="retry"}`) and counted by kind
   (`aggregator_errors_total{kind="store"}`, `sink_errors_total{kind="store"}`).
 - **Per-partition metrics.** None are exported. `/status` lists each partition session.
+
+## Dashboards and alerts
+
+[internal/obsgen](../../internal/obsgen) defines the dashboards, rules and scrape configuration as Go
+data and renders them into [deploy/observability](../../deploy/observability):
+
+| File | Content |
+|------|---------|
+| `prometheus/prometheus.yml` | one job per service, `streamforge-<service>`, targets from `targets/*-<service>.json` |
+| `prometheus/targets/local-<service>.json` | the local profile's loopback admin ports, labelled `traffic="synthetic"`, `profile="local"` |
+| `prometheus/rules/streamforge.rules.yml` | SLO recording rules and the alerts of [SLOs](slo.md), each with a `runbook_url` |
+| `grafana/provisioning/` | the Prometheus data source and the dashboard provider |
+| `grafana/dashboards/*.json` | Pipeline Overview, Stream Health, Processing, Event-Time Windows, Storage, Go Runtime, Reliability |
+
+- **Job names are a contract.** Only `streamforge_build_info` carries a `service` label, so dashboards
+  and rules select services by `job`. A deployment profile must keep the job names.
+- **Synthetic versus real traffic.** Every target carries a `traffic` label (`synthetic` in all
+  local profiles). Every dashboard query filters on the `traffic` variable, and the recording rules
+  keep it, so synthetic and real traffic never share a series.
+- **Quantiles** are computed with `histogram_quantile` over `sum by (le, …)` of the bucket rates,
+  never by averaging quantiles across instances.
+- **Panels** carry units, a description, and a link to their runbook ([docs/runbooks](../runbooks/README.md)).
+
+Regenerate after changing a definition:
+`go test ./internal/obsgen -run TestGeneratedFilesAreCurrent -update`.
+
+`internal/obsgen` tests check that:
+
+- the committed files equal the rendering;
+- every runbook link resolves;
+- dashboards are valid JSON with unique UIDs and non-overlapping panels;
+- every query filters on traffic.
+
+The services integration test checks that every metric and every label used by a dashboard or rule
+is exposed by the five real services. Its mutation checks are a misspelled metric and a label the
+metric does not have; both fail it.
+
+**Not verified:**
+
+- **PromQL syntax.** There is no `promtool` or Prometheus parser in this repository. Generation
+  checks balanced brackets, placeholders and references only.
+- **Rendering.** Prometheus and Grafana have not been run against these files: the host's free disk
+  is below the project's 30 GiB reserve, so their images were not pulled. Dashboard screenshots are
+  **pending**. The deployment profiles (milestone 16) start them.
+
+**Screenshots from actual metrics** (once the images fit the disk budget):
+
+1. Start Kafka and PostgreSQL (`docker compose up -d`) and the five services with their
+   `configs/local/*.json`.
+2. Start Prometheus with `deploy/observability/prometheus/prometheus.yml`, able to reach the loopback
+   admin ports, and Grafana with `deploy/observability/grafana/provisioning` and the dashboards
+   mounted at `/var/lib/grafana/dashboards/streamforge`.
+3. Drive a recorded synthetic workload: `streamforge send` with a seed and an outcome file.
+4. Capture each dashboard with the time range of the run. Every screenshot is labelled
+   **synthetic workload**, with the workload command, seed and commit
+   (`docs/assets/manifest.json`, milestone 17).
 
 ## Traces
 
@@ -258,20 +331,29 @@ password appears in any log record or span.
 - `TestHandlerFailureLogCarriesTheAttemptSpan` runs the real consumer runtime on the in-memory broker
   with a handler that fails once. The retry log record carries the trace and span IDs of the failed
   attempt's span, and both attempt spans link to the producing span. Mutation check: logging the retry
-  with the runtime's outer context fails it.
-- `internal/lifecycle` tests: `trace_id`/`span_id` only with a span; the repeat limiter passes 3 of 10
+  with the runtime's outer context fails it. Recorded example (log record and spans of one run):
+  [docs/evidence/trace-log-correlation.txt](../evidence/trace-log-correlation.txt).
+- `internal/lifecycle` tests: `trace_id`/`span_id` only with a span; times in UTC; the repeat limiter passes 3 of 10
   repeats per message and reports `suppressed` 7 once in the next window; info is never limited; the
   tracked keys stay bounded.
 - `TestIngestProcessorAggregatorKafkaPostgres` also runs the five services with JSON loggers into one
-  buffer and the trace file exporter, using random 48-character bearer tokens:
+  buffer and the trace file exporter, using random bearer tokens (48 hex characters each):
   - every log record is JSON from a known service;
   - no log line and no span contains either token or the database password, and no span contains the
     tenant;
   - the two ingest request spans are both linked from processor spans;
-  - every aggregator link resolves to a processor batch span;
-  - every sink link resolves to an outbox publication;
+  - every aggregator link that resolves to a span of this run resolves to a processor batch span, and
+    at least one does (the topics are shared between runs, so records from earlier runs link to spans
+    in those runs' files);
+  - likewise every sink link resolves to an outbox publication;
+  - the refused gRPC call's span links to the client's `traceparent` and is not part of its trace;
   - every stage span is a new root;
   - `db` spans run inside aggregator batches, sink batches and query requests.
   - Mutation check: not writing `traceparent` into produced records fails it (processor spans link to no
     span of the run).
-  - Recorded summary: [docs/evidence/trace-summary.txt](../evidence/trace-summary.txt).
+  - Recorded summary with one chain of IDs (ingest request → processor batch → aggregator batch and its
+    statements; outbox publication → sink batch):
+    [docs/evidence/trace-summary.txt](../evidence/trace-summary.txt).
+- The same test enables gRPC (one call with an unknown token, refused as `Unauthenticated`) and
+  `disk_path` on every service, scrapes all five, and checks every metric and label of the 125
+  dashboard and rule expressions against what they expose (see [Dashboards and alerts](#dashboards-and-alerts)).

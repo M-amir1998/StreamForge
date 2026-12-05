@@ -317,8 +317,8 @@ func TestAmbiguousAndUnavailableOutcomes(t *testing.T) {
 	if resp.StatusCode != http.StatusServiceUnavailable || resp.Header.Get("Retry-After") == "" || !bytes.Contains(body, []byte(CodeBrokerUnavailable)) {
 		t.Fatalf("unavailable: %d %s", resp.StatusCode, body)
 	}
-	if f.svc.Stats.Unknown.Load() != 1 {
-		t.Fatal("unknown outcome not counted separately")
+	if f.svc.Stats.Unknown.Load() != 1 || f.svc.Stats.Unavailable.Load() != 1 || f.svc.Stats.Rejected.Load() != 0 {
+		t.Fatal("unknown and unavailable outcomes not counted separately from invalid events")
 	}
 }
 

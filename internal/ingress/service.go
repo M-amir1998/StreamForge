@@ -81,7 +81,12 @@ type Config struct {
 
 // Stats are cumulative counters, by outcome.
 type Stats struct {
-	Accepted, Rejected, Unknown, RateLimited, Overloaded, Backpressured atomic.Int64
+	// Per event: accepted; rejected (the event is invalid or too large:
+	// retrying it unchanged cannot succeed); unavailable (the broker refused
+	// the write before it happened: retryable); unknown (ambiguous).
+	Accepted, Rejected, Unavailable, Unknown atomic.Int64
+	// Per request: refused before admission.
+	RateLimited, Overloaded, Backpressured atomic.Int64
 }
 
 // InFlight returns the number of admitted requests not yet answered.
@@ -228,7 +233,11 @@ func (s *Service) Submit(ctx context.Context, p auth.Principal, subs []*event.Su
 		case OutcomeUnknown:
 			s.Stats.Unknown.Add(1)
 		default:
-			s.Stats.Rejected.Add(1)
+			if r.Code == CodeBrokerUnavailable {
+				s.Stats.Unavailable.Add(1)
+			} else {
+				s.Stats.Rejected.Add(1)
+			}
 		}
 	}
 	return results, nil

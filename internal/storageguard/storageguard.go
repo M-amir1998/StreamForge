@@ -39,6 +39,10 @@ func DefaultAreas() []Area {
 	}
 }
 
+// DiskFree reports the bytes available to this process and the total bytes
+// of the filesystem holding path.
+func DiskFree(path string) (free, total uint64, err error) { return diskFree(path) }
+
 // DefaultReserveBytes is the free-disk reserve that StreamForge tooling refuses to consume.
 const DefaultReserveBytes = int64(30) << 30
 

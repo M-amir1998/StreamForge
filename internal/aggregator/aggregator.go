@@ -91,6 +91,11 @@ type Config struct {
 	MaxPendingOutbox int64
 	// Owner identifies this member in the ownership table (diagnostics).
 	Owner string
+	// CommitLatency, if set, is called once per contribution of a committed
+	// batch that was applied or found already applied (not conflicting, not
+	// late), with commit wall clock minus the gateway's received_at. The two
+	// clocks are on different hosts: a negative value is clock skew.
+	CommitLatency func(time.Duration)
 }
 
 // Validate checks the configuration.
@@ -214,6 +219,9 @@ func (a *Aggregator) Handle(ctx context.Context, tp broker.TopicPartition, recs 
 	}
 	a.Stats.Applied.Add(int64(res.Applied))
 	a.Stats.Duplicates.Add(int64(res.Duplicates))
+	if a.cfg.CommitLatency != nil {
+		a.observeLatency(cs, res)
+	}
 	a.Stats.LateWindowDrops.Add(int64(res.LateWindowDrops))
 	a.Stats.Finalized.Add(int64(res.Finalized))
 	a.Stats.Emitted.Add(int64(res.Emitted))
@@ -258,6 +266,24 @@ func (a *Aggregator) Handle(ctx context.Context, tp broker.TopicPartition, recs 
 		}
 	}
 	return len(recs), nil
+}
+
+// observeLatency reports ingest-to-commit latency for the contributions
+// that have a durable result in the state.
+func (a *Aggregator) observeLatency(cs []state.Contribution, res state.ApplyResult) {
+	failed := map[int64]bool{}
+	for _, cf := range res.Conflicts {
+		failed[cf.Offset] = true
+	}
+	for _, lt := range res.Late {
+		failed[lt.Contribution.Offset] = true
+	}
+	now := a.now()
+	for _, c := range cs {
+		if !failed[c.Offset] {
+			a.cfg.CommitLatency(now.Sub(c.IngestedAt))
+		}
+	}
 }
 
 func (a *Aggregator) publishWithoutOriginal(ctx context.Context, l *broker.Record) error {

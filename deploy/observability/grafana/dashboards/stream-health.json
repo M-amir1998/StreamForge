@@ -1,0 +1,714 @@
+{
+  "annotations": {
+    "list": []
+  },
+  "description": "Consumer lag, queues, backpressure and rebalances. Lag is absent (not zero) when unknown.",
+  "editable": false,
+  "graphTooltip": 1,
+  "links": [
+    {
+      "targetBlank": true,
+      "title": "Runbooks",
+      "type": "link",
+      "url": "https://github.com/M-amir1998/StreamForge/blob/main/docs/runbooks/README.md"
+    },
+    {
+      "asDropdown": true,
+      "tags": [
+        "streamforge"
+      ],
+      "title": "StreamForge dashboards",
+      "type": "dashboards"
+    }
+  ],
+  "panels": [
+    {
+      "gridPos": {
+        "h": 3,
+        "w": 24,
+        "x": 0,
+        "y": 0
+      },
+      "id": 1,
+      "options": {
+        "content": "Consumer lag, queues, backpressure and rebalances. Lag is absent (not zero) when unknown.\n\nSeries carry the `traffic` label of their scrape target: every local profile scrapes **synthetic** workload only. Choose the traffic above; never compare synthetic and real traffic in one panel. Runbooks: [docs/runbooks](https://github.com/M-amir1998/StreamForge/blob/main/docs/runbooks/README.md).",
+        "mode": "markdown"
+      },
+      "title": "About this dashboard",
+      "type": "text"
+    },
+    {
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 3
+      },
+      "id": 2,
+      "panels": [],
+      "title": "Lag",
+      "type": "row"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "description": "Records between committed and end offsets (background probe; absent while unknown). Runbook: https://github.com/M-amir1998/StreamForge/blob/main/docs/runbooks/consumer-lag.md",
+      "fieldConfig": {
+        "defaults": {
+          "links": [
+            {
+              "targetBlank": true,
+              "title": "Runbook: consumer-lag",
+              "url": "https://github.com/M-amir1998/StreamForge/blob/main/docs/runbooks/consumer-lag.md"
+            }
+          ],
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 4
+      },
+      "id": 3,
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "max by (group, topic) (streamforge_consumer_lag_records{traffic=~\"$traffic\"})",
+          "legendFormat": "{{group}} {{topic}}",
+          "refId": "A"
+        }
+      ],
+      "title": "Consumer lag",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "description": "0 when some partition's lag could not be read (broker unreachable). Runbook: https://github.com/M-amir1998/StreamForge/blob/main/docs/runbooks/broker-down.md",
+      "fieldConfig": {
+        "defaults": {
+          "links": [
+            {
+              "targetBlank": true,
+              "title": "Runbook: broker-down",
+              "url": "https://github.com/M-amir1998/StreamForge/blob/main/docs/runbooks/broker-down.md"
+            }
+          ],
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 6,
+        "x": 12,
+        "y": 4
+      },
+      "id": 4,
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "min by (group) (streamforge_consumer_lag_known{traffic=~\"$traffic\"})",
+          "legendFormat": "{{group}}",
+          "refId": "A"
+        }
+      ],
+      "title": "Lag known",
+      "type": "stat"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "description": "1 if the probe's last observation succeeded. Runbook: https://github.com/M-amir1998/StreamForge/blob/main/docs/runbooks/telemetry-probes.md",
+      "fieldConfig": {
+        "defaults": {
+          "links": [
+            {
+              "targetBlank": true,
+              "title": "Runbook: telemetry-probes",
+              "url": "https://github.com/M-amir1998/StreamForge/blob/main/docs/runbooks/telemetry-probes.md"
+            }
+          ],
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 12
+      },
+      "id": 5,
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "min by (job, probe) (streamforge_probe_up{traffic=~\"$traffic\"})",
+          "legendFormat": "{{job}} {{probe}}",
+          "refId": "A"
+        }
+      ],
+      "title": "Probe health",
+      "type": "timeseries"
+    },
+    {
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 20
+      },
+      "id": 6,
+      "panels": [],
+      "title": "Queues and backpressure",
+      "type": "row"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "description": "Polled but not yet committable (bounded by the high watermark). Runbook: https://github.com/M-amir1998/StreamForge/blob/main/docs/runbooks/consumer-lag.md",
+      "fieldConfig": {
+        "defaults": {
+          "links": [
+            {
+              "targetBlank": true,
+              "title": "Runbook: consumer-lag",
+              "url": "https://github.com/M-amir1998/StreamForge/blob/main/docs/runbooks/consumer-lag.md"
+            }
+          ],
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 21
+      },
+      "id": 7,
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (group) (streamforge_consumer_queued_records{traffic=~\"$traffic\"})",
+          "legendFormat": "{{group}}",
+          "refId": "A"
+        }
+      ],
+      "title": "Queued records",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "description": "Runbook: https://github.com/M-amir1998/StreamForge/blob/main/docs/runbooks/high-error-rate.md",
+      "fieldConfig": {
+        "defaults": {
+          "links": [
+            {
+              "targetBlank": true,
+              "title": "Runbook: high-error-rate",
+              "url": "https://github.com/M-amir1998/StreamForge/blob/main/docs/runbooks/high-error-rate.md"
+            }
+          ],
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 21
+      },
+      "id": 8,
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "max by (group) (streamforge_consumer_oldest_queued_seconds{traffic=~\"$traffic\"})",
+          "legendFormat": "{{group}}",
+          "refId": "A"
+        }
+      ],
+      "title": "Oldest queued record",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "description": "paused: high watermark reached; failing: handler retrying. Runbook: https://github.com/M-amir1998/StreamForge/blob/main/docs/runbooks/consumer-lag.md",
+      "fieldConfig": {
+        "defaults": {
+          "links": [
+            {
+              "targetBlank": true,
+              "title": "Runbook: consumer-lag",
+              "url": "https://github.com/M-amir1998/StreamForge/blob/main/docs/runbooks/consumer-lag.md"
+            }
+          ],
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 29
+      },
+      "id": 9,
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (group, state) (streamforge_consumer_partitions{traffic=~\"$traffic\"})",
+          "legendFormat": "{{group}} {{state}}",
+          "refId": "A"
+        }
+      ],
+      "title": "Partitions by state",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "description": "Runbook: https://github.com/M-amir1998/StreamForge/blob/main/docs/runbooks/slow-sink.md",
+      "fieldConfig": {
+        "defaults": {
+          "links": [
+            {
+              "targetBlank": true,
+              "title": "Runbook: slow-sink",
+              "url": "https://github.com/M-amir1998/StreamForge/blob/main/docs/runbooks/slow-sink.md"
+            }
+          ],
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 29
+      },
+      "id": 10,
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (group, event) (increase(streamforge_consumer_events_total{event=~\"pause|resume\",traffic=~\"$traffic\"}[$__rate_interval]))",
+          "legendFormat": "{{group}} {{event}}",
+          "refId": "A"
+        }
+      ],
+      "title": "Pause and resume",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "description": "Admitted requests against the max_in_flight bound. Runbook: https://github.com/M-amir1998/StreamForge/blob/main/docs/runbooks/ingest-overload.md",
+      "fieldConfig": {
+        "defaults": {
+          "links": [
+            {
+              "targetBlank": true,
+              "title": "Runbook: ingest-overload",
+              "url": "https://github.com/M-amir1998/StreamForge/blob/main/docs/runbooks/ingest-overload.md"
+            }
+          ],
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 37
+      },
+      "id": 11,
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum(streamforge_ingest_in_flight_requests{traffic=~\"$traffic\"})",
+          "legendFormat": "in flight",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum(streamforge_ingest_in_flight_capacity{traffic=~\"$traffic\"})",
+          "legendFormat": "capacity",
+          "refId": "B"
+        }
+      ],
+      "title": "Ingest in flight",
+      "type": "timeseries"
+    },
+    {
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 45
+      },
+      "id": 12,
+      "panels": [],
+      "title": "Rebalances and broker",
+      "type": "row"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "description": "Runbook: https://github.com/M-amir1998/StreamForge/blob/main/docs/runbooks/consumer-lag.md",
+      "fieldConfig": {
+        "defaults": {
+          "links": [
+            {
+              "targetBlank": true,
+              "title": "Runbook: consumer-lag",
+              "url": "https://github.com/M-amir1998/StreamForge/blob/main/docs/runbooks/consumer-lag.md"
+            }
+          ],
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 46
+      },
+      "id": 13,
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (group, event) (increase(streamforge_consumer_events_total{event=~\"assigned|revoked|lost|fenced_session|fenced_record\",traffic=~\"$traffic\"}[$__rate_interval]))",
+          "legendFormat": "{{group}} {{event}}",
+          "refId": "A"
+        }
+      ],
+      "title": "Rebalance events",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "description": "ambiguous: may have been written. Runbook: https://github.com/M-amir1998/StreamForge/blob/main/docs/runbooks/broker-down.md",
+      "fieldConfig": {
+        "defaults": {
+          "links": [
+            {
+              "targetBlank": true,
+              "title": "Runbook: broker-down",
+              "url": "https://github.com/M-amir1998/StreamForge/blob/main/docs/runbooks/broker-down.md"
+            }
+          ],
+          "unit": "ops"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 46
+      },
+      "id": 14,
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (job, topic, outcome) (rate(streamforge_broker_produce_records_total{traffic=~\"$traffic\"}[$__rate_interval]))",
+          "legendFormat": "{{job}} {{topic}} {{outcome}}",
+          "refId": "A"
+        }
+      ],
+      "title": "Produced records by outcome",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "description": "One produce call until every record is acknowledged or failed. Runbook: https://github.com/M-amir1998/StreamForge/blob/main/docs/runbooks/broker-down.md",
+      "fieldConfig": {
+        "defaults": {
+          "links": [
+            {
+              "targetBlank": true,
+              "title": "Runbook: broker-down",
+              "url": "https://github.com/M-amir1998/StreamForge/blob/main/docs/runbooks/broker-down.md"
+            }
+          ],
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 54
+      },
+      "id": 15,
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "histogram_quantile(0.5, sum by (le, job) (rate(streamforge_broker_produce_duration_seconds_bucket{traffic=~\"$traffic\"}[$__rate_interval])))",
+          "legendFormat": "p50 {{job}}",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "histogram_quantile(0.95, sum by (le, job) (rate(streamforge_broker_produce_duration_seconds_bucket{traffic=~\"$traffic\"}[$__rate_interval])))",
+          "legendFormat": "p95 {{job}}",
+          "refId": "B"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "histogram_quantile(0.99, sum by (le, job) (rate(streamforge_broker_produce_duration_seconds_bucket{traffic=~\"$traffic\"}[$__rate_interval])))",
+          "legendFormat": "p99 {{job}}",
+          "refId": "C"
+        }
+      ],
+      "title": "Produce latency",
+      "type": "timeseries"
+    }
+  ],
+  "refresh": "30s",
+  "schemaVersion": 39,
+  "tags": [
+    "streamforge"
+  ],
+  "templating": {
+    "list": [
+      {
+        "current": {},
+        "hide": 0,
+        "label": "Data source",
+        "name": "datasource",
+        "query": "prometheus",
+        "type": "datasource"
+      },
+      {
+        "allValue": ".*",
+        "current": {},
+        "datasource": {
+          "type": "prometheus",
+          "uid": "${datasource}"
+        },
+        "definition": "label_values(streamforge_build_info, traffic)",
+        "hide": 0,
+        "includeAll": true,
+        "label": "Traffic",
+        "multi": true,
+        "name": "traffic",
+        "query": {
+          "query": "label_values(streamforge_build_info, traffic)",
+          "refId": "traffic"
+        },
+        "refresh": 2,
+        "sort": 1,
+        "type": "query"
+      }
+    ]
+  },
+  "time": {
+    "from": "now-1h",
+    "to": "now"
+  },
+  "timezone": "utc",
+  "title": "StreamForge / Stream Health",
+  "uid": "sf-stream-health",
+  "version": 1
+}

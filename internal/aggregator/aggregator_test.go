@@ -491,3 +491,35 @@ func TestOutboxBacklogStallsThePartition(t *testing.T) {
 		t.Fatalf("%d %v", n, err)
 	}
 }
+
+// Ingest-to-commit latency is reported for every contribution with a durable
+// result (applied, or already applied), never for conflicts or late events.
+func TestCommitLatencyOnlyForDurableResults(t *testing.T) {
+	cfg := testConfig()
+	var got []time.Duration
+	cfg.CommitLatency = func(d time.Duration) { got = append(got, d) }
+	e := setupCfg(t, cfg, state.NewMemory(), nil)
+	first := recs(normalized(t, "t1", "e1", "dev-1", base.Add(-3*time.Second), 1), normalized(t, "t1", "e1", "dev-1", base.Add(-3*time.Second), 1))
+	if _, err := e.agg.Handle(e.ctx, tp, first); err != nil {
+		t.Fatal(err)
+	}
+	second := recs(
+		normalized(t, "t1", "e1", "dev-1", base.Add(-3*time.Second), 999), // identity conflict
+		normalized(t, "t1", "e2", "dev-1", base.Add(-time.Second), 2),
+		normalized(t, "t1", "e3", "dev-1", base.Add(-10*time.Minute), 3), // every window final: late
+		[]byte(`{not json`),
+	)
+	for i := range second {
+		second[i].Offset = int64(2 + i)
+	}
+	if _, err := e.agg.Handle(e.ctx, tp, second); err != nil {
+		t.Fatal(err)
+	}
+	if e.agg.Stats.Conflicts.Load() != 1 || e.agg.Stats.Late.Load() != 1 {
+		t.Fatalf("fixture: conflicts %d late %d", e.agg.Stats.Conflicts.Load(), e.agg.Stats.Late.Load())
+	}
+	want := []time.Duration{3 * time.Second, 3 * time.Second, time.Second}
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("latencies %v, want %v", got, want)
+	}
+}

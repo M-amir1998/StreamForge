@@ -52,7 +52,7 @@ func TestIngestProcessorAggregatorKafkaPostgres(t *testing.T) {
 	}
 	icfg := config.DefaultIngest()
 	icfg.Broker.Brokers, icfg.TokensFile = brokers, tf
-	icfg.HTTPAddr, icfg.GRPCAddr, icfg.AdminAddr = freeAddr(t), "", freeAddr(t)
+	icfg.HTTPAddr, icfg.GRPCAddr, icfg.AdminAddr = freeAddr(t), freeAddr(t), freeAddr(t)
 	pcfg := config.DefaultProcessor()
 	pcfg.Broker.Brokers, pcfg.AdminAddr = brokers, freeAddr(t)
 	pcfg.Consumer.Group = fmt.Sprintf("it-processor-%d", run)
@@ -72,10 +72,11 @@ func TestIngestProcessorAggregatorKafkaPostgres(t *testing.T) {
 	qcfg.State.DSN, qcfg.State.Password = db.DSN, db.Password
 	qcfg.Postgres.DSN, qcfg.Postgres.Password = db.DSN, db.Password
 
-	for _, c := range []*config.Common{&pcfg.Common, &acfg.Common, &scfg.Common} {
-		c.ProbeInterval = config.Duration{Duration: 200 * time.Millisecond}
-	}
 	traceDir := t.TempDir()
+	for _, c := range []*config.Common{&icfg.Common, &pcfg.Common, &acfg.Common, &scfg.Common, &qcfg.Common} {
+		c.ProbeInterval = config.Duration{Duration: 200 * time.Millisecond}
+		c.DiskPath = traceDir // disk metrics against the default reserve
+	}
 	traceToFiles(traceDir, map[string]*config.Common{"ingest": &icfg.Common, "processor": &pcfg.Common, "aggregator": &acfg.Common,
 		"sink": &scfg.Common, "query": &qcfg.Common})
 	var logs logSink
@@ -268,6 +269,13 @@ func TestIngestProcessorAggregatorKafkaPostgres(t *testing.T) {
 	}
 	t.Logf("accounting: %s", acc.Statement)
 	checkServiceMetrics(t, tenant, []string{itok, qtok}, attempts, icfg.AdminAddr, pcfg, acfg, scfg, qcfg.AdminAddr)
+	grpcRefused(t, icfg.GRPCAddr)
+	fams := map[string]*family{}
+	for _, addr := range []string{icfg.AdminAddr, pcfg.AdminAddr, acfg.AdminAddr, scfg.AdminAddr, qcfg.AdminAddr} {
+		waitMetric(t, addr, "streamforge_disk_free_bytes", func(_ float64, ok bool) bool { return ok })
+		scrapeFamilies(t, addr, fams)
+	}
+	checkObservabilityRefs(t, fams)
 	stop() // flushes every service's spans
 	checkLogs(t, logs.String(), []string{"ingest", "processor", "aggregator", "sink", "query"}, itok, qtok, db.Password)
 	checkTraces(t, traceDir, itok, qtok, db.Password, tenant)
