@@ -39,7 +39,7 @@ The pipeline needs no credentials. It pushes nothing, publishes no image, and de
 |-------|------|--------------|------------------|
 | Toolchain | always | `go version`; `go mod download`, `verify`, `tidy -diff` | `scripts/check.sh` |
 | Static checks | always | gofmt, `go vet`, staticcheck, protobuf lint and generated-code diff | `scripts/check.sh` |
-| Unit tests | always | `go test -json` with coverage (the JSON event stream is the report); the oracle tests | `scripts/check.sh` |
+| Unit tests | always | `go test -json` with coverage (the JSON event stream is the report); the oracle tests; Markdown link check | `scripts/check.sh` |
 | Race tests | `RUN_RACE` (default on) | `go test -race`, natively with a C compiler, else in a pinned Go container | `scripts/test/race.sh` |
 | Fuzz smoke | always | each fuzz target for 10 s | `scripts/test/fuzz-smoke.sh 10s` |
 | Security scans | always | govulncheck; gitleaks on the tree and on the history, redacted, tracing off | `scripts/check.sh` |

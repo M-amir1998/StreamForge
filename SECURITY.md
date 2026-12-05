@@ -16,4 +16,4 @@ Please report suspected vulnerabilities privately via GitHub's "Report a vulnera
 - Local services bind to loopback; debug/pprof endpoints are disabled by default and admin-only.
 - All test data is synthetic.
 
-A threat model will be published in `docs/security/threat-model.md`.
+The threat model is in [docs/security/threat-model.md](docs/security/threat-model.md).

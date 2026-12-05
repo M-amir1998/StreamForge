@@ -37,9 +37,10 @@ func RuntimeConfig(c config.Consumer, log *slog.Logger) consumer.Config {
 // RunProcessor consumes sf.raw.v1, normalizes events and publishes each
 // record's effect (normalized, DLQ or quarantine) before its offset commits.
 //
-// Shutdown order: readiness false → stop polling → drain in-flight handler
-// attempts (bounded) → commit completed prefixes → leave the group →
-// producer close → admin listener closes last.
+// Shutdown order: stop polling → drain in-flight handler attempts (bounded)
+// → commit completed prefixes → leave the group → readiness false →
+// producer close → admin listener closes last. No requests are routed to a
+// consumer, so readiness turning false only after the drain affects none.
 func RunProcessor(ctx context.Context, cfg config.Processor, log *slog.Logger) error {
 	if err := cfg.Validate(); err != nil {
 		return err

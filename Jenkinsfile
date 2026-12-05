@@ -57,6 +57,8 @@ pipeline {
         sh 'go tool cover -func=results/ci/coverage.out | tail -1 | tee results/ci/coverage.txt'
         // Unit tests of the benchmark oracle and checkers (Python standard library only).
         sh 'if command -v python3 >/dev/null; then python3 scripts/bench/oracle_test.py; else echo "SKIPPED: python3 not available"; fi'
+        // Relative links and heading anchors in every tracked Markdown file.
+        sh 'if command -v python3 >/dev/null; then python3 scripts/test/doc_links.py; else echo "SKIPPED: python3 not available"; fi'
       }
     }
     stage('Race tests') {

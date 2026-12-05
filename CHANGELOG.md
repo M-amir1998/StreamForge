@@ -153,6 +153,16 @@ All notable changes are recorded here. The project has not made a release yet.
 - Grafana screenshots of the provisioned dashboards from a compose demo run, recorded in
   `docs/assets/manifest.json` (`scripts/render/`).
 - Deployment profiles A–E with measured resources: `docs/deploy/profiles.md`.
+- Measured plots from committed evidence (`scripts/render/plots.py`): Study A latency against offered
+  rate, and study D3's consumer lag through three hard kills; recorded in `docs/assets/manifest.json`.
+- README rewritten around what was built and measured: architecture and crash-replay diagrams,
+  narrowly stated guarantees, quickstart, one API example, study results, known limitations.
+- Architecture overview, delivery semantics, concurrency, event time, storage model, threat model,
+  benchmark methodology, local quickstart tutorial, API reference, and twelve decision records.
+- Interview guide (`docs/interview/`) with topic pages and ten exercises; the deliberately broken
+  exercise code builds only with `-tags exercise`.
+- `scripts/test/doc_links.py`: relative links and heading anchors of every Markdown file are checked in
+  `scripts/check.sh` and Jenkins.
 
 ### Changed
 - `streamforge_ingest_events_total{outcome="rejected"}` no longer includes broker refusals: they are

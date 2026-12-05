@@ -88,6 +88,42 @@
       ],
       "bytes": 52639,
       "alt": "Grafana Stream Health dashboard: consumer lag near zero except a spike of about 27,000 records for the sink after it was stopped for 33 seconds; queued records and oldest queued age."
+    },
+    {
+      "command": "python scripts/render/plots.py recovery",
+      "run": "20261205T031635Z-1b4c4c",
+      "seed": null,
+      "source_trace": "docs/benchmarks/data/D3/timeline.csv",
+      "alt": "Two-panel chart of study D3. Top: consumer lag of the processor, aggregator and sink over 67 seconds, with shaded periods where each process was killed and restarted. Each restarted consumer's lag grows to between about 6,000 and 16,000 records until it consumes again about 15 seconds later, then drains. Bottom: the gateway kept accepting 1,000 events per second throughout.",
+      "asset": "docs/assets/plots/crash-recovery.png",
+      "kind": "measured",
+      "type": "plot",
+      "renderer": "matplotlib 3.10.7",
+      "source_revision": "5fa9dbe-dirty",
+      "size_px": [
+        935,
+        616
+      ],
+      "bytes": 26928,
+      "source_trace_sha256": "285de446dca6e70bb90c2869911ee64c8437409590f6d12c7d501305f272b33d"
+    },
+    {
+      "command": "python scripts/render/plots.py latency",
+      "run": "20261205T014553Z-d9b26f, 20261205T014701Z-4d52cc, 20261205T014812Z-144a45, 20261205T014920Z-7062b6, 20261205T015038Z-136bbe, 20261205T015153Z-42ccd0",
+      "seed": 1,
+      "source_trace": "docs/benchmarks/results.md",
+      "alt": "Line chart of gateway latency against offered rate in Study A. From 250 to 2,000 events per second, p95 rises from 15 to 98 ms and the rate is sustainable; at 3,000 and 4,000 events per second p99 reaches 299 and 217 ms and the points fail because the load generator fell behind. Every accepted event was processed.",
+      "asset": "docs/assets/plots/latency-vs-rate.png",
+      "kind": "measured",
+      "type": "plot",
+      "renderer": "matplotlib 3.10.7",
+      "source_revision": "5fa9dbe-dirty",
+      "size_px": [
+        880,
+        505
+      ],
+      "bytes": 20032,
+      "source_trace_sha256": "9d0d9aa670994a4bf5fee39c0a582979c40b9eba0064890cee4699eefcf30278"
     }
   ]
 }

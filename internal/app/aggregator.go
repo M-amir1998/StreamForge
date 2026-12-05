@@ -33,9 +33,9 @@ import (
 // in PostgreSQL. A record's offset is committed only after the transaction
 // containing its contribution committed (or its dead letter was acknowledged).
 //
-// Shutdown order: readiness false → stop polling → drain in-flight
-// transactions (bounded) → commit completed prefixes → leave the group →
-// producer and database pool close → admin listener closes last.
+// Shutdown order: stop polling → drain in-flight transactions (bounded) →
+// commit completed prefixes → leave the group → readiness false → producer
+// and database pool close → admin listener closes last.
 func RunAggregator(ctx context.Context, cfg config.Aggregator, log *slog.Logger) error {
 	if err := cfg.Validate(); err != nil {
 		return err

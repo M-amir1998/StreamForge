@@ -22,8 +22,9 @@ Last updated: 2026-12-05. This file is the recovery point for resumed sessions: 
 | 13 | Observability: Prometheus metrics, tracing, log correlation, generated dashboards, SLO rules, 22 alerts, runbooks | done, pushed | cc8d12d, 3f2b18a, db25427, 3d762ca |
 | 14 | Workload driver, microbenchmarks, system-run harness, Studies A and B, profiling-driven decoder optimisation | done, pushed | f124f44, cb34fb8, 664a05c, 3b968a3, 6d802cd, (review fixes) |
 | 15 | Failure studies C–J on the real stack: failpoint, late events, independent oracle, scenario runner; 7 of 8 runs pass, E fails its oracle (no loss; lateness bound shorter than a partition stall) | done, pushed | cfc6123, ff866ef, e52a246, 91427cc, 2b2e7c4, 3de1e86, c36ee58, 5bf2a3a |
-| 16 | Deployment profiles: container image, compose `app` and `observability` profiles with a smoke test, Helm chart (rendered and schema-validated, not installed), Jenkins stages, Grafana screenshots; PostgreSQL plan-cache fix found by the smoke run | done, pushed | a3884c0, (review fixes) |
-| 17–18 | see docs/development/IMPLEMENTATION_PLAN.md | planned | — |
+| 16 | Deployment profiles: container image, compose `app` and `observability` profiles with a smoke test, Helm chart (rendered and schema-validated, not installed), Jenkins stages, Grafana screenshots; PostgreSQL plan-cache fix found by the smoke run | done, pushed | a3884c0, 5fa9dbe |
+| 17 | Measured plots, README rewrite, architecture docs, threat model, methodology, tutorial, API reference, 12 ADRs, interview guide with 10 exercises, Markdown link check | done, pushed | (this commit) |
+| 18 | Release validation | planned | — |
 
 Each pushed SHA was verified with `git ls-remote origin main` after the push.
 
@@ -377,6 +378,18 @@ Details: [deployment profiles](docs/deploy/profiles.md), [Jenkins](docs/ci/jenki
 | gates: `scripts/check.sh`, staticcheck with the integration tag, `scripts/test/race.sh` (all 41 packages), `scripts/test/fuzz-smoke.sh 10s`, `scripts/test/demo-check.sh`, `scripts/test/promtool.sh`, `python scripts/render/assets.py check`, the Jenkins unit-test lines (47 packages, 56.4% coverage), the integration packages under `-race`, the compose smoke at the Jenkins settings (6,010 = 6,010) | pass |
 | `scripts/test/integration.sh all` | first run: `event_time_late_events_crash_rebalance` made no progress for 30 s after a normal start (a stall, cause unknown); not reproduced in 45 reruns (30 under parallel PostgreSQL load); second full run: pass. The test now reports progress on timeout. **Open** |
 | not run for M16 | Jenkins' extended benchmarks; a Jenkins controller |
+
+## Validation evidence (milestone 17)
+
+| Check | Result |
+|-------|--------|
+| plots from committed evidence only (`scripts/render/plots.py`): Study A latency against rate (from `docs/benchmarks/results.md`), D3 lag through three kills (from `docs/benchmarks/data/D3/timeline.csv`); palette checked with a CVD validator; recorded with source hashes in `docs/assets/manifest.json` (6 assets, 20–67 KB each) | pass (`assets.py check`) |
+| README claims checked against code and results; three corrections before commit (Study B figure, token location, 504 body) and one after review (the inbox has no retention) | done |
+| docs written by two parallel agents, reviewed here: figures cited from `results.md`, `failure-results.md`, `profiles.md`; ClickHouse, Kubernetes install and Jenkins run stated as not done. The review found and fixed stale shutdown-order doc comments in `RunProcessor` and `RunAggregator` and a stale sentence in `SECURITY.md` | done |
+| interview exercises: fixtures build only with `-tags exercise`; without the tag `go vet`, `go test` and staticcheck ignore them; with it, the offset-gap tests fail as designed and the race fixture reports a data race under `scripts/test/race.sh` (agent's run) | pass |
+| `scripts/test/doc_links.py` (now in `scripts/check.sh` and Jenkins): 695 relative links and anchors | pass, 0 broken |
+| Mermaid diagrams | **not rendered locally** (no Mermaid renderer installed); syntax reviewed by reading only |
+| gates: `scripts/check.sh` (incl. link and asset checks, gitleaks), staticcheck with the integration tag, `go vet -tags exercise ./docs/interview/...` | pass |
 
 ## Blockers / notes
 

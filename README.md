@@ -1,88 +1,192 @@
 # StreamForge
 
-High-performance Go event-processing platform featuring distributed streaming, concurrent workers,
-backpressure, fault recovery, real-time analytics, and production-grade observability.
+An event ingestion and stream-processing pipeline in Go, built to show correct, bounded and observable
+stream processing on a real broker: partition-aware consumers with safe offset commits, idempotent
+aggregation in PostgreSQL, event-time windows with watermarks, a transactional outbox, dead letters and
+replay. Everything runs on one laptop, on synthetic data.
 
-> **Status: early development.** "High-performance" is a design goal, not a measured claim.
-> Only what is listed under *Implemented* below exists today. See [PROJECT_STATUS.md](PROJECT_STATUS.md).
+![Go 1.27](https://img.shields.io/badge/Go-1.27-00ADD8) ![Kafka 4.4 KRaft](https://img.shields.io/badge/Kafka-4.4_KRaft-555)
+![PostgreSQL 18](https://img.shields.io/badge/PostgreSQL-18-336791) ![CI: Jenkins, not yet run](https://img.shields.io/badge/CI-Jenkins_(not_yet_run)-lightgrey)
+![License MIT](https://img.shields.io/badge/license-MIT-blue)
 
-## What it is
+![Study D3: consumer lag through hard kills of the aggregator, processor and sink under 1,000 events/s; the gateway keeps accepting, every lag drains, and the oracle matches exactly](docs/assets/plots/crash-recovery.png)
 
-StreamForge is an event ingestion, stream-processing and analytics pipeline written in Go on top of a
-real Kafka-compatible broker, with PostgreSQL as the authoritative state store and ClickHouse as an
-analytical projection. It is built to demonstrate correct, bounded, observable stream processing:
-partition-aware consumption with safe offset commits, idempotent durable aggregation, event-time
-windows with watermarks, transactional outbox publishing, dead-lettering and controlled replay.
+*Measured, not illustrative: three services killed with `SIGKILL` in turn under load (study D3). Each
+restarted consumer resumes from its last committed offset once the dead member's session expires. The
+replay is absorbed as duplicates, and an independent oracle finds every window exact.
+[Results](docs/benchmarks/failure-results.md) · [data](docs/benchmarks/data/D3/).*
 
-It is not a Kafka clone and not a Flink replacement.
+## What is proved, and what is not
 
-## Implemented
+| | Status |
+|---|---|
+| Real Kafka 4.4 (KRaft, franz-go) and PostgreSQL 18 integration | integration-tested on every milestone (`scripts/test/integration.sh`) |
+| At-least-once delivery with idempotent durable aggregation | crash, replay, rebalance and zombie-owner tests; failure studies D1–D3 with an independent oracle |
+| Event-time windows: watermarks, lateness, revisions | tested against an independent oracle (study G exact); study E **failed** its oracle (see below) |
+| Overload stays bounded; every accepted event is accounted for | studies A–C: queues bounded, zero loss, rejections visible |
+| Tenant isolation (auth, rate limits, queries, replay) | unit and integration tests; study J |
+| Container image, compose profiles, Grafana | measured smoke run and screenshots ([profiles](docs/deploy/profiles.md)) |
+| Helm chart | linted, rendered and schema-validated; **never installed on a cluster** |
+| Jenkins pipeline | defined; **no Jenkins controller has run it**. Every stage's command was run locally ([jenkins](docs/ci/jenkins.md)) |
+| ClickHouse projection | **not built**: the analytical projection runs on PostgreSQL ([why](docs/adr/README.md)) |
+| End-to-end exactly-once | **not claimed** |
 
-| Area | State |
-|------|-------|
-| Go module, single `streamforge` CLI | implemented |
-| `streamforge doctor` (read-only environment checks) | implemented |
-| `streamforge storage status` / `clean --dry-run` (budgeted, project-owned paths only) | implemented |
-| Local quality gate (`scripts/check.sh`, `scripts/check.ps1`), race tests in a Linux container | implemented |
-| Jenkins pipeline definition (no GitHub Actions) | defined, not yet run on a Jenkins server |
-| Versioned event contracts: strict JSON, canonical payloads, semantic hash, derived IDs, 4 synthetic schemas, protobuf envelope ([data contracts](docs/architecture/data-contracts.md)) | implemented, unit + fuzz tested |
+## Architecture
 
-| Deterministic in-memory Kafka-semantics broker (synthetic, for tests) and pure processing pipeline with explicit dispositions | implemented, unit + race tested |
-| `streamforge demo native` — in-process ingest → process → normalized/DLQ/quarantine with exact reconciliation | implemented |
-
-| Ingestion gateway: REST + gRPC, bearer-token auth with scopes, tenant from principal, per-tenant/global rate limits, bounded bodies/batches/in-flight work, explicit accepted/rejected/unknown outcomes ([ingestion](docs/architecture/ingestion.md), [OpenAPI](api/openapi/streamforge.v1.yaml)) | implemented, integration tested against Kafka 4.4 |
-| Sample producer clients (`streamforge send`): retry with jitter, stable IDs | implemented |
-| Consumer runtime: partition sessions, key-ordered lanes, contiguous-prefix commits, pause/resume watermarks, drain-and-commit on revoke and shutdown ([consumer runtime](docs/architecture/consumer-runtime.md)); `serve processor` | implemented, unit + race + Kafka integration tested |
-| Reliability: producer-buffer admission backpressure, fail-closed in-place retries, dead-letter fallback for refused effects, crash-point and overload tests ([reliability](docs/architecture/reliability.md)) | implemented, synthetic in-process tested |
-| Durable aggregation state in PostgreSQL 18: deduplicating inbox with conflict detection, exact fixed-point window accumulators, monotonic partition progress and ownership-epoch fencing in one transaction per batch; offsets committed only after the database commit; forward-only checksummed migrations ([state](docs/architecture/state.md)); `serve aggregator` | implemented, tested against PostgreSQL 18.7 and Kafka 4.4 (crash replay, zombie owner, restart durability) |
-| Event-time windows: tumbling and sliding, per-(partition, tenant) watermarks, allowed lateness, open/closed/final status, late events dead-lettered, bounded open windows, explicit end of input (`streamforge state`); results independent of batch boundaries ([event time](docs/architecture/state.md#event-time-watermarks-and-late-data)) | implemented, tested against an independent oracle on both stores, with crashes and rebalances |
-| Transactional outbox: window snapshots written in the state transaction, content-derived revisions, leased relay publishing versioned aggregate records to `sf.aggregate.v1` at least once with byte-identical duplicates, backlog bound and pruning ([outbox](docs/architecture/outbox.md)) | implemented, tested on both stores and against Kafka 4.4 (relay crash after publish, lease takeover) |
-| Analytics projection: `serve sink` consumes `sf.aggregate.v1` into an append-only table of window revisions (PostgreSQL schema `sf_analytics`; ClickHouse not installed, see [analytics](docs/architecture/analytics.md)); idempotent batched inserts, latest-revision queries, `streamforge analytics reconcile | latest | counts` | implemented, tested on memory and PostgreSQL and from a real Kafka topic (sink crash before offset commit) |
-| Analytics query API (`serve query`, [query](docs/architecture/query.md), [OpenAPI](api/openapi/query.v1.yaml)): windows, timeseries, summary, event metadata and pipeline status; tenant from the token, strict parameter allowlists, projection or direct-state backend, keyset pagination, bounded range/rows/points/scan/keys/bytes/time/concurrency, read-only pools; sample client `streamforge query` | implemented, tested on memory and PostgreSQL (injection inputs, cross-tenant cursors, timeouts, overload) and against the running services |
-| Dead-letter replay and event accounting ([replay](docs/architecture/replay.md)): `streamforge dlq list | replay` (dry run by default; admin token, audit reason and audit records for execution; replay IDs and lineage; never moves offsets), `streamforge accounting` (what happened to every event ID of a fixture, with cutoff and settle time); projection pruning of superseded revisions | implemented, tested in process (replay applies dead letters exactly once) and against Kafka |
-| Kafka transport (franz-go): acks=all idempotent producer, murmur2 key placement verified against the real broker, cooperative consumer groups with manual commits, topic provisioning with bounded retention ([local stack](docs/development/local-stack.md)) | implemented, integration tested against Kafka 4.4 KRaft |
-
-Everything else in the [implementation plan](docs/development/IMPLEMENTATION_PLAN.md) is planned.
-
-## Quickstart (native, no Docker)
-
-Requires Go 1.27.x.
-
-```bash
-source scripts/env.sh        # project-local Go caches under .cache/
-go build ./...
-go test ./...
-go run ./cmd/streamforge doctor
-go run ./cmd/streamforge storage status
-go run ./cmd/streamforge demo native   # synthetic in-process run, no services
+```mermaid
+flowchart LR
+  C["clients<br/>(REST, gRPC)"] -->|bearer token| I[ingest]
+  I -->|acks=all, idempotent| R[(sf.raw.v1)]
+  R --> P[processor]
+  P --> N[(sf.normalized.v1)]
+  P --> D[(sf.dlq.v1 /<br/>sf.quarantine.v1)]
+  N --> A[aggregator]
+  A <-->|"one transaction per batch:<br/>inbox + windows + progress + outbox"| S[("PostgreSQL<br/>state")]
+  A -->|outbox relay| G[(sf.aggregate.v1)]
+  G --> K[sink]
+  K --> J[("PostgreSQL<br/>analytics projection")]
+  Q[query API] --> J
+  Q -.-> S
 ```
 
-Full local gate: `scripts/check.sh` (bash) or `powershell -File scripts/check.ps1`.
-Race detector: `scripts/test/race.sh` (runs inside `golang:1.27.4-bookworm`; cgo is required).
+Five services in one binary (`streamforge serve <service>`). Every consumer commits an offset only
+after everything before it in that partition is done (a contiguous prefix). The aggregator commits its
+offsets only after the database transaction. A crash between the two replays the batch, and the inbox
+turns the replay into a no-op:
 
-## Local stack (Docker)
-
-```bash
-scripts/dev/pg-password.sh                   # once: local PostgreSQL password in tmp/ (gitignored)
-docker compose --profile core --profile state up -d   # Kafka 4.4 (1 GiB) + PostgreSQL 18 (512 MiB), loopback only
-streamforge auth gen-token -tenant tenant-a -scopes ingest   # follow the printed instructions
-SF_TOKENS_FILE=tmp/tokens.json go run ./cmd/streamforge serve ingest
-go run ./cmd/streamforge serve processor -config configs/local/processor.json   # raw → normalized/DLQ
-SF_POSTGRES_PASSWORD_FILE=tmp/pg-password \
-  go run ./cmd/streamforge serve aggregator -config configs/local/aggregator.json  # normalized → windows → sf.aggregate.v1
-SF_ANALYTICS_POSTGRES_PASSWORD_FILE=tmp/pg-password \
-  go run ./cmd/streamforge serve sink -config configs/local/sink.json              # sf.aggregate.v1 → analytics projection
-SF_POSTGRES_PASSWORD_FILE=tmp/pg-password SF_ANALYTICS_POSTGRES_PASSWORD_FILE=tmp/pg-password \
-  go run ./cmd/streamforge analytics reconcile \
-  -state-config configs/local/aggregator.json -config configs/local/sink.json      # projection vs state
-SF_TOKENS_FILE=tmp/tokens.json SF_POSTGRES_PASSWORD_FILE=tmp/pg-password SF_ANALYTICS_POSTGRES_PASSWORD_FILE=tmp/pg-password   go run ./cmd/streamforge serve query -config configs/local/query.json            # read-only analytics API on :8081
-SF_TOKEN_FILE=tmp/query-token go run ./cmd/streamforge query windows metric=cpu_pct limit=10   # token with the query scope
-SF_TOKENS_FILE=tmp/tokens.json SF_ADMIN_TOKEN_FILE=tmp/admin-token   go run ./cmd/streamforge dlq replay -config configs/local/processor.json -reason-code future_event_time  # dry run
-scripts/test/integration.sh                  # isolated stack (:19092, :15432), tests, durability check, then removed
-docker compose --profile core --profile state down -v   # deletes only this project's volumes
+```mermaid
+sequenceDiagram
+  participant K as Kafka (sf.normalized.v1)
+  participant A as aggregator
+  participant DB as PostgreSQL
+  K->>A: records at offsets 100..149
+  A->>DB: BEGIN; inbox insert (dedup), window update, progress, outbox; COMMIT
+  Note over A: crash here: offsets not committed
+  K->>A: same records again (after restart or rebalance)
+  A->>DB: inbox already has them: no window change; progress is monotonic
+  A->>K: commit offset 150
 ```
 
-See [docs/development/local-stack.md](docs/development/local-stack.md) for limits and disk bounds.
+More: [overview](docs/architecture/overview.md), [delivery semantics](docs/architecture/delivery-semantics.md),
+[event time](docs/architecture/event-time.md), [storage model](docs/architecture/storage-model.md),
+[decision records](docs/adr/README.md).
+
+## Guarantees, stated narrowly
+
+- **At-least-once delivery** from an accepted request to the state store. The gateway answers `accepted`
+  only after the broker's acknowledgement. When the outcome is unknown (timeout, broker gone), it says
+  `unknown`, and the client resends with the same event ID.
+- **Idempotent aggregation.** Durable window state changes once per unique event ID and stage, within
+  Kafka's retention. The inbox keeps every identity; nothing prunes it, so its growth is the price of
+  that. A conflicting resend (same ID, different content) is dead-lettered, not applied.
+- **Order** is per partition, by key. Nothing orders events across partitions.
+- **Analytics** receive window revisions at least once. Queries read the latest revision per window, so
+  duplicates do not inflate results.
+- **Not covered:** loss of the single broker's or database's disk, replay beyond retention, clock skew, and
+  atomicity across Kafka and PostgreSQL beyond the inbox and outbox. Details:
+  [delivery semantics](docs/architecture/delivery-semantics.md).
+
+## Quickstart
+
+Go 1.27.x, Git Bash or a POSIX shell. No Docker needed for the first step.
+
+```bash
+source scripts/env.sh                      # project-local Go caches under .cache/
+go test ./...                              # deterministic unit, simulation and fuzz-seed tests
+go run ./cmd/streamforge demo native       # in-process ingest → process → normalized/DLQ, exact accounting
+```
+
+With Docker, the whole system as containers (Kafka, PostgreSQL, five services, Prometheus, Grafana):
+
+```bash
+SF_SMOKE_KEEP=1 scripts/dev/compose-smoke.sh   # build, start, 30 s of load, accounting, checks
+# Grafana: http://127.0.0.1:13000 · ingest: http://127.0.0.1:18080 · query: http://127.0.0.1:18081
+scripts/dev/compose-smoke.sh down              # removes this project's containers and volumes only
+```
+
+Integration tests against a real broker and database: `scripts/test/integration.sh`. Step by step:
+[local quickstart](docs/tutorials/local-quickstart.md).
+
+### One event
+
+```bash
+TOKEN=$(sed -E 's/.*"tenant-a":"([^"]+)".*/\1/' tmp/compose/load-tokens.json)   # written by compose-smoke.sh
+curl -s -X POST http://127.0.0.1:18080/v1/events \
+  -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"event_id":"evt-0001","source_id":"sensor-gw-1","event_type":"device.temperature","schema_version":1,
+       "event_time":"2026-01-15T10:00:05Z","payload":{"device_id":"dev-42","value":71.6,"unit":"F"}}'
+```
+
+```json
+{"result":{"event_id":"evt-0001","outcome":"accepted","partition":2,"offset":41}}
+```
+
+`202` means the broker acknowledged the event. The response shape is from
+[the OpenAPI spec](api/openapi/streamforge.v1.yaml); partition and offset vary. Invalid input gets `422`
+with a field-level code. Overload gets `429` or `503` with `Retry-After`. A publish timeout gets `504`, a
+retryable error: the outcome is unknown, so resend with the same ID. [API reference](docs/api.md).
+
+## Measured results
+
+All numbers come from one laptop (13th-gen Intel i5, 16 GB RAM, Windows 11 with Docker Desktop on
+WSL2). The services, Kafka, PostgreSQL and the load generator all share it. Treat the numbers as
+behaviour, not as capacity.
+
+![Study A: gateway p50, p95 and p99 latency against offered rate; sustainable up to 2,000 events/s on this host](docs/assets/plots/latency-vs-rate.png)
+
+| Study | What it showed | Result |
+|-------|----------------|--------|
+| A: offered rate | sustainable up to **2,000 events/s** (p95 98 ms, zero loss). At 3,000 and 4,000/s the load generator fell behind; still zero loss | [results](docs/benchmarks/results.md#study-a-offered-rate) |
+| B: batching | per-transaction cost limits throughput: at 16 records per aggregator transaction, goodput was 975/s of 2,000/s offered; 256 and 500 kept up | [results](docs/benchmarks/results.md#study-b-batching-and-concurrency) |
+| C: backpressure | queues stayed within bounds, memory ≤ 81 MiB, tenant throttled over its limit, zero loss | pass |
+| D1–D3: crashes | failpoints after handling and after the state commit; hard kills of three services: oracle exact | pass |
+| E: rebalance | takeover in 15.8 s (session timeout). 132 on-time events were judged late after a partition stalled while another advanced the watermark. Nothing was lost, but the oracle failed. The lesson is documented | **fail**, explained |
+| F: dependency outages | PostgreSQL and Kafka stopped under load: no process exited, ready < 1 s after recovery, zero loss. This study found a producer bug, now fixed | pass |
+| G: event time | 884 windows exact in state and projection | pass |
+| J: tenant isolation | the second tenant was unaffected while the first was held at its rate limit | pass |
+
+Plans were committed before the runs: [plan](docs/benchmarks/plan.md), [failure plan](docs/benchmarks/failure-plan.md).
+Method: [methodology](docs/benchmarks/methodology.md). Failure results: [failure-results](docs/benchmarks/failure-results.md).
+
+## Observability
+
+Prometheus metrics from every service, seven generated Grafana dashboards, SLO rules, 22 alerts with
+runbooks, and trace and log correlation ([observability](docs/architecture/observability.md),
+[runbooks](docs/runbooks/README.md)). These screenshots come from the compose stack during a demo run in
+which the sink was stopped for 33 s:
+
+![Grafana Stream Health: consumer lag near zero except a spike of about 27,000 records for the sink after its 33-second stop, drained within one scrape](docs/assets/grafana/stream-health.png)
+
+More: [pipeline overview](docs/assets/grafana/pipeline-overview.png), [processing](docs/assets/grafana/processing.png),
+[event time](docs/assets/grafana/event-time.png). How each asset was made, from which run and revision:
+[manifest](docs/assets/manifest.json).
+
+## Deployment profiles
+
+| Profile | What runs | Status |
+|---------|-----------|--------|
+| A native | Go core with the in-memory broker | tested |
+| B minimal | Kafka + PostgreSQL in compose, services as processes or containers | tested |
+| C analytics | ClickHouse | not built |
+| D observability | Prometheus + Grafana | tested |
+| E Kubernetes | Helm chart | rendered and validated only |
+
+Image: 38 MB, `scratch`, non-root, read-only root filesystem. Details and measured footprint:
+[deployment profiles](docs/deploy/profiles.md).
+
+## Known limitations
+
+- Single Kafka broker and single PostgreSQL instance (development topology). No replication was tested.
+- The analytical projection is PostgreSQL, not ClickHouse.
+- No Jenkins run, no Kubernetes install.
+- Study E failed its oracle, explained above: `out_of_order + allowed_lateness` must exceed the longest
+  partition stall.
+- One intermittent stall in an end-to-end test (once in M16; not reproduced in 45 reruns) is open
+  ([details](docs/ci/jenkins.md#local-run-of-every-stage)).
+- All measurements come from one shared laptop.
+
+Status and evidence per milestone: [PROJECT_STATUS.md](PROJECT_STATUS.md). Learning material:
+[interview guide](docs/interview/README.md).
 
 ## License
 

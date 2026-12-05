@@ -1,14 +1,13 @@
 # Next steps
 
-Milestone 16 is done: [deployment profiles](docs/deploy/profiles.md), [Jenkins](docs/ci/jenkins.md).
+Milestones 16 and 17 are done. M17: [README](README.md), [ADRs](docs/adr/README.md), [interview guide](docs/interview/README.md). M16: [deployment profiles](docs/deploy/profiles.md), [Jenkins](docs/ci/jenkins.md).
 `scripts/dev/compose-smoke.sh` runs every compose profile and tears it down; `scripts/dev/helm-check.sh`
 validates the chart without a cluster.
 
-1. Milestone 17: plots and animations from recorded traces (`docs/benchmarks/data/`), README rewrite
-   with Mermaid diagrams, ADRs, interview guide, tutorials; every asset in `docs/assets/manifest.json`.
-2. Milestone 18: release validation from a clean clone, final status report, release notes. Watch
+1. Milestone 18: release validation from a clean clone, final status report, release notes. Watch
    `TestAggregationScenariosPostgres/event_time_late_events_crash_rebalance`: it stalled once in M16
-   and now reports per-partition progress when it times out.
+   and now reports per-partition progress when it times out. Run the README's `curl` example against
+   the compose stack and record the real response (its shape is taken from the OpenAPI spec so far).
 
 Resume commands:
 
