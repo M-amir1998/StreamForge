@@ -4,6 +4,10 @@ All notable changes are recorded here.
 
 ## [Unreleased]
 
+### Fixed
+- Release report: sliding windows were listed as validated by study G, which used tumbling windows; they
+  are covered by oracle tests only. Studies H and I are named as tests, not runs.
+
 ## [0.1.0-rc.1] - 2026-12-05
 
 First pre-release. Tested versus planned features, and the evidence for each, are in the

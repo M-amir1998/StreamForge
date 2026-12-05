@@ -24,7 +24,7 @@ Last updated: 2026-12-05. This file is the recovery point for resumed sessions: 
 | 15 | Failure studies C–J on the real stack: failpoint, late events, independent oracle, scenario runner; 7 of 8 runs pass, E fails its oracle (no loss; lateness bound shorter than a partition stall) | done, pushed | cfc6123, ff866ef, e52a246, 91427cc, 2b2e7c4, 3de1e86, c36ee58, 5bf2a3a |
 | 16 | Deployment profiles: container image, compose `app` and `observability` profiles with a smoke test, Helm chart (rendered and schema-validated, not installed), Jenkins stages, Grafana screenshots; PostgreSQL plan-cache fix found by the smoke run | done, pushed | a3884c0, 5fa9dbe |
 | 17 | Measured plots, README rewrite, architecture docs, threat model, methodology, tutorial, API reference, 12 ADRs, interview guide with 10 exercises, Markdown link check | done, pushed | 47c7b35, 3508ae6 |
-| 18 | Release validation from a fresh clone of 3508ae6: every required local gate passed; README example fixed; release report; pre-release tag `v0.1.0-rc.1` | done, pushed | (this commit) |
+| 18 | Release validation from a fresh clone of 3508ae6: every required local gate passed; README example fixed; release report; pre-release tag `v0.1.0-rc.1` on ef3dcbb | done, pushed | ef3dcbb (tagged), (this commit: report corrections) |
 
 Each pushed SHA was verified with `git ls-remote origin main` after the push.
 
@@ -403,14 +403,14 @@ scratch directory. `git ls-files --eol` shows one CRLF file, `scripts/check.ps1`
 
 | Check (fresh clone of `3508ae6`) | Result |
 |-------|--------|
-| `go test -count=1 -json ./...` | 388 tests pass, 0 fail, 1 skip (`TestWritePromQLCheckFile`); 41 packages pass, 5 without tests |
+| `go test -count=1 -json ./...` | 388 tests and subtests pass, 0 fail, 1 skip (`TestWritePromQLCheckFile`); 41 packages pass, 5 without tests |
 | `go run ./cmd/streamforge demo native`, and `scripts/test/demo-check.sh bin/streamforge 5000` | output identical to the tutorial; accounting checks pass |
 | `scripts/check.sh` | pass: 698 links, 6 assets, govulncheck clean, gitleaks clean on the tree and on 48 commits |
 | staticcheck `-tags integration`; `scripts/test/fuzz-smoke.sh 10s` (3 targets); `scripts/test/promtool.sh` (125 rules); `scripts/dev/helm-check.sh` | pass |
 | `scripts/test/race.sh` | 41 packages pass (package-level), no race reported |
 | `scripts/test/integration.sh all` | all packages pass (package-level), including `event_time_late_events_crash_rebalance`: one more clean run; the stall stays **open** |
 | compose smoke, first run as the tutorial writes it | **exit 1**: the load generator refused at 29.9 GiB free (30 GiB default reserve), and the reason was only in `load.out`. Fixed: the script now prints it |
-| compose smoke with `SF_SMOKE_RESERVE_GIB=20` (`tmp/compose/smoke-20261205T060115Z` in the clone) | pass: healthy in 34 s; 12,500/12,500 accepted at 500/s, p95 51.7 ms; accounting 15,000 = 15,000; 5 targets up; Grafana healthy; idle memory 11–17 MiB per service |
+| compose smoke with `SF_SMOKE_RESERVE_GIB=20` (`tmp/compose/smoke-20261205T060115Z` in the clone, deleted with it; logs copied to `tmp/m18-clone/`) | pass: healthy in 34 s; 12,500/12,500 accepted at 500/s, p95 51.7 ms; accounting 15,000 = 15,000; 5 targets up; Grafana healthy; idle memory 11–17 MiB per service |
 | `streamforge doctor` in the clone | `fail disk` (29.8 GiB free against 30 GiB): correct for this host; documented in the tutorial |
 | README `curl` example against the stack | **failed as written**: `422 timestamp_out_of_range`, because the fixed `event_time` (2026-01-15) was more than 30 days old. Now uses the current time: `202` `{"result":{"event_id":"evt-0001","outcome":"accepted","partition":3,"offset":9371}}`. A resend of the same ID was also `202` (dedup is in the aggregator's inbox). Same fix in `docs/api.md` |
 | tutorial query examples (`/v1/analytics/windows`, `streamforge query windows`, `pipeline-status`) | `200`, response shape as documented |
@@ -418,7 +418,10 @@ scratch directory. `git ls-files --eol` shows one CRLF file, `scripts/check.ps1`
 | Mermaid on github.com (headless Chrome screenshots) | the 2 diagrams in the README and the 6 in delivery semantics rendered. The package graph (overview), outbox states (storage model), trust boundaries (threat model) and dependency graph (SLOs) were **not confirmed**: GitHub's viewer failed to load its own script chunk or did not finish. No parse error was seen |
 | release tree (this commit, before committing): `scripts/check.sh` | pass: 717 links, 6 assets, govulncheck and gitleaks clean |
 | release tree: compose smoke with `SF_SMOKE_RESERVE_GIB=20` (`tmp/compose/smoke-20261205T060957Z`, image revision `3508ae6-dirty`, which is this commit's tree) | pass: healthy in 46 s; 12,500/12,500 accepted, p95 30.5 ms; accounting 15,000 = 15,000; 5 targets up; stack removed |
-| history: authors, trailers, workflows, blobs, private strings, `git diff --check` from the root | 48 commits by the owner's account (one GitHub web initial commit); no co-author or tool trailers; no `.github/workflows` ever; largest blob 67 KB; no private paths; whitespace clean |
+| smoke script's new failure branch: `SF_SMOKE_RATE=0` | exit 1 with `streamforge load: usage error: rate must be > 0` and the teardown hint; stack then removed |
+| after the push: clean clone of `ef3dcbb` | `scripts/check.sh` pass (717 links, 6 assets); commit has no trailers; then tag `v0.1.0-rc.1` (annotated) pushed, `git ls-remote` shows it at `ef3dcbb` |
+| sliding windows (review of the release report) | checked against a brute-force oracle in unit tests and the PostgreSQL e2e scenario only; study G used tumbling 10 s windows. The report's first wording overstated this and was corrected in the next commit, so the tag sits one docs commit behind `main` |
+| history: authors, trailers, workflows, blobs, private strings, `git diff --check` from the root | 48 commits by the owner's account (one GitHub web initial commit); no co-author or tool trailers; no `.github/workflows` ever; largest blob 67 KB; no private paths and no mail addresses in any diff; whitespace clean |
 
 ## Blockers / notes
 
