@@ -208,3 +208,26 @@ func (plainProducer) Produce(context.Context, ...*broker.Record) []broker.Produc
 func (plainProducer) Close()                                                            {}
 
 func mark(t time.Time) window.Mark { return window.Mark{MaxEventTime: t} }
+
+func TestDiskProbeReportsFreeAgainstReserve(t *testing.T) {
+	m := NewMetrics("svc", "v1")
+	free, fail := uint64(70), false
+	p := m.DiskProbe(func() (uint64, uint64, error) {
+		if fail {
+			return 0, 0, errors.New("statfs failed")
+		}
+		return free, 100, nil
+	}, 30, time.Hour, time.Second, nil)
+	p.Once(context.Background())
+	s := samples(t, m)
+	if s["streamforge_disk_free_bytes"] != 70 || s["streamforge_disk_total_bytes"] != 100 || s["streamforge_disk_reserve_bytes"] != 30 ||
+		s["streamforge_probe_up{probe=disk}"] != 1 {
+		t.Fatalf("%v", s)
+	}
+	fail = true
+	p.Once(context.Background())
+	s = samples(t, m)
+	if s["streamforge_probe_up{probe=disk}"] != 0 || s["streamforge_disk_free_bytes"] != 70 {
+		t.Fatalf("a failed observation must keep the last value and report probe_up 0: %v", s)
+	}
+}

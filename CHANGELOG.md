@@ -108,6 +108,9 @@ All notable changes are recorded here. The project has not made a release yet.
   (`docs/architecture/slo.md`).
 - Metrics: PostgreSQL pool statistics (`streamforge_db_pool_*`), free disk against `disk_reserve_bytes` (`disk_path`),
   ingest-to-commit latency (`streamforge_aggregator_ingest_to_commit_seconds`) with clock-skew counting.
+- `scripts/test/promtool.sh`: promtool from the pinned Prometheus image checks the scrape configuration, lints the
+  rules, parses every dashboard and rule expression and runs the alert unit tests
+  (`deploy/observability/prometheus/rules/streamforge.rules.test.yml`).
 
 ### Changed
 - `streamforge_ingest_events_total{outcome="rejected"}` no longer includes broker refusals: they are

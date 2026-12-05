@@ -281,25 +281,24 @@ Same compose stack. Design: [observability](docs/architecture/observability.md),
 
 | Check | Result |
 |-------|--------|
-| `internal/telemetry` unit tests: counters read live, lag probe keeps unknown distinct from 0, HTTP labels are route patterns, producer outcomes, pool and disk probes | pass |
+| `internal/telemetry` unit tests: counters read live, lag probe keeps unknown distinct from 0, HTTP labels are route patterns, producer outcomes, disk probe (free, total, reserve; last value kept on failure). Pool metrics are covered only by the real scrapes below | pass |
 | services test (five real services on Kafka and PostgreSQL) scrapes every `/metrics`: exposition parses, counters equal `/status`, lag 0 with `lag_known` 1, no label outside the allowlist, no tenant or token in any label value, every family documented | pass |
 | every metric and label used by the 7 generated dashboards and the rules exists in those real scrapes (`checkObservabilityRefs`); generated files are current (`internal/obsgen -update`) | pass |
 | tracing: stage batches are new roots with ≤ 32 distinct links, dropped links counted, client `traceparent` linked never adopted, `db` spans only inside recorded spans without arguments, bounded file exporter; the services run produces linked chains ingest → processor → aggregator and outbox publication → sink, each stage span a new root ([trace summary](docs/evidence/trace-summary.txt)) | pass |
 | log correlation: the retry log of a failed attempt carries that attempt's trace and span IDs ([example](docs/evidence/trace-log-correlation.txt)); logs in UTC; repeat limiter bounded | pass |
 | `scripts/test/promtool.sh` (pinned `prom/prometheus:v3.13.5`, `--network none`): `check config`, `check rules --lint=all` (38 rules), all 125 dashboard and rule expressions parse, alert unit tests (fast burn, invalid input excluded, sink stalled vs slow, lag unknown, disk reserve, target down timing) | pass |
 | runbooks and `slo.md` cite only existing CLI commands (`cmd/streamforge` docs test); every alert has a runbook section | pass |
-| mutation checks (all fail the tests): aggregator `applied` wired to received; lag sum reported while a partition is unknown; raw-path HTTP label; commit latency for conflicts or late events; rejected events counted as SLO-eligible or as failures in the rules; a runbook citing a missing command | killed |
+| mutation checks (all fail the tests): aggregator `applied` wired to received; lag sum reported while a partition is unknown; raw-path HTTP label; disk probe reporting free as total; commit latency for conflicts or late events; rejected events counted as SLO-eligible or as failures in the rules; a runbook citing a missing command | killed |
 | race detector, unit and integration (compose network) | pass |
 | full lifecycle `scripts/test/integration.sh all` (41 packages ok, durability, backup/restore, down) | pass |
-| Grafana dashboards rendered in a running Grafana | **not done**: no Grafana image pulled; the dashboards are validated as JSON, by expression parsing and against real scrapes only. Screenshots are planned with the compose observability profile (M16/M17) |
+| Grafana dashboards rendered in a running Grafana | **deferred (choice, not a disk blocker)**: free space now allows the image, but provisioning, a live Prometheus scrape of the services and screenshots are done with the compose observability profile in M16/M17. Until then the dashboards are validated as JSON, by expression parsing and against real scrapes only |
 | issues found: `links_dropped` counted records, not distinct spans; `rejected` mixed invalid input and broker refusals (now `outcome="unavailable"`); file_sd globs are allowed only in the last path segment (`targets/*-<svc>.json`); log times were local | fixed |
 
 ## Blockers / notes
 
-- ClickHouse (spec §16, P1) not installed. Through M12 free disk stayed below the 30 GiB reserve, so per the disk decision
-  the image was not pulled. Since M13 free space is ≈ 40.1 GB (above the reserve, ≈ 7.9 GB headroom). The projection runs on
-  PostgreSQL behind `analytics.Projection`; the ClickHouse mapping is documented in
-  [analytics](docs/architecture/analytics.md#what-a-clickhouse-backend-changes). Study I (duplicate projection) is run on
-  the PostgreSQL projection unless a ClickHouse backend is added and validated.
-- Grafana not run: dashboards validated without rendering (see milestone 13).
+- Analytics projection on PostgreSQL, not ClickHouse (spec §16, P1): disk kept the ClickHouse image out during M11, and the
+  user then chose PostgreSQL for milestone 11. The projection sits behind `analytics.Projection`; the ClickHouse mapping is
+  documented in [analytics](docs/architecture/analytics.md#what-a-clickhouse-backend-changes). Study I (duplicate
+  projection) runs on the PostgreSQL projection.
+- Grafana not run yet: deferred to M16 (see milestone 13).
 - None blocking. Jenkins server not available locally: CI status is "pending", local gate is the evidence.
