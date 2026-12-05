@@ -19,7 +19,8 @@ Last updated: 2026-12-05. This file is the recovery point for resumed sessions: 
 | 10 | Transactional outbox, content-derived revisions, relay to `sf.aggregate.v1` | done, pushed | c130345, 234eb75 |
 | 11 | Analytics projection (PostgreSQL backend; ClickHouse blocked by disk), sink, reconciliation | done, pushed | 8f46aea, 24092f1 |
 | 12 | Query API (projection and state backends), DLQ list/replay with audit, event accounting, projection pruning | done, pushed | 63ff295 |
-| 13–18 | see docs/development/IMPLEMENTATION_PLAN.md | planned | — |
+| 13 | Observability: Prometheus metrics, tracing, log correlation, generated dashboards, SLO rules, 22 alerts, runbooks | done, pushed | cc8d12d, 3f2b18a, db25427, 3d762ca |
+| 14–18 | see docs/development/IMPLEMENTATION_PLAN.md | planned | — |
 
 Each pushed SHA was verified with `git ls-remote origin main` after the push.
 
@@ -37,7 +38,8 @@ Each pushed SHA was verified with `git ls-remote origin main` after the push.
 
 go-build cache 2 GiB, module cache 2 GiB, local service data 3 GiB, results 1 GiB, tmp 256 MiB,
 free-disk reserve 30 GiB. Docker images are outside these areas and are tracked separately:
-`golang:1.27.4-bookworm` 1.25 GB, `apache/kafka:4.4.0` 705 MB, `postgres:18.7-alpine` 434 MB.
+`golang:1.27.4-bookworm` 1.25 GB, `apache/kafka:4.4.0` 705 MB, `postgres:18.7-alpine` 434 MB,
+`prom/prometheus:v3.13.5` 362 MB (promtool only; pulled in M13 with free space above the reserve).
 
 ### Disk-reserve exception (agent decision, open to veto)
 
@@ -67,6 +69,8 @@ could continue; the user may veto it:
 | 2026-12-04 cleanup (project Go build cache, old temp folders, Docker disk compaction) | 30.72 GB |
 | M11, after the full integration lifecycle (build cache refilled) | 28.11 GB (26,809 MiB) |
 | M12, after the full integration lifecycle (stack and volumes removed) | 29.70 GB (28,321 MiB) |
+| M13, after the full integration lifecycle (stack and volumes removed) | 38.2 GB (35.6 GiB, `storage status`) |
+| M13, after cleaning the project Go build cache and pulling `prom/prometheus:v3.13.5` | 40.10 GB (38,238 MiB) |
 
 ## Validation evidence (milestone 1)
 
@@ -270,12 +274,32 @@ Same compose stack. Design: [query API](docs/architecture/query.md), [replay and
 | full lifecycle `scripts/test/integration.sh all` (up, tests, durability, backup/restore, down) | pass |
 | issues found by plan checks: (1) both page statements guarded the keyset (`NOT $n OR …`) and the projection's filters (`$n = '' OR …`), so in a generic plan (pgx caches prepared statements) the cursor was a Filter and every page re-read the tenant from its first window; the statements now contain only the predicates a query sets. (2) `sf_window_state`'s key columns had the database collation (`en_US.utf8`), so every state backend page sorted the tenant's windows; migration 0005 gives them `COLLATE "C"` (index rebuilt, table not rewritten, checked with `pg_relation_filenode`). (3) The old plan test used a hand-written statement and a 2-tenant table (where scanning and sorting is the cheaper plan); it now explains the real statements. Mutations: a guarded keyset, and dropping migration 0005, fail the plan tests | fixed |
 
+## Validation evidence (milestone 13)
+
+Same compose stack. Design: [observability](docs/architecture/observability.md), [SLOs and alerts](docs/architecture/slo.md),
+[runbooks](docs/runbooks/README.md).
+
+| Check | Result |
+|-------|--------|
+| `internal/telemetry` unit tests: counters read live, lag probe keeps unknown distinct from 0, HTTP labels are route patterns, producer outcomes, pool and disk probes | pass |
+| services test (five real services on Kafka and PostgreSQL) scrapes every `/metrics`: exposition parses, counters equal `/status`, lag 0 with `lag_known` 1, no label outside the allowlist, no tenant or token in any label value, every family documented | pass |
+| every metric and label used by the 7 generated dashboards and the rules exists in those real scrapes (`checkObservabilityRefs`); generated files are current (`internal/obsgen -update`) | pass |
+| tracing: stage batches are new roots with ≤ 32 distinct links, dropped links counted, client `traceparent` linked never adopted, `db` spans only inside recorded spans without arguments, bounded file exporter; the services run produces linked chains ingest → processor → aggregator and outbox publication → sink, each stage span a new root ([trace summary](docs/evidence/trace-summary.txt)) | pass |
+| log correlation: the retry log of a failed attempt carries that attempt's trace and span IDs ([example](docs/evidence/trace-log-correlation.txt)); logs in UTC; repeat limiter bounded | pass |
+| `scripts/test/promtool.sh` (pinned `prom/prometheus:v3.13.5`, `--network none`): `check config`, `check rules --lint=all` (38 rules), all 125 dashboard and rule expressions parse, alert unit tests (fast burn, invalid input excluded, sink stalled vs slow, lag unknown, disk reserve, target down timing) | pass |
+| runbooks and `slo.md` cite only existing CLI commands (`cmd/streamforge` docs test); every alert has a runbook section | pass |
+| mutation checks (all fail the tests): aggregator `applied` wired to received; lag sum reported while a partition is unknown; raw-path HTTP label; commit latency for conflicts or late events; rejected events counted as SLO-eligible or as failures in the rules; a runbook citing a missing command | killed |
+| race detector, unit and integration (compose network) | pass |
+| full lifecycle `scripts/test/integration.sh all` (41 packages ok, durability, backup/restore, down) | pass |
+| Grafana dashboards rendered in a running Grafana | **not done**: no Grafana image pulled; the dashboards are validated as JSON, by expression parsing and against real scrapes only. Screenshots are planned with the compose observability profile (M16/M17) |
+| issues found: `links_dropped` counted records, not distinct spans; `rejected` mixed invalid input and broker refusals (now `outcome="unavailable"`); file_sd globs are allowed only in the last path segment (`targets/*-<svc>.json`); log times were local | fixed |
+
 ## Blockers / notes
 
-- ClickHouse (spec §16, P1) not installed: free disk (30.7 GB after a cleanup on 2026-12-04 that regained 2.4 GB from the
-  project's Go build cache, old temp folders and Docker disk compaction) stays below the 30 GiB reserve, so per the disk decision
-  the image was not pulled. The projection runs on PostgreSQL behind `analytics.Projection`; the ClickHouse
-  mapping is documented in [analytics](docs/architecture/analytics.md#what-a-clickhouse-backend-changes).
-
-- Disk below the 30 GiB reserve: see "Disk-reserve exception" above.
+- ClickHouse (spec §16, P1) not installed. Through M12 free disk stayed below the 30 GiB reserve, so per the disk decision
+  the image was not pulled. Since M13 free space is ≈ 40.1 GB (above the reserve, ≈ 7.9 GB headroom). The projection runs on
+  PostgreSQL behind `analytics.Projection`; the ClickHouse mapping is documented in
+  [analytics](docs/architecture/analytics.md#what-a-clickhouse-backend-changes). Study I (duplicate projection) is run on
+  the PostgreSQL projection unless a ClickHouse backend is added and validated.
+- Grafana not run: dashboards validated without rendering (see milestone 13).
 - None blocking. Jenkins server not available locally: CI status is "pending", local gate is the evidence.
