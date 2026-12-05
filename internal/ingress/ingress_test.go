@@ -42,7 +42,7 @@ const (
 	tokQuery = "token-query-only"
 )
 
-func tokens(t *testing.T) *auth.StaticTokens {
+func tokens(t testing.TB) *auth.StaticTokens {
 	t.Helper()
 	h := func(s string) string { return fmt.Sprintf("%x", sha256sum(s)) }
 	st, err := auth.NewStaticTokens([]auth.TokenEntry{
@@ -373,5 +373,22 @@ func TestGRPC(t *testing.T) {
 	}
 	if n := len(b.AllRecords(topics.Raw)); n != 2 {
 		t.Fatalf("raw=%d", n)
+	}
+}
+
+// The public API never serves pprof, even though the binary imports it for
+// the admin listener (whose handlers registered on http.DefaultServeMux are
+// never served).
+func TestPublicAPIDoesNotServePprof(t *testing.T) {
+	f := newFixture(t, nil, Config{})
+	for _, p := range []string{"/debug/pprof/", "/debug/pprof/heap"} {
+		resp, err := http.Get(f.srv.URL + p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusNotFound {
+			t.Fatalf("%s: %d", p, resp.StatusCode)
+		}
 	}
 }

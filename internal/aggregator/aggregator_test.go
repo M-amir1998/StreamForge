@@ -25,7 +25,7 @@ var (
 	base = time.Date(2026, 3, 1, 10, 0, 0, 0, time.UTC)
 )
 
-func normalized(t *testing.T, tenant, id, entity string, at time.Time, vals ...float64) []byte {
+func normalized(t testing.TB, tenant, id, entity string, at time.Time, vals ...float64) []byte {
 	t.Helper()
 	n := pipeline.Normalized{NormalizedID: "n-" + id, TenantID: tenant, EventID: id, SourceID: "src", EventType: "device.temperature",
 		SchemaVersion: 1, EventTime: at, ReceivedAt: at, Entity: entity, AggregationKey: "device.temperature|" + entity,
@@ -53,12 +53,12 @@ func testConfig() Config {
 		MaxOpenWindows: 100, MaxPendingOutbox: 1_000, MaxFutureSkew: 5 * time.Minute, Owner: "test"}
 }
 
-func setup(t *testing.T, store state.Store, prod func(broker.Producer) broker.Producer) *env {
+func setup(t testing.TB, store state.Store, prod func(broker.Producer) broker.Producer) *env {
 	t.Helper()
 	return setupCfg(t, testConfig(), store, prod)
 }
 
-func setupCfg(t *testing.T, cfg Config, store state.Store, prod func(broker.Producer) broker.Producer) *env {
+func setupCfg(t testing.TB, cfg Config, store state.Store, prod func(broker.Producer) broker.Producer) *env {
 	t.Helper()
 	b := memory.New(memory.Config{})
 	for _, name := range []string{topics.Normalized, topics.DLQ, topics.Quarantine} {
