@@ -126,6 +126,13 @@ All notable changes are recorded here. The project has not made a release yet.
   goodput, CPU seconds per service, median container CPU over the measured window).
 - Processor, aggregator and sink log their consumer lanes and `max_batch` when ready; the harness keeps those
   lines with each run (`setup/service-ready.jsonl`).
+- Controlled failpoint for failure studies: `SF_FAILPOINT=after_handle:N` makes a consumer service exit after its
+  Nth successful handler attempt, before the batch's offsets are marked complete (`internal/failpoint`).
+- Workload late events (`-late-rate`, `-late-by`, `-late-after`): valid events far behind the stream, never
+  resent as duplicates. `streamforge load -events` writes every attempted event with its tenant, kind and outcome.
+- `scripts/bench/oracle.py`: an independent event-time oracle (Python standard library) that recomputes every
+  tumbling window from the events file and compares it with the state store and the analytics projection
+  through the query API, including final status, the revision rule and the accounting counts.
 
 ### Changed
 - `streamforge_ingest_events_total{outcome="rejected"}` no longer includes broker refusals: they are

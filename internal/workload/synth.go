@@ -22,10 +22,14 @@ const (
 	Normal    Kind = iota
 	Duplicate      // exact resend of an earlier event (same ID, same content)
 	Invalid        // schema-invalid payload (rejected at admission or by the processor)
+	Late           // valid event whose event time is Spec.LateBy behind the stream
 )
 
+// NumKinds is the number of kinds.
+const NumKinds = 4
+
 func (k Kind) String() string {
-	return [...]string{"normal", "duplicate", "invalid"}[k]
+	return [...]string{"normal", "duplicate", "invalid", "late"}[k]
 }
 
 // Spec configures a generator.
@@ -44,6 +48,13 @@ type Spec struct {
 	// HotKeyRate routes this fraction of events to source 0 and entity 0. The
 	// partition key is tenant/source, so hot events share one partition.
 	HotKeyRate float64
+	// LateRate makes this fraction of new events (after the first LateAfter)
+	// late: their event time is LateBy further back than the stream's. With
+	// LateBy above the aggregator's disorder bound plus allowed lateness plus
+	// one window, such events arrive after their window is final.
+	LateRate  float64
+	LateBy    time.Duration
+	LateAfter int
 	// IDPrefix is prepended to every event ID, so separate runs against the
 	// same pipeline never reuse IDs. At most MaxIDPrefix identifier bytes.
 	IDPrefix string
@@ -97,7 +108,10 @@ func New(spec Spec) (*Generator, error) {
 	if len(spec.Types) == 0 {
 		spec.Types = []string{"device.temperature", "http.request", "inventory.level", "infra.health"}
 	}
-	for _, r := range []float64{spec.DuplicateRate, spec.InvalidRate, spec.HotKeyRate} {
+	if spec.LateBy < 0 || spec.LateAfter < 0 || (spec.LateRate > 0 && spec.LateBy == 0) {
+		return nil, fmt.Errorf("workload: late events need late_by > 0 and late_after >= 0")
+	}
+	for _, r := range []float64{spec.DuplicateRate, spec.InvalidRate, spec.HotKeyRate, spec.LateRate} {
 		if r < 0 || r > 1 {
 			return nil, fmt.Errorf("workload: rates must be in [0,1]")
 		}
@@ -149,6 +163,10 @@ func (g *Generator) next(nominal func() time.Time) Item {
 		et = et.Add(-time.Duration(g.rng.Int64N(int64(s.Disorder))))
 	}
 	invalid := s.InvalidRate > 0 && g.rng.Float64() < s.InvalidRate
+	late := !invalid && s.LateRate > 0 && g.seq > s.LateAfter && g.rng.Float64() < s.LateRate
+	if late {
+		et = et.Add(-s.LateBy)
+	}
 	id := fmt.Sprintf("%se-%08d", s.IDPrefix, g.seq)
 	if pad.id > 0 {
 		id += "-" + padding(pad.id-1)
@@ -167,6 +185,10 @@ func (g *Generator) next(nominal func() time.Time) Item {
 	it := Item{Tenant: tenant, Sub: sub, Kind: Normal}
 	if invalid {
 		it.Kind = Invalid
+		return it
+	}
+	if late {
+		it.Kind = Late // not kept for duplicates: a duplicate is a resend of an on-time event
 		return it
 	}
 	if len(g.history) < historySize {

@@ -42,6 +42,9 @@ type workloadConfig struct {
 	DuplicateRate float64       `json:"duplicate_rate"`
 	InvalidRate   float64       `json:"invalid_rate"`
 	HotKeyRate    float64       `json:"hot_key_rate"`
+	LateRate      float64       `json:"late_rate"`
+	LateBy        time.Duration `json:"late_by"`
+	LateAfter     int           `json:"late_after"`
 	PadBytes      int           `json:"pad_bytes"`
 	IDPrefix      string        `json:"id_prefix"`
 	EventTime     string        `json:"event_time"`
@@ -69,6 +72,7 @@ func runLoad(ctx context.Context, args []string, stdout, stderr io.Writer) error
 	root := fs.String("results", "results", "results root; the run writes <results>/<run-id>/")
 	reserveGiB := fs.Float64("reserve-gib", float64(storageguard.DefaultReserveBytes>>30), "refuse to run when free disk is below this")
 	writeOutcomes := fs.Bool("outcomes", true, "write outcomes.jsonl (one line per attempted event; input of streamforge accounting)")
+	writeEvents := fs.Bool("events", false, "also write events.jsonl: every attempted event as sent, with tenant, kind and outcome (oracle input)")
 	var labels labelFlag
 	fs.Var(&labels, "label", "k=v recorded in config.json (repeatable), e.g. study=A")
 
@@ -96,6 +100,9 @@ func runLoad(ctx context.Context, args []string, stdout, stderr io.Writer) error
 	fs.Float64Var(&s.DuplicateRate, "duplicate-rate", 0, "fraction of exact resends of earlier events")
 	fs.Float64Var(&s.InvalidRate, "invalid-rate", 0, "fraction of schema-invalid events")
 	fs.Float64Var(&s.HotKeyRate, "hot-key-rate", 0, "fraction of events on one source (one partition)")
+	fs.Float64Var(&s.LateRate, "late-rate", 0, "fraction of new events made late by -late-by (after the first -late-after)")
+	fs.DurationVar(&s.LateBy, "late-by", 0, "how far behind the stream a late event's time is")
+	fs.IntVar(&s.LateAfter, "late-after", 0, "new events generated before late ones may start")
 	fs.IntVar(&s.PadBytes, "pad-bytes", 0, fmt.Sprintf("valid filler per event, up to %d bytes", workload.MaxPadBytes))
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -175,7 +182,7 @@ func runLoad(ctx context.Context, args []string, stdout, stderr io.Writer) error
 	}
 	cfgRec := loadConfig{RunID: id, Transport: transport, Target: where, Tenants: s.Tenants, Load: c, Gateway: gw, Labels: labels.m,
 		Workload: workloadConfig{Seed: s.Seed, Types: s.Types, Sources: s.Sources, Entities: s.Entities, Disorder: s.Disorder,
-			DuplicateRate: s.DuplicateRate, InvalidRate: s.InvalidRate, HotKeyRate: s.HotKeyRate, PadBytes: s.PadBytes, IDPrefix: s.IDPrefix,
+			DuplicateRate: s.DuplicateRate, InvalidRate: s.InvalidRate, HotKeyRate: s.HotKeyRate, LateRate: s.LateRate, LateBy: s.LateBy, LateAfter: s.LateAfter, PadBytes: s.PadBytes, IDPrefix: s.IDPrefix,
 			EventTime: "scheduled send time minus disorder"}}
 	if err := run.WriteJSON("config.json", cfgRec); err != nil {
 		return err
@@ -197,11 +204,25 @@ func runLoad(ctx context.Context, args []string, stdout, stderr io.Writer) error
 	if err != nil {
 		return err
 	}
+	var ef *os.File
+	if *writeEvents {
+		if ef, err = os.OpenFile(run.Path("events.jsonl"), os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o644); err != nil {
+			return err
+		}
+		defer ef.Close()
+		if err := d.RecordEvents(ef); err != nil {
+			return err
+		}
+	}
 	fmt.Fprintf(stderr, "run %s: %s %s, %s for %v\n", id, transport, c.Mode, c.Shape, c.Duration)
 	rep, runErr := d.Run(ctx)
 	if of != nil {
 		runErr = errors.Join(runErr, of.Close())
 		of = nil
+	}
+	if ef != nil {
+		runErr = errors.Join(runErr, ef.Close())
+		ef = nil
 	}
 	status := "completed"
 	if rep.Canceled {

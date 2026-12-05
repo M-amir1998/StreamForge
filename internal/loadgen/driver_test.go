@@ -365,3 +365,39 @@ func TestSchedulerStallShowsUpAsLatency(t *testing.T) {
 		t.Fatalf("latency max %.1fms, service p99 %.1fms, late %d", rep.Latency.MaxMS, rep.Service.P99MS, rep.Total.LateStarts)
 	}
 }
+
+func TestRecordEventsWritesEveryAttemptedEvent(t *testing.T) {
+	ft := &fakeTarget{delay: time.Millisecond}
+	var out, events bytes.Buffer
+	s := spec()
+	s.DuplicateRate, s.LateRate, s.LateBy = 0.05, 0.05, time.Hour
+	d, err := New(baseConfig(), s, ft, &out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.RecordEvents(&events); err != nil {
+		t.Fatal(err)
+	}
+	rep, err := d.Run(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	kinds := map[string]int64{}
+	sc := bufio.NewScanner(&events)
+	n := int64(0)
+	for sc.Scan() {
+		var l EventLine
+		if err := json.Unmarshal(sc.Bytes(), &l); err != nil || l.Event == nil || l.Tenant == "" || l.Outcome != "accepted" {
+			t.Fatalf("%s: %v", sc.Text(), err)
+		}
+		kinds[l.Kind]++
+		n++
+	}
+	if n != rep.Total.Attempted || kinds["late"] != rep.Total.Kinds["late"] || kinds["duplicate"] != rep.Total.Kinds["duplicate"] || kinds["late"] == 0 {
+		t.Fatalf("%d event lines, attempted %d, kinds %v vs %v", n, rep.Total.Attempted, kinds, rep.Total.Kinds)
+	}
+	d2, _ := New(baseConfig(), s, ft, nil)
+	if d2.RecordEvents(&events) == nil {
+		t.Fatal("recording events without an outcome file must fail")
+	}
+}

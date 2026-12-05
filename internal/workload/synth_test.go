@@ -72,6 +72,65 @@ func TestSpecValidation(t *testing.T) {
 	if _, err := New(s); err == nil {
 		t.Fatal("bad tenant accepted")
 	}
+	for _, bad := range []func(*Spec){
+		func(s *Spec) { s.LateRate = 0.1 }, // no LateBy
+		func(s *Spec) { s.LateRate, s.LateBy = 1.5, time.Minute },
+		func(s *Spec) { s.LateRate, s.LateBy, s.LateAfter = 0.1, time.Minute, -1 },
+	} {
+		s = DefaultSpec()
+		bad(&s)
+		if _, err := New(s); err == nil {
+			t.Fatalf("late spec %+v accepted", s)
+		}
+	}
+}
+
+// Late events start only after LateAfter new events, are LateBy behind the
+// stream, stay valid, and are never resent as duplicates.
+func TestLateEvents(t *testing.T) {
+	s := DefaultSpec()
+	s.LateRate, s.LateBy, s.LateAfter, s.DuplicateRate = 0.2, 5*time.Minute, 100, 0.1
+	g, err := New(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg := schema.Builtin()
+	at := time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)
+	late, newEvents := 0, 0
+	lateIDs := map[string]bool{}
+	for i := range 5000 {
+		now := at.Add(time.Duration(i) * time.Millisecond)
+		it := g.NextAt(now)
+		if it.Kind == Duplicate {
+			if lateIDs[it.Sub.EventID] {
+				t.Fatalf("late event %s resent as a duplicate", it.Sub.EventID)
+			}
+			continue
+		}
+		newEvents++
+		switch it.Kind {
+		case Late:
+			late++
+			lateIDs[it.Sub.EventID] = true
+			if newEvents <= s.LateAfter {
+				t.Fatalf("late event number %d before late_after", newEvents)
+			}
+			if !it.Sub.EventTime.Equal(now.Add(-s.LateBy)) {
+				t.Fatalf("late event time %v at %v", it.Sub.EventTime, now)
+			}
+		case Normal:
+			if !it.Sub.EventTime.Equal(now) {
+				t.Fatalf("normal event time %v at %v", it.Sub.EventTime, now)
+			}
+		}
+		// Received at the scheduled time: a late event is LateBy old, within the past-age policy.
+		if _, err := reg.Admit(it.Sub, it.Tenant, "", now, event.DefaultTimePolicy); err != nil {
+			t.Fatalf("%s: %v", it.Kind, err)
+		}
+	}
+	if frac := float64(late) / float64(newEvents-s.LateAfter); frac < 0.17 || frac > 0.23 {
+		t.Fatalf("late fraction %.3f, want about 0.2", frac)
+	}
 }
 
 // Every pad size up to the bound yields valid events whose JSON grows by the

@@ -231,8 +231,8 @@ type counters struct {
 	scheduled, attempted, shed atomic.Int64
 	requests, lateStarts       atomic.Int64 // requests
 	classes                    [5]atomic.Int64
-	kinds                      [3]atomic.Int64 // generated normal, duplicate, invalid (attempted or shed)
-	bytes                      atomic.Int64    // JSON size of attempted events
+	kinds                      [workload.NumKinds]atomic.Int64 // generated items by kind (attempted or shed)
+	bytes                      atomic.Int64                    // JSON size of attempted events
 }
 
 // Counts is the serializable form of counters.
@@ -342,15 +342,25 @@ func New(cfg Config, spec workload.Spec, target Target, outcomes io.Writer) (*Dr
 }
 
 type outcomeWriter struct {
-	mu  sync.Mutex
-	w   *bufio.Writer
-	err error
+	mu     sync.Mutex
+	w      *bufio.Writer
+	events *bufio.Writer // optional: every attempted event as sent (RecordEvents)
+	err    error
 }
 
-func (o *outcomeWriter) write(subs []*event.Submission, res []Result) {
+// EventLine is one line of the events file (RecordEvents): an attempted
+// event as sent, its tenant, its workload kind and its outcome.
+type EventLine struct {
+	Tenant  string            `json:"tenant"`
+	Kind    string            `json:"kind"`
+	Outcome string            `json:"outcome"`
+	Event   *event.Submission `json:"event"`
+}
+
+func (o *outcomeWriter) write(items []workload.Item, res []Result) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	for i, s := range subs {
+	for i, it := range items {
 		if o.err != nil {
 			return
 		}
@@ -358,9 +368,24 @@ func (o *outcomeWriter) write(subs []*event.Submission, res []Result) {
 			EventID string `json:"event_id"`
 			Outcome string `json:"outcome"`
 			Code    string `json:"code,omitempty"`
-		}{s.EventID, res[i].Outcome, res[i].Code})
+		}{it.Sub.EventID, res[i].Outcome, res[i].Code})
 		_, o.err = o.w.Write(append(b, '\n'))
+		if o.events != nil && o.err == nil {
+			b, _ = json.Marshal(EventLine{Tenant: it.Tenant, Kind: it.Kind.String(), Outcome: res[i].Outcome, Event: it.Sub})
+			_, o.err = o.events.Write(append(b, '\n'))
+		}
 	}
+}
+
+// RecordEvents also writes every attempted event to w (one EventLine per
+// line), for an independent oracle. It needs an outcome writer (New with a
+// non-nil outcomes) and must be called before Run.
+func (d *Driver) RecordEvents(w io.Writer) error {
+	if d.out == nil {
+		return errors.New("loadgen: recording events needs the outcome file")
+	}
+	d.out.events = bufio.NewWriterSize(w, 64<<10)
+	return nil
 }
 
 // Run executes the workload. Cancelling ctx stops scheduling; in-flight
@@ -390,6 +415,9 @@ func (d *Driver) Run(ctx context.Context) (*Report, error) {
 	if d.out != nil {
 		d.out.mu.Lock()
 		err := errors.Join(d.out.err, d.out.w.Flush())
+		if d.out.events != nil {
+			err = errors.Join(err, d.out.events.Flush())
+		}
 		d.out.mu.Unlock()
 		if err != nil {
 			return rep, fmt.Errorf("loadgen: writing outcomes: %w", err)
@@ -497,7 +525,7 @@ func (d *Driver) send(ctx context.Context, items []workload.Item, sched time.Tim
 		d.startLag.Record(began.Sub(sched))
 	}
 	if d.out != nil {
-		d.out.write(subs, res)
+		d.out.write(items, res)
 	}
 }
 
