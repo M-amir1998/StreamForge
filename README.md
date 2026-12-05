@@ -11,7 +11,7 @@ replay. Everything runs on one laptop, on synthetic data.
 
 ![Study D3: consumer lag through hard kills of the aggregator, processor and sink under 1,000 events/s; the gateway keeps accepting, every lag drains, and the oracle matches exactly](docs/assets/plots/crash-recovery.png)
 
-*Measured, not illustrative: three services killed with `SIGKILL` in turn under load (study D3). Each
+*Measured, not illustrative: three services hard-killed in turn under load (`taskkill /F`, no graceful shutdown; study D3). Each
 restarted consumer resumes from its last committed offset once the dead member's session expires. The
 replay is absorbed as duplicates, and an independent oracle finds every window exact.
 [Results](docs/benchmarks/failure-results.md) · [data](docs/benchmarks/data/D3/).*
@@ -27,7 +27,7 @@ replay is absorbed as duplicates, and an independent oracle finds every window e
 | Tenant isolation (auth, rate limits, queries, replay) | unit and integration tests; study J |
 | Container image, compose profiles, Grafana | measured smoke run and screenshots ([profiles](docs/deploy/profiles.md)) |
 | Helm chart | linted, rendered and schema-validated; **never installed on a cluster** |
-| Jenkins pipeline | defined; **no Jenkins controller has run it**. Every stage's command was run locally ([jenkins](docs/ci/jenkins.md)) |
+| Jenkins pipeline | defined; **no Jenkins controller has run it**. Its stage commands were run locally, except the extended benchmarks and two stages that cannot run here ([jenkins](docs/ci/jenkins.md)) |
 | ClickHouse projection | **not built**: the analytical projection runs on PostgreSQL ([why](docs/adr/README.md)) |
 | End-to-end exactly-once | **not claimed** |
 
@@ -39,7 +39,7 @@ flowchart LR
   I -->|acks=all, idempotent| R[(sf.raw.v1)]
   R --> P[processor]
   P --> N[(sf.normalized.v1)]
-  P --> D[(sf.dlq.v1 /<br/>sf.quarantine.v1)]
+  P --> D[("sf.dlq.v1 /<br/>sf.quarantine.v1")]
   N --> A[aggregator]
   A <-->|"one transaction per batch:<br/>inbox + windows + progress + outbox"| S[("PostgreSQL<br/>state")]
   A -->|outbox relay| G[(sf.aggregate.v1)]
@@ -60,10 +60,10 @@ sequenceDiagram
   participant A as aggregator
   participant DB as PostgreSQL
   K->>A: records at offsets 100..149
-  A->>DB: BEGIN; inbox insert (dedup), window update, progress, outbox; COMMIT
+  A->>DB: one transaction: inbox insert (dedup), window update, progress, outbox
   Note over A: crash here: offsets not committed
   K->>A: same records again (after restart or rebalance)
-  A->>DB: inbox already has them: no window change; progress is monotonic
+  A->>DB: inbox already has them, so no window change (progress is monotonic)
   A->>K: commit offset 150
 ```
 
@@ -141,7 +141,7 @@ behaviour, not as capacity.
 | C: backpressure | queues stayed within bounds, memory ≤ 81 MiB, tenant throttled over its limit, zero loss | pass |
 | D1–D3: crashes | failpoints after handling and after the state commit; hard kills of three services: oracle exact | pass |
 | E: rebalance | takeover in 15.8 s (session timeout). 132 on-time events were judged late after a partition stalled while another advanced the watermark. Nothing was lost, but the oracle failed. The lesson is documented | **fail**, explained |
-| F: dependency outages | PostgreSQL and Kafka stopped under load: no process exited, ready < 1 s after recovery, zero loss. This study found a producer bug, now fixed | pass |
+| F: dependency outages | PostgreSQL and Kafka stopped under load: no process exited; all ready 0.6 s after PostgreSQL and 10.1 s after Kafka came back; zero loss. This study found a producer bug, now fixed | pass |
 | G: event time | 884 windows exact in state and projection | pass |
 | J: tenant isolation | the second tenant was unaffected while the first was held at its rate limit | pass |
 
@@ -182,7 +182,7 @@ Image: 38 MB, `scratch`, non-root, read-only root filesystem. Details and measur
 - Study E failed its oracle, explained above: `out_of_order + allowed_lateness` must exceed the longest
   partition stall.
 - One intermittent stall in an end-to-end test (once in M16; not reproduced in 45 reruns) is open
-  ([details](docs/ci/jenkins.md#local-run-of-every-stage)).
+  ([details](docs/ci/jenkins.md#local-runs-of-the-stage-commands)).
 - All measurements come from one shared laptop.
 
 Status and evidence per milestone: [PROJECT_STATUS.md](PROJECT_STATUS.md). Learning material:

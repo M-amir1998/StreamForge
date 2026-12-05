@@ -19,8 +19,8 @@ available on the development machine.
 - Two optional stages always fail with `NOT RUN`, because the repository has nothing for them to run: a
   ClickHouse adapter and a Kubernetes cluster. Turning them on cannot produce a green build.
 - Every other stage has a **local equivalent** (`scripts/check.sh`, `scripts/test/*.sh`, `scripts/dev/*.sh`,
-  `make` targets, `scripts/render/assets.py`, `go test -bench`). Those were run on the development machine and their results recorded
-  ([Jenkins, local run of every stage](../ci/jenkins.md#local-run-of-every-stage)).
+  `make` targets, `scripts/render/assets.py`, `go test -bench`). All but the benchmarks were run on the development machine and their results recorded
+  ([Jenkins, local runs of the stage commands](../ci/jenkins.md#local-runs-of-the-stage-commands)).
 - No credentials, no pushes, no image publication, no deployment from CI.
 - There is no `.github/workflows` directory.
 
@@ -37,7 +37,7 @@ available on the development machine.
 - Local results for milestone 16: unit tests 47 packages, 56.4 % statement coverage; race tests 41 packages
   in a container; one intermittent stall in an integration subtest that did not recur in the reruns listed
   there; its cause is unknown and it stays open
-  ([Jenkins](../ci/jenkins.md#local-run-of-every-stage)).
+  ([Jenkins](../ci/jenkins.md#local-runs-of-the-stage-commands)).
 - The race detector needs cgo, so on hosts without a C compiler the race stage runs in the pinned
   `golang:1.27.4-bookworm` container (`scripts/test/race.sh`).
 

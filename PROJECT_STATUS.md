@@ -398,8 +398,8 @@ Details: [deployment profiles](docs/deploy/profiles.md), [Jenkins](docs/ci/jenki
   documented in [analytics](docs/architecture/analytics.md#what-a-clickhouse-backend-changes). Study I (duplicate
   projection) runs on the PostgreSQL projection.
 - Grafana: run in M16 with the compose `observability` profile; screenshots in `docs/assets/grafana/`.
-- None blocking. Jenkins server not available locally: CI status is "pending", and the local run of
-  every stage's command is the evidence ([jenkins](docs/ci/jenkins.md)).
+- None blocking. Jenkins server not available locally: CI status is "pending", and local runs of the stage
+  commands (all but the extended benchmarks and two NOT RUN stages) are the evidence ([jenkins](docs/ci/jenkins.md)).
 - Kubernetes: the Helm chart is linted, rendered and schema-validated, never installed (no cluster).
 - Open intermittent: one 30 s stall in the e2e crash/rebalance subtest with PostgreSQL (M16, see
-  [jenkins](docs/ci/jenkins.md#local-run-of-every-stage)). M18's release gates must pass cleanly.
+  [jenkins](docs/ci/jenkins.md#local-runs-of-the-stage-commands)). M18's release gates must pass cleanly.

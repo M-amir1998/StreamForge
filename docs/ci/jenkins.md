@@ -5,8 +5,8 @@ workflows.
 
 > **Status: no Jenkins controller has run this pipeline.** None was available on the development
 > machine, and the Jenkinsfile has not been checked by Jenkins' declarative linter. A Jenkinsfile in the
-> repository is not CI success. What *has* been run is each stage's command, locally; the results are
-> under [Local run of every stage](#local-run-of-every-stage).
+> repository is not CI success. What *has* been run, locally, are the stage commands except the extended benchmarks and the two
+> stages that cannot run here; the results are under [Local runs of the stage commands](#local-runs-of-the-stage-commands).
 
 ## Executor
 
@@ -58,7 +58,7 @@ The pipeline needs no credentials. It pushes nothing, publishes no image, and de
 The load studies and failure experiments in [`docs/benchmarks/`](../benchmarks/) are not CI stages. They
 take tens of minutes, need a quiet machine, and are run and reviewed by hand.
 
-## Local run of every stage
+## Local runs of the stage commands
 
 For M16, each stage's commands were run by hand on the development machine. That machine runs Windows 11
 with Git Bash and Docker Desktop on WSL2, not a Linux Jenkins agent. These are local results, not a
