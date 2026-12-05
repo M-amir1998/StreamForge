@@ -1,0 +1,24 @@
+2026-12-05T03:16:21.684Z ingest started (pid 16288)
+2026-12-05T03:16:27.656Z ingest ready
+2026-12-05T03:16:28.812Z processor started (pid 380)
+2026-12-05T03:16:29.422Z processor ready
+2026-12-05T03:16:30.611Z aggregator started (pid 29400)
+2026-12-05T03:16:31.075Z aggregator ready
+2026-12-05T03:16:32.228Z sink started (pid 11076)
+2026-12-05T03:16:32.649Z sink ready
+2026-12-05T03:16:33.771Z query started (pid 22060)
+2026-12-05T03:16:34.246Z query ready
+2026-12-05T03:16:34.948Z scenario D3: load starts
+2026-12-05T03:16:55.387Z aggregator killed (pid 29400)
+2026-12-05T03:16:57.075Z aggregator started (pid 19108)
+2026-12-05T03:16:57.562Z aggregator ready
+2026-12-05T03:17:10.236Z processor killed (pid 380)
+2026-12-05T03:17:11.900Z processor started (pid 31224)
+2026-12-05T03:17:12.519Z processor ready
+2026-12-05T03:17:24.923Z sink killed (pid 11076)
+2026-12-05T03:17:26.592Z sink started (pid 22896)
+2026-12-05T03:17:27.110Z sink ready
+2026-12-05T03:17:35.292Z load ended (exit 0)
+2026-12-05T03:17:37.044Z end of input declared (exit 0)
+2026-12-05T03:17:41.144Z analytics reconcile -strict exit 0 after 4s
+2026-12-05T03:17:42.289Z oracle exit 0

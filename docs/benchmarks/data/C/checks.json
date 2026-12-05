@@ -1,0 +1,193 @@
+{
+ "scenario": "C",
+ "run": "20261205T032116Z-2d28ef",
+ "checks": [
+  {
+   "id": "queues_bounded",
+   "description": "queued records <= partitions x (high_watermark + max_poll) at every sample",
+   "pass": true,
+   "value": {
+    "max_queued": {
+     "aggregator": 18064,
+     "processor": 790,
+     "sink": 20077
+    },
+    "bound": {
+     "processor": 10000,
+     "aggregator": 24000,
+     "sink": 24000
+    }
+   }
+  },
+  {
+   "id": "throttled_not_lost",
+   "description": "over-limit events answered throttled; accounting zero loss",
+   "pass": true,
+   "value": {
+    "classes": {
+     "accepted": 98960,
+     "rejected": 0,
+     "throttled": 20440,
+     "unavailable": 0,
+     "unknown": 0
+    },
+    "zero_loss": true
+   }
+  },
+  {
+   "id": "memory_bounded",
+   "description": "resident memory of every service < 512 MiB",
+   "pass": true,
+   "value": {
+    "aggregator": 80.6,
+    "ingest": 34.1,
+    "processor": 31.0,
+    "query": 24.8,
+    "sink": 67.4
+   }
+  },
+  {
+   "id": "sink_catches_up",
+   "description": "sink lag accumulated while stopped, reached zero after restart; reconcile -strict exit 0",
+   "pass": true,
+   "value": {
+    "sink_lag_at_restart": 24012.0,
+    "seconds_to_zero": 36.49,
+    "reconcile_exit": "0"
+   }
+  }
+ ],
+ "measured": {
+  "samples_per_instance": {
+   "aggregator": 149,
+   "ingest": 149,
+   "processor": 149,
+   "query": 149,
+   "sink": 126
+  },
+  "max_rss_mib": {
+   "aggregator": 80.6,
+   "ingest": 34.1,
+   "processor": 31.0,
+   "query": 24.8,
+   "sink": 67.4
+  },
+  "client_measured": {
+   "scheduled_events": 95000,
+   "attempted_events": 95000,
+   "shed_events": 0,
+   "requests": 9500,
+   "late_start_requests": 170,
+   "classes": {
+    "accepted": 80980,
+    "rejected": 0,
+    "throttled": 14020,
+    "unavailable": 0,
+    "unknown": 0
+   },
+   "generated_kinds": {
+    "duplicate": 0,
+    "invalid": 0,
+    "late": 0,
+    "normal": 95000
+   },
+   "mean_event_bytes": 238.1022
+  },
+  "latency_ms": {
+   "count": 9500,
+   "mean_ms": 14.873687368421054,
+   "p50_ms": 9.215,
+   "p90_ms": 34.303,
+   "p95_ms": 48.639,
+   "p99_ms": 74.751,
+   "p999_ms": 135.167,
+   "max_ms": 190.963,
+   "precision": "quantiles are bucket upper bounds: exact below 128us, within 1.6% above"
+  },
+  "accounting": {
+   "settled": true,
+   "settle_wait": "59.0788451s",
+   "client_accepted": 98960,
+   "client_unknown": 0,
+   "classes": {
+    "processed": 98960,
+    "rejected": 20440
+   },
+   "zero_loss": true
+  },
+  "markers": [
+   {
+    "t_s": -13.909,
+    "event": "ingest started (pid 14008)"
+   },
+   {
+    "t_s": -7.849,
+    "event": "ingest ready"
+   },
+   {
+    "t_s": -6.679,
+    "event": "processor started (pid 6328)"
+   },
+   {
+    "t_s": -5.987,
+    "event": "processor ready"
+   },
+   {
+    "t_s": -4.85,
+    "event": "aggregator started (pid 22008)"
+   },
+   {
+    "t_s": -4.287,
+    "event": "aggregator ready"
+   },
+   {
+    "t_s": -3.149,
+    "event": "sink started (pid 22352)"
+   },
+   {
+    "t_s": -2.572,
+    "event": "sink ready"
+   },
+   {
+    "t_s": -1.386,
+    "event": "query started (pid 11772)"
+   },
+   {
+    "t_s": -0.587,
+    "event": "query ready"
+   },
+   {
+    "t_s": -0.063,
+    "event": "scenario C: load starts"
+   },
+   {
+    "t_s": 25.688,
+    "event": "sink killed (pid 22352)"
+   },
+   {
+    "t_s": 45.897,
+    "event": "sink started (pid 8076)"
+   },
+   {
+    "t_s": 46.62,
+    "event": "sink ready"
+   },
+   {
+    "t_s": 60.143,
+    "event": "load ended (exit 0)"
+   },
+   {
+    "t_s": 122.09,
+    "event": "analytics reconcile -strict exit 0 after 1s"
+   }
+  ],
+  "peak_lag": {
+   "aggregator": 52284,
+   "ingest": 0,
+   "processor": 4706,
+   "query": 0,
+   "sink": 25063
+  }
+ },
+ "pass": true
+}

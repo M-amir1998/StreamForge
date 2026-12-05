@@ -232,6 +232,19 @@ and make every on-time event of the tenant late. The aggregator dead-letters it
 (`future_event_time`) before it reaches the store. This is the one wall-clock check; the
 ingestion gateway enforces the same bound, so this is a second line of defense.
 
+**Upstream stalls count as disorder.** The normalized topic is keyed by aggregation key, so each
+aggregator stream mixes events from every raw partition. Its watermark follows the fastest raw
+partition. If one raw partition stops (a processor dies without leaving the group, and its
+partitions wait for the session timeout before they are reassigned), the others keep pushing the
+watermark forward. When the stalled backlog is replayed, its events can be behind the watermark by
+the length of the stall. Events are only safe if `out_of_order` + `allowed_lateness` exceeds the
+longest upstream stall: session timeout + restart + the time to catch up. Failure study E measured
+this ([failure results](../benchmarks/failure-results.md#e-rebalance)). With a 15 s bound and the
+15 s session timeout, 132 on-time events of one window were dead-lettered as late. The defaults
+(10 s + 1 m against a 15 s session timeout) leave about 55 s of margin. Such events are not lost:
+they are dead-lettered with reason `late_event` and counted by accounting. A replay judges them
+late again, so a too-small bound must be fixed in a new stage, not by replay.
+
 **Bounded state.** `max_open_windows` bounds the non-final window *rows* of a stream: keys ×
 metrics × open windows. Overlap is bounded by the spec (at most 60 windows per event), row size
 by the contract's field limits, and the number of tenants by the token registry. A batch that

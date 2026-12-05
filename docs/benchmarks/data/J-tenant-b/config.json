@@ -1,0 +1,51 @@
+{
+  "run_id": "20261205T032731Z-3511d5",
+  "transport": "http",
+  "target": "http://127.0.0.1:28080",
+  "tenants": [
+    "tenant-b"
+  ],
+  "load": {
+    "mode": "open",
+    "shape": "steady",
+    "rate": 300,
+    "burst_every": 10000000000,
+    "burst_for": 2000000000,
+    "duration": 40000000000,
+    "warmup": 5000000000,
+    "batch": 10,
+    "in_flight": 128,
+    "request_timeout": 10000000000,
+    "late_slack": 10000000,
+    "max_events": 0
+  },
+  "workload": {
+    "seed": 2,
+    "types": null,
+    "sources_per_tenant": 8,
+    "entities": 16,
+    "disorder": 0,
+    "duplicate_rate": 0,
+    "invalid_rate": 0,
+    "hot_key_rate": 0,
+    "late_rate": 0,
+    "late_by": 0,
+    "late_after": 0,
+    "pad_bytes": 0,
+    "id_prefix": "20261205T032731Z-3511d5.",
+    "event_time": "scheduled send time minus disorder"
+  },
+  "gateway_limits": {
+    "max_batch_events": 500,
+    "max_in_flight": 256,
+    "tenant_rate": 1000,
+    "tenant_burst": 1000,
+    "global_rate": 5000,
+    "global_burst": 5000,
+    "partitions": 4
+  },
+  "labels": {
+    "client": "tenant-b",
+    "scenario": "J"
+  }
+}

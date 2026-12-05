@@ -1,0 +1,16 @@
+2026-12-05T03:21:02.461Z ingest started (pid 14008)
+2026-12-05T03:21:08.521Z ingest ready
+2026-12-05T03:21:09.691Z processor started (pid 6328)
+2026-12-05T03:21:10.383Z processor ready
+2026-12-05T03:21:11.520Z aggregator started (pid 22008)
+2026-12-05T03:21:12.083Z aggregator ready
+2026-12-05T03:21:13.221Z sink started (pid 22352)
+2026-12-05T03:21:13.798Z sink ready
+2026-12-05T03:21:14.984Z query started (pid 11772)
+2026-12-05T03:21:15.783Z query ready
+2026-12-05T03:21:16.307Z scenario C: load starts
+2026-12-05T03:21:42.058Z sink killed (pid 22352)
+2026-12-05T03:22:02.267Z sink started (pid 8076)
+2026-12-05T03:22:02.990Z sink ready
+2026-12-05T03:22:16.513Z load ended (exit 0)
+2026-12-05T03:23:18.460Z analytics reconcile -strict exit 0 after 1s

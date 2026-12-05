@@ -1,0 +1,227 @@
+{
+ "scenario": "D2",
+ "run": "20261205T031407Z-94a3b5",
+ "checks": [
+  {
+   "id": "fired_in_window",
+   "description": "failpoint fired after warm-up and at least 10 s before load end (else the run is invalid)",
+   "pass": true,
+   "value": 34.492
+  },
+  {
+   "id": "offsets_not_committed",
+   "description": "committed offset of the failing partition while down <= the batch's first offset",
+   "pass": true,
+   "value": {
+    "partition": "sf.normalized.v1[1]",
+    "first_offset": 5360,
+    "last_offset": 5364,
+    "records": 5,
+    "committed_while_down": "5262"
+   }
+  },
+  {
+   "id": "replay_deduplicated",
+   "description": "aggregator duplicates after the replay >= the failing batch",
+   "pass": true,
+   "value": {
+    "aggregator_duplicates": 2111.0,
+    "required": 5
+   }
+  },
+  {
+   "id": "oracle",
+   "description": "oracle: state and projection exact, all final, revision = count + 1, accounting counts",
+   "pass": true,
+   "value": {
+    "windows": {
+     "state": {
+      "expected_windows": 823,
+      "matching": 823,
+      "mismatched": 0,
+      "missing": 0,
+      "extra": 0,
+      "not_final": 0,
+      "bad_revision": 0
+     },
+     "projection": {
+      "expected_windows": 823,
+      "matching": 823,
+      "mismatched": 0,
+      "missing": 0,
+      "extra": 0,
+      "not_final": 0,
+      "bad_revision": 0
+     }
+    },
+    "input": {
+     "lines": 60000,
+     "accepted_lines": 60000,
+     "unique_accepted": 56977,
+     "duplicate_lines": 3023,
+     "late_unique": 520,
+     "not_accepted_lines": 0,
+     "other_tenant_lines": 0,
+     "conflicting_resends": 0
+    },
+    "accounting": {
+     "expected_processed": 56457,
+     "processed": 56457,
+     "expected_dead_lettered": 520,
+     "dead_lettered": 520,
+     "settled": true,
+     "zero_loss": true
+    }
+   }
+  },
+  {
+   "id": "reconcile",
+   "description": "analytics reconcile -strict exit 0",
+   "pass": true,
+   "value": "0"
+  }
+ ],
+ "measured": {
+  "samples_per_instance": {
+   "aggregator": 68,
+   "ingest": 77,
+   "processor": 77,
+   "query": 77,
+   "sink": 77
+  },
+  "max_rss_mib": {
+   "aggregator": 63.2,
+   "ingest": 26.5,
+   "processor": 26.6,
+   "query": 26.5,
+   "sink": 30.9
+  },
+  "client_measured": {
+   "scheduled_events": 55000,
+   "attempted_events": 55000,
+   "shed_events": 0,
+   "requests": 5500,
+   "late_start_requests": 73,
+   "classes": {
+    "accepted": 55000,
+    "rejected": 0,
+    "throttled": 0,
+    "unavailable": 0,
+    "unknown": 0
+   },
+   "generated_kinds": {
+    "duplicate": 2801,
+    "invalid": 0,
+    "late": 520,
+    "normal": 51679
+   },
+   "mean_event_bytes": 239.86825454545453
+  },
+  "latency_ms": {
+   "count": 5500,
+   "mean_ms": 16.139079636363636,
+   "p50_ms": 9.599,
+   "p90_ms": 36.863,
+   "p95_ms": 51.711,
+   "p99_ms": 74.751,
+   "p999_ms": 157.695,
+   "max_ms": 223.842,
+   "precision": "quantiles are bucket upper bounds: exact below 128us, within 1.6% above"
+  },
+  "accounting": {
+   "settled": true,
+   "settle_wait": "27.083ms",
+   "client_accepted": 56977,
+   "client_unknown": 0,
+   "classes": {
+    "dead_lettered": 520,
+    "processed": 56457
+   },
+   "zero_loss": true
+  },
+  "markers": [
+   {
+    "t_s": -13.137,
+    "event": "ingest started (pid 6244)"
+   },
+   {
+    "t_s": -7.109,
+    "event": "ingest ready"
+   },
+   {
+    "t_s": -5.973,
+    "event": "processor started (pid 31220)"
+   },
+   {
+    "t_s": -5.368,
+    "event": "processor ready"
+   },
+   {
+    "t_s": -4.236,
+    "event": "aggregator started (pid 22132)"
+   },
+   {
+    "t_s": -3.815,
+    "event": "aggregator ready"
+   },
+   {
+    "t_s": -2.672,
+    "event": "sink started (pid 30236)"
+   },
+   {
+    "t_s": -2.146,
+    "event": "sink ready"
+   },
+   {
+    "t_s": -1.046,
+    "event": "query started (pid 26904)"
+   },
+   {
+    "t_s": -0.59,
+    "event": "query ready"
+   },
+   {
+    "t_s": -0.068,
+    "event": "scenario D2: load starts"
+   },
+   {
+    "t_s": 35.454,
+    "event": "aggregator exited (pid 22132)"
+   },
+   {
+    "t_s": 40.787,
+    "event": "aggregator committed offsets recorded"
+   },
+   {
+    "t_s": 41.959,
+    "event": "aggregator started (pid 13904)"
+   },
+   {
+    "t_s": 42.541,
+    "event": "aggregator ready"
+   },
+   {
+    "t_s": 60.212,
+    "event": "load ended (exit 0)"
+   },
+   {
+    "t_s": 62.267,
+    "event": "end of input declared (exit 0)"
+   },
+   {
+    "t_s": 63.998,
+    "event": "analytics reconcile -strict exit 0 after 2s"
+   },
+   {
+    "t_s": 65.586,
+    "event": "oracle exit 0"
+   }
+  ],
+  "recovery": {
+   "seconds_to_ready": 7.09,
+   "seconds_to_lag_under_2000": 21.55,
+   "peak_lag_after_fault": 16583
+  }
+ },
+ "pass": true
+}

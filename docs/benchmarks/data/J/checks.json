@@ -1,0 +1,156 @@
+{
+ "scenario": "J",
+ "run": "20261205T032731Z-3b0999",
+ "checks": [
+  {
+   "id": "tenant_b_unaffected",
+   "description": "tenant-b: all accepted, none throttled, p99 <= 250 ms",
+   "pass": true,
+   "value": {
+    "classes": {
+     "accepted": 10500,
+     "rejected": 0,
+     "throttled": 0,
+     "unavailable": 0,
+     "unknown": 0
+    },
+    "p99_ms": 108.543,
+    "run": "20261205T032731Z-3511d5"
+   }
+  },
+  {
+   "id": "tenant_a_limited",
+   "description": "tenant-a: accepted rate within 10% of 1000/s, the rest throttled",
+   "pass": true,
+   "value": {
+    "accepted_rate": 1000,
+    "classes": {
+     "accepted": 35000,
+     "rejected": 0,
+     "throttled": 70000,
+     "unavailable": 0,
+     "unknown": 0
+    }
+   }
+  },
+  {
+   "id": "zero_loss_both",
+   "description": "accounting zero loss for each tenant",
+   "pass": true,
+   "value": {
+    "tenant-a": true,
+    "tenant-b": true
+   }
+  }
+ ],
+ "measured": {
+  "samples_per_instance": {
+   "aggregator": 46,
+   "ingest": 45,
+   "processor": 45,
+   "query": 45,
+   "sink": 45
+  },
+  "max_rss_mib": {
+   "aggregator": 33.5,
+   "ingest": 31.2,
+   "processor": 28.1,
+   "query": 24.3,
+   "sink": 30.6
+  },
+  "client_measured": {
+   "scheduled_events": 105000,
+   "attempted_events": 105000,
+   "shed_events": 0,
+   "requests": 10500,
+   "late_start_requests": 199,
+   "classes": {
+    "accepted": 35000,
+    "rejected": 0,
+    "throttled": 70000,
+    "unavailable": 0,
+    "unknown": 0
+   },
+   "generated_kinds": {
+    "duplicate": 0,
+    "invalid": 0,
+    "late": 0,
+    "normal": 105000
+   },
+   "mean_event_bytes": 239.9970476190476
+  },
+  "latency_ms": {
+   "count": 10500,
+   "mean_ms": 12.035489904761906,
+   "p50_ms": 3.423,
+   "p90_ms": 37.375,
+   "p95_ms": 54.783,
+   "p99_ms": 84.991,
+   "p999_ms": 155.647,
+   "max_ms": 211.777,
+   "precision": "quantiles are bucket upper bounds: exact below 128us, within 1.6% above"
+  },
+  "accounting": {
+   "settled": true,
+   "settle_wait": "26.2452ms",
+   "client_accepted": 40990,
+   "client_unknown": 0,
+   "classes": {
+    "processed": 40990,
+    "rejected": 79020
+   },
+   "zero_loss": true
+  },
+  "markers": [
+   {
+    "t_s": -13.22,
+    "event": "ingest started (pid 12428)"
+   },
+   {
+    "t_s": -7.242,
+    "event": "ingest ready"
+   },
+   {
+    "t_s": -6.122,
+    "event": "processor started (pid 34452)"
+   },
+   {
+    "t_s": -5.585,
+    "event": "processor ready"
+   },
+   {
+    "t_s": -4.47,
+    "event": "aggregator started (pid 22572)"
+   },
+   {
+    "t_s": -3.959,
+    "event": "aggregator ready"
+   },
+   {
+    "t_s": -2.856,
+    "event": "sink started (pid 21716)"
+   },
+   {
+    "t_s": -2.275,
+    "event": "sink ready"
+   },
+   {
+    "t_s": -1.173,
+    "event": "query started (pid 19080)"
+   },
+   {
+    "t_s": -0.652,
+    "event": "query ready"
+   },
+   {
+    "t_s": -0.062,
+    "event": "scenario J: load starts"
+   },
+   {
+    "t_s": 40.316,
+    "event": "load ended (exit 0)"
+   }
+  ]
+ },
+ "pass": true
+}

@@ -1,0 +1,260 @@
+{
+ "scenario": "D3",
+ "run": "20261205T031635Z-1b4c4c",
+ "checks": [
+  {
+   "id": "ready_after_restart",
+   "description": "every killed instance ready within 60 s of its restart",
+   "pass": true,
+   "value": {
+    "aggregator": {
+     "seconds_to_ready": 2.17,
+     "seconds_to_lag_under_2000": 33.1,
+     "peak_lag_after_fault": 15680,
+     "fault_at_s": 20.35
+    },
+    "processor": {
+     "seconds_to_ready": 2.28,
+     "seconds_to_lag_under_2000": 17.49,
+     "peak_lag_after_fault": 14090,
+     "fault_at_s": 35.2
+    },
+    "sink": {
+     "seconds_to_ready": 2.19,
+     "seconds_to_lag_under_2000": 16.95,
+     "peak_lag_after_fault": 13498,
+     "fault_at_s": 49.89
+    }
+   }
+  },
+  {
+   "id": "oracle",
+   "description": "oracle: state and projection exact, all final, revision = count + 1, accounting counts",
+   "pass": true,
+   "value": {
+    "windows": {
+     "state": {
+      "expected_windows": 896,
+      "matching": 896,
+      "mismatched": 0,
+      "missing": 0,
+      "extra": 0,
+      "not_final": 0,
+      "bad_revision": 0
+     },
+     "projection": {
+      "expected_windows": 896,
+      "matching": 896,
+      "mismatched": 0,
+      "missing": 0,
+      "extra": 0,
+      "not_final": 0,
+      "bad_revision": 0
+     }
+    },
+    "input": {
+     "lines": 60000,
+     "accepted_lines": 60000,
+     "unique_accepted": 56977,
+     "duplicate_lines": 3023,
+     "late_unique": 520,
+     "not_accepted_lines": 0,
+     "other_tenant_lines": 0,
+     "conflicting_resends": 0
+    },
+    "accounting": {
+     "expected_processed": 56457,
+     "processed": 56457,
+     "expected_dead_lettered": 520,
+     "dead_lettered": 520,
+     "settled": true,
+     "zero_loss": true
+    }
+   }
+  },
+  {
+   "id": "reconcile",
+   "description": "analytics reconcile -strict exit 0",
+   "pass": true,
+   "value": "0"
+  }
+ ],
+ "measured": {
+  "samples_per_instance": {
+   "aggregator": 79,
+   "ingest": 79,
+   "processor": 79,
+   "sink": 79,
+   "query": 79
+  },
+  "max_rss_mib": {
+   "aggregator": 59.6,
+   "ingest": 25.9,
+   "processor": 33.9,
+   "sink": 55.9,
+   "query": 26.3
+  },
+  "client_measured": {
+   "scheduled_events": 55000,
+   "attempted_events": 55000,
+   "shed_events": 0,
+   "requests": 5500,
+   "late_start_requests": 44,
+   "classes": {
+    "accepted": 55000,
+    "rejected": 0,
+    "throttled": 0,
+    "unavailable": 0,
+    "unknown": 0
+   },
+   "generated_kinds": {
+    "duplicate": 2801,
+    "invalid": 0,
+    "late": 520,
+    "normal": 51679
+   },
+   "mean_event_bytes": 239.86807272727273
+  },
+  "latency_ms": {
+   "count": 5500,
+   "mean_ms": 15.571526181818182,
+   "p50_ms": 8.447,
+   "p90_ms": 38.911,
+   "p95_ms": 52.735,
+   "p99_ms": 74.751,
+   "p999_ms": 96.255,
+   "max_ms": 100.811,
+   "precision": "quantiles are bucket upper bounds: exact below 128us, within 1.6% above"
+  },
+  "accounting": {
+   "settled": true,
+   "settle_wait": "17.965ms",
+   "client_accepted": 56977,
+   "client_unknown": 0,
+   "classes": {
+    "dead_lettered": 520,
+    "processed": 56457
+   },
+   "zero_loss": true
+  },
+  "markers": [
+   {
+    "t_s": -13.352,
+    "event": "ingest started (pid 16288)"
+   },
+   {
+    "t_s": -7.38,
+    "event": "ingest ready"
+   },
+   {
+    "t_s": -6.224,
+    "event": "processor started (pid 380)"
+   },
+   {
+    "t_s": -5.614,
+    "event": "processor ready"
+   },
+   {
+    "t_s": -4.425,
+    "event": "aggregator started (pid 29400)"
+   },
+   {
+    "t_s": -3.961,
+    "event": "aggregator ready"
+   },
+   {
+    "t_s": -2.808,
+    "event": "sink started (pid 11076)"
+   },
+   {
+    "t_s": -2.387,
+    "event": "sink ready"
+   },
+   {
+    "t_s": -1.265,
+    "event": "query started (pid 22060)"
+   },
+   {
+    "t_s": -0.79,
+    "event": "query ready"
+   },
+   {
+    "t_s": -0.088,
+    "event": "scenario D3: load starts"
+   },
+   {
+    "t_s": 20.351,
+    "event": "aggregator killed (pid 29400)"
+   },
+   {
+    "t_s": 22.039,
+    "event": "aggregator started (pid 19108)"
+   },
+   {
+    "t_s": 22.526,
+    "event": "aggregator ready"
+   },
+   {
+    "t_s": 35.2,
+    "event": "processor killed (pid 380)"
+   },
+   {
+    "t_s": 36.864,
+    "event": "processor started (pid 31224)"
+   },
+   {
+    "t_s": 37.483,
+    "event": "processor ready"
+   },
+   {
+    "t_s": 49.887,
+    "event": "sink killed (pid 11076)"
+   },
+   {
+    "t_s": 51.556,
+    "event": "sink started (pid 22896)"
+   },
+   {
+    "t_s": 52.074,
+    "event": "sink ready"
+   },
+   {
+    "t_s": 60.256,
+    "event": "load ended (exit 0)"
+   },
+   {
+    "t_s": 62.008,
+    "event": "end of input declared (exit 0)"
+   },
+   {
+    "t_s": 66.108,
+    "event": "analytics reconcile -strict exit 0 after 4s"
+   },
+   {
+    "t_s": 67.253,
+    "event": "oracle exit 0"
+   }
+  ],
+  "recovery": {
+   "aggregator": {
+    "seconds_to_ready": 2.17,
+    "seconds_to_lag_under_2000": 33.1,
+    "peak_lag_after_fault": 15680,
+    "fault_at_s": 20.35
+   },
+   "processor": {
+    "seconds_to_ready": 2.28,
+    "seconds_to_lag_under_2000": 17.49,
+    "peak_lag_after_fault": 14090,
+    "fault_at_s": 35.2
+   },
+   "sink": {
+    "seconds_to_ready": 2.19,
+    "seconds_to_lag_under_2000": 16.95,
+    "peak_lag_after_fault": 13498,
+    "fault_at_s": 49.89
+   }
+  }
+ },
+ "pass": true
+}

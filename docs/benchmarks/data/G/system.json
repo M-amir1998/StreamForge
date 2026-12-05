@@ -1,0 +1,15 @@
+{
+  "os": "windows",
+  "arch": "amd64",
+  "num_cpu": 12,
+  "gomaxprocs": 12,
+  "build": {
+    "version": "dev",
+    "revision": "91427cc39d101c8e0d74bbbecbb020bc5d5fcf86",
+    "dirty": true,
+    "go_version": "go1.27.4",
+    "os": "windows",
+    "arch": "amd64"
+  },
+  "note": "the generator and the system under test share this host unless the run config says otherwise"
+}

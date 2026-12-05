@@ -1,0 +1,62 @@
+{
+  "tenant_id": "tenant-a",
+  "stage": "agg.v2",
+  "cutoff": "2026-12-05T03:26:11.47746Z",
+  "settled": true,
+  "settle_wait": "29.4544ms",
+  "lag_at_cutoff": 0,
+  "attempts": 72500,
+  "ids": 72500,
+  "duplicate_attempts": 0,
+  "client_accepted": 61130,
+  "client_rejected": 8810,
+  "client_unknown": 2560,
+  "classes": {
+    "processed": 61130,
+    "rejected": 8810,
+    "unknown_processed": 2560
+  },
+  "examples": {
+    "processed": [
+      "20261205T032440Z-b5bcad.e-00000001",
+      "20261205T032440Z-b5bcad.e-00000002",
+      "20261205T032440Z-b5bcad.e-00000003",
+      "20261205T032440Z-b5bcad.e-00000004",
+      "20261205T032440Z-b5bcad.e-00000005",
+      "20261205T032440Z-b5bcad.e-00000006",
+      "20261205T032440Z-b5bcad.e-00000007",
+      "20261205T032440Z-b5bcad.e-00000008",
+      "20261205T032440Z-b5bcad.e-00000009",
+      "20261205T032440Z-b5bcad.e-00000010"
+    ],
+    "rejected": [
+      "20261205T032440Z-b5bcad.e-00076541",
+      "20261205T032440Z-b5bcad.e-00076542",
+      "20261205T032440Z-b5bcad.e-00076543",
+      "20261205T032440Z-b5bcad.e-00076544",
+      "20261205T032440Z-b5bcad.e-00076545",
+      "20261205T032440Z-b5bcad.e-00076546",
+      "20261205T032440Z-b5bcad.e-00076547",
+      "20261205T032440Z-b5bcad.e-00076548",
+      "20261205T032440Z-b5bcad.e-00076549",
+      "20261205T032440Z-b5bcad.e-00076550"
+    ],
+    "unknown_processed": [
+      "20261205T032440Z-b5bcad.e-00056481",
+      "20261205T032440Z-b5bcad.e-00056482",
+      "20261205T032440Z-b5bcad.e-00056483",
+      "20261205T032440Z-b5bcad.e-00056484",
+      "20261205T032440Z-b5bcad.e-00056485",
+      "20261205T032440Z-b5bcad.e-00056486",
+      "20261205T032440Z-b5bcad.e-00056487",
+      "20261205T032440Z-b5bcad.e-00056488",
+      "20261205T032440Z-b5bcad.e-00056489",
+      "20261205T032440Z-b5bcad.e-00056490"
+    ]
+  },
+  "conflicting": 0,
+  "windows": 336,
+  "final_windows": 112,
+  "zero_loss": true,
+  "statement": "zero loss for this fixture: every accepted ID (61130) was processed (61130) or dead-lettered (0) by the cutoff"
+}

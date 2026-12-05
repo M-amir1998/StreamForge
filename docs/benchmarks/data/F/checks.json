@@ -1,0 +1,205 @@
+{
+ "scenario": "F",
+ "run": "20261205T032440Z-b5bcad",
+ "checks": [
+  {
+   "id": "no_exit_and_ready_again",
+   "description": "no instance exited; all ready within 60 s of each dependency coming back",
+   "pass": true,
+   "value": {
+    "samples_down": {
+     "ingest": 0,
+     "aggregator": 0,
+     "processor": 0,
+     "query": 0,
+     "sink": 0
+    },
+    "seconds_to_all_ready": {
+     "postgres": 0.37,
+     "kafka": 0.86
+    }
+   }
+  },
+  {
+   "id": "zero_loss",
+   "description": "accounting: every accepted event processed (unknown outcomes reported separately)",
+   "pass": true,
+   "value": {
+    "classes": {
+     "processed": 61130,
+     "rejected": 8810,
+     "unknown_processed": 2560
+    },
+    "client_unknown": 2560
+   }
+  },
+  {
+   "id": "reconcile",
+   "description": "analytics reconcile -strict exit 0",
+   "pass": true,
+   "value": "0"
+  }
+ ],
+ "measured": {
+  "samples_per_instance": {
+   "ingest": 80,
+   "aggregator": 80,
+   "processor": 80,
+   "query": 80,
+   "sink": 80
+  },
+  "max_rss_mib": {
+   "ingest": 48.4,
+   "aggregator": 62.0,
+   "processor": 32.5,
+   "query": 24.4,
+   "sink": 30.7
+  },
+  "client_measured": {
+   "scheduled_events": 85000,
+   "attempted_events": 67500,
+   "shed_events": 17500,
+   "requests": 6750,
+   "late_start_requests": 265,
+   "classes": {
+    "accepted": 56130,
+    "rejected": 0,
+    "throttled": 8810,
+    "unavailable": 0,
+    "unknown": 2560
+   },
+   "generated_kinds": {
+    "duplicate": 0,
+    "invalid": 0,
+    "late": 0,
+    "normal": 85000
+   },
+   "mean_event_bytes": 238.09357037037037
+  },
+  "latency_ms": {
+   "count": 6750,
+   "mean_ms": 409.9906388148148,
+   "p50_ms": 16.895,
+   "p90_ms": 86.015,
+   "p95_ms": 204.799,
+   "p99_ms": 10042.809,
+   "p999_ms": 10042.809,
+   "max_ms": 10042.809,
+   "precision": "quantiles are bucket upper bounds: exact below 128us, within 1.6% above"
+  },
+  "accounting": {
+   "settled": true,
+   "settle_wait": "29.4544ms",
+   "client_accepted": 61130,
+   "client_unknown": 2560,
+   "classes": {
+    "processed": 61130,
+    "rejected": 8810,
+    "unknown_processed": 2560
+   },
+   "zero_loss": true
+  },
+  "markers": [
+   {
+    "t_s": -14.217,
+    "event": "ingest started (pid 9896)"
+   },
+   {
+    "t_s": -8.254,
+    "event": "ingest ready"
+   },
+   {
+    "t_s": -7.01,
+    "event": "processor started (pid 25744)"
+   },
+   {
+    "t_s": -6.326,
+    "event": "processor ready"
+   },
+   {
+    "t_s": -5.075,
+    "event": "aggregator started (pid 28600)"
+   },
+   {
+    "t_s": -4.39,
+    "event": "aggregator ready"
+   },
+   {
+    "t_s": -3.178,
+    "event": "sink started (pid 34412)"
+   },
+   {
+    "t_s": -2.594,
+    "event": "sink ready"
+   },
+   {
+    "t_s": -1.424,
+    "event": "query started (pid 24624)"
+   },
+   {
+    "t_s": -0.854,
+    "event": "query ready"
+   },
+   {
+    "t_s": -0.104,
+    "event": "scenario F: load starts"
+   },
+   {
+    "t_s": 20.058,
+    "event": "postgres stop"
+   },
+   {
+    "t_s": 22.35,
+    "event": "postgres stopped"
+   },
+   {
+    "t_s": 36.076,
+    "event": "postgres start"
+   },
+   {
+    "t_s": 41.717,
+    "event": "postgres healthy"
+   },
+   {
+    "t_s": 55.055,
+    "event": "kafka stop"
+   },
+   {
+    "t_s": 59.911,
+    "event": "kafka stopped"
+   },
+   {
+    "t_s": 71.13,
+    "event": "kafka start"
+   },
+   {
+    "t_s": 85.739,
+    "event": "kafka healthy"
+   },
+   {
+    "t_s": 90.221,
+    "event": "load ended (exit 0)"
+   },
+   {
+    "t_s": 92.159,
+    "event": "analytics reconcile -strict exit 0 after 1s"
+   }
+  ],
+  "not_ready_samples_while_up": {
+   "ingest": 18,
+   "aggregator": 35,
+   "processor": 17,
+   "query": 18,
+   "sink": 35
+  },
+  "client_total_classes": {
+   "accepted": 61130,
+   "rejected": 0,
+   "throttled": 8810,
+   "unavailable": 0,
+   "unknown": 2560
+  },
+  "client_shed": 17500
+ },
+ "pass": true
+}

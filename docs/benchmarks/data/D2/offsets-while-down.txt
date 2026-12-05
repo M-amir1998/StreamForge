@@ -1,0 +1,5 @@
+GROUP  TOPIC  PARTITION  CURRENT-OFFSET  LOG-END-OFFSET  LAG
+sf-aggregator-v2  sf.normalized.v1  0  9464  11297  1833
+sf-aggregator-v2  sf.normalized.v1  1  5262  6299  1037
+sf-aggregator-v2  sf.normalized.v1  2  6217  7541  1324
+sf-aggregator-v2  sf.normalized.v1  3  12582  15193  2611

@@ -1,0 +1,221 @@
+{
+ "scenario": "E",
+ "run": "20261205T031855Z-49fbfa",
+ "checks": [
+  {
+   "id": "split_ownership",
+   "description": "30 s in: both processors own partitions, disjointly, together all 4",
+   "pass": true,
+   "value": {
+    "processor": [
+     0,
+     1
+    ],
+    "processor-2": [
+     2,
+     3
+    ]
+   }
+  },
+  {
+   "id": "takeover_before_end",
+   "description": "after the kill the first processor owns all 4 partitions before the load ends",
+   "pass": true,
+   "value": 15.82
+  },
+  {
+   "id": "oracle",
+   "description": "oracle: state and projection exact, all final, revision = count + 1, accounting counts",
+   "pass": false,
+   "value": {
+    "windows": {
+     "state": {
+      "expected_windows": 896,
+      "matching": 796,
+      "mismatched": 100,
+      "missing": 0,
+      "extra": 0,
+      "not_final": 0,
+      "bad_revision": 0
+     },
+     "projection": {
+      "expected_windows": 896,
+      "matching": 796,
+      "mismatched": 100,
+      "missing": 0,
+      "extra": 0,
+      "not_final": 0,
+      "bad_revision": 0
+     }
+    },
+    "input": {
+     "lines": 60000,
+     "accepted_lines": 60000,
+     "unique_accepted": 56977,
+     "duplicate_lines": 3023,
+     "late_unique": 520,
+     "not_accepted_lines": 0,
+     "other_tenant_lines": 0,
+     "conflicting_resends": 0
+    },
+    "accounting": {
+     "expected_processed": 56457,
+     "processed": 56325,
+     "expected_dead_lettered": 520,
+     "dead_lettered": 652,
+     "settled": true,
+     "zero_loss": true
+    }
+   }
+  },
+  {
+   "id": "reconcile",
+   "description": "analytics reconcile -strict exit 0",
+   "pass": true,
+   "value": "0"
+  }
+ ],
+ "measured": {
+  "samples_per_instance": {
+   "ingest": 70,
+   "aggregator": 70,
+   "processor": 70,
+   "query": 70,
+   "sink": 70,
+   "processor-2": 26
+  },
+  "max_rss_mib": {
+   "ingest": 25.5,
+   "aggregator": 45.3,
+   "processor": 35.3,
+   "query": 26.2,
+   "sink": 30.3,
+   "processor-2": 27.6
+  },
+  "client_measured": {
+   "scheduled_events": 55000,
+   "attempted_events": 55000,
+   "shed_events": 0,
+   "requests": 5500,
+   "late_start_requests": 83,
+   "classes": {
+    "accepted": 55000,
+    "rejected": 0,
+    "throttled": 0,
+    "unavailable": 0,
+    "unknown": 0
+   },
+   "generated_kinds": {
+    "duplicate": 2801,
+    "invalid": 0,
+    "late": 520,
+    "normal": 51679
+   },
+   "mean_event_bytes": 239.86818181818182
+  },
+  "latency_ms": {
+   "count": 5500,
+   "mean_ms": 19.582284363636365,
+   "p50_ms": 11.903,
+   "p90_ms": 46.591,
+   "p95_ms": 59.391,
+   "p99_ms": 82.943,
+   "p999_ms": 137.215,
+   "max_ms": 171.73,
+   "precision": "quantiles are bucket upper bounds: exact below 128us, within 1.6% above"
+  },
+  "accounting": {
+   "settled": true,
+   "settle_wait": "22.3535ms",
+   "client_accepted": 56977,
+   "client_unknown": 0,
+   "classes": {
+    "dead_lettered": 652,
+    "processed": 56325
+   },
+   "zero_loss": true
+  },
+  "markers": [
+   {
+    "t_s": -13.417,
+    "event": "ingest started (pid 3256)"
+   },
+   {
+    "t_s": -7.387,
+    "event": "ingest ready"
+   },
+   {
+    "t_s": -6.263,
+    "event": "processor started (pid 17616)"
+   },
+   {
+    "t_s": -5.625,
+    "event": "processor ready"
+   },
+   {
+    "t_s": -4.451,
+    "event": "aggregator started (pid 31644)"
+   },
+   {
+    "t_s": -3.875,
+    "event": "aggregator ready"
+   },
+   {
+    "t_s": -2.733,
+    "event": "sink started (pid 19956)"
+   },
+   {
+    "t_s": -2.175,
+    "event": "sink ready"
+   },
+   {
+    "t_s": -1.071,
+    "event": "query started (pid 22660)"
+   },
+   {
+    "t_s": -0.529,
+    "event": "query ready"
+   },
+   {
+    "t_s": -0.059,
+    "event": "scenario E: load starts"
+   },
+   {
+    "t_s": 16.25,
+    "event": "processor-2 started (pid 30668)"
+   },
+   {
+    "t_s": 16.834,
+    "event": "processor-2 ready"
+   },
+   {
+    "t_s": 30.157,
+    "event": "ownership recorded"
+   },
+   {
+    "t_s": 41.015,
+    "event": "processor-2 killed (pid 30668)"
+   },
+   {
+    "t_s": 60.217,
+    "event": "load ended (exit 0)"
+   },
+   {
+    "t_s": 62.287,
+    "event": "end of input declared (exit 0)"
+   },
+   {
+    "t_s": 64.106,
+    "event": "analytics reconcile -strict exit 0 after 2s"
+   },
+   {
+    "t_s": 66.18,
+    "event": "oracle exit 1"
+   }
+  ],
+  "seconds_from_join_to_first_processor_giving_up_partitions": 3.23,
+  "seconds_from_kill_to_full_takeover": 15.82,
+  "processor_lag_peak": 9880
+ },
+ "pass": false
+}

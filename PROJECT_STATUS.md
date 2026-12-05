@@ -21,7 +21,8 @@ Last updated: 2026-12-05. This file is the recovery point for resumed sessions: 
 | 12 | Query API (projection and state backends), DLQ list/replay with audit, event accounting, projection pruning | done, pushed | 63ff295 |
 | 13 | Observability: Prometheus metrics, tracing, log correlation, generated dashboards, SLO rules, 22 alerts, runbooks | done, pushed | cc8d12d, 3f2b18a, db25427, 3d762ca |
 | 14 | Workload driver, microbenchmarks, system-run harness, Studies A and B, profiling-driven decoder optimisation | done, pushed | f124f44, cb34fb8, 664a05c, 3b968a3, 6d802cd, (review fixes) |
-| 15–18 | see docs/development/IMPLEMENTATION_PLAN.md | planned | — |
+| 15 | Failure studies C–J on the real stack: failpoint, late events, independent oracle, scenario runner; 7 of 8 runs pass, E fails its oracle (no loss; lateness bound shorter than a partition stall) | done, pushed | cfc6123, ff866ef, e52a246, 91427cc, 2b2e7c4, (results) |
+| 16–18 | see docs/development/IMPLEMENTATION_PLAN.md | planned | — |
 
 Each pushed SHA was verified with `git ls-remote origin main` after the push.
 
@@ -56,6 +57,9 @@ could continue; the user may veto it:
 - P1 images (ClickHouse, observability stack) are pulled only if free space stays above the floor
   afterwards, otherwise they are recorded as a blocker rather than forced;
 - nothing outside this project is deleted to make room (no global Docker prune).
+- M15 failure studies: free space was ≈ 24 GiB, so the runs used `SF_BENCH_RESERVE_GIB=20`. That is an
+  explicit floor passed to `streamforge load -reserve-gib`, and the default stays 30. Each run writes
+  ≈ 30 MB to `results/`, which is not in Git, and every stack was removed after its run.
 
 | When | Free on C: |
 |------|-----------|
@@ -73,6 +77,8 @@ could continue; the user may veto it:
 | M13, after the full integration lifecycle (stack and volumes removed) | 38.2 GB (35.6 GiB, `storage status`) |
 | M13, after cleaning the project Go build cache and pulling `prom/prometheus:v3.13.5` | 40.10 GB (38,238 MiB) |
 | M14, after 28 system runs (stacks removed; `results/` 126 MB, not in Git) | 39.65 GB (37,809 MiB) |
+| M15, before the failure runs (cause of the drop since M14 not identified; Docker VM disk 13.84 GB at the time) | 25.54 GB (24,352 MiB) |
+| M15, after 8 scenario runs (stacks removed) | 25.34 GB (24,167 MiB) |
 
 ## Validation evidence (milestone 1)
 
@@ -134,8 +140,8 @@ Real broker: `apache/kafka:4.4.0`, single KRaft node in compose project `streamf
 | full unit suite + `scripts/check.sh` | pass |
 | race tests (`scripts/test/race.sh`) for the unit suite | pass (for the Kafka package this covered only its unit tests; the real-broker tests ran under `-race` in milestone 6, see below) |
 
-Not yet covered (later milestones): broker restart / leader loss during produce (M15 failure
-studies), consumer runtime with bounded queues and pause/resume under load (M6/M7).
+Not yet covered (later milestones): broker restart / leader loss during produce (covered by M15 study F:
+Kafka stopped and restarted under load), consumer runtime with bounded queues and pause/resume under load (M6/M7).
 
 ## Validation evidence (milestone 6)
 
@@ -319,6 +325,28 @@ Method: [benchmarks](docs/benchmarks/README.md), pre-registered [plan](docs/benc
 | review fixes after 6d802cd: ramp and burst schedules sampled the rate once per batch (a ramp from 0 sent one batch, bursts started up to a base interval late) → the scheduler integrates the rate, tests check scheduled ≈ ∫rate and burst onset (mutation: sampling once fails them); container CPU in reports is now the median of readings inside the measured window, not a maximum over all readings (some were taken during warm-up); lag figures carry the probe age; services log lanes and `max_batch` at start and the harness saves those lines per run; processor lane override confirmed on a fresh stack (`"lanes":1`); 10 s gRPC smoke against the real gateway: 5,000 accepted = 5,000 processed | fixed / pass |
 | gates after the review fixes: `scripts/check.sh`, staticcheck with the integration tag, `scripts/test/race.sh` (39 packages, race detector in Docker), `scripts/test/integration.sh all` (real Kafka + PostgreSQL) | pass |
 | issues found: benchmark state grew per iteration (Handle500 7.7 → 164 ms/op between 0.3 s and 2 s) → state rebuilt per iteration; harness `ls` picked an older directory; a shell-precedence error started one profiling load before the gateway (run excluded and documented); an unrelated Windows process holds port 8090, so the harness uses its own ports | fixed |
+
+## Validation evidence (milestone 15)
+
+Plan committed before the runs: [failure-plan](docs/benchmarks/failure-plan.md). Results:
+[failure-results](docs/benchmarks/failure-results.md). Compact data per run: `docs/benchmarks/data/`.
+
+| Check | Result |
+|-------|--------|
+| failpoint (`internal/failpoint`): parse, fires once after N successful handler attempts, exits 86 before offsets are marked; wired into processor, aggregator and sink | pass (unit tests) |
+| workload late events and the events file; independent oracle `scripts/bench/oracle.py` with its own tests (`oracle_test.py`, now in `scripts/check.sh`) | pass |
+| G event-time correctness: 884 windows exact in state and projection, all final with revision = count + 1; accounting 56,457 processed + 520 late dead-lettered | pass |
+| D1 processor failpoint: committed 3443 ≤ batch 3726 while down; replay absorbed as duplicates; oracle exact | pass |
+| D2 aggregator failpoint (after the state commit): committed 5262 ≤ batch 5360; 2,111 duplicates; oracle exact | pass |
+| D3 hard kills of aggregator, processor, sink under load: each ready ≈ 2.2 s after restart; oracle exact (896 windows) | pass |
+| E rebalance: ownership split [0,1]/[2,3]; takeover 15.82 s after the kill (session timeout) | pass |
+| E oracle: 100 of 896 windows short. All 132 missing events of one window were dead-lettered as late after raw partition 3 stalled for the session timeout while partition 1 advanced the watermark. Zero loss held | **fail**, explained; lateness bound vs stall now documented in `docs/architecture/state.md` |
+| C backpressure: queues within bounds, memory ≤ 81 MiB, throttled over the tenant limit, sink caught up 36.5 s after restart, zero loss | pass |
+| F PostgreSQL and Kafka outages: no process exited; all ready < 1 s after each dependency was healthy; 2,560 unknown outcomes all found processed; zero loss; reconcile passes | pass |
+| J tenant isolation: tenant-b 10,500/10,500 accepted, p99 108.5 ms; tenant-a held at 1,000/s; zero loss for both | pass |
+| every `checks.json` recomputed with the committed checker after the runs | identical |
+| H, I | covered by the cited tests (see the results) |
+| gates: `scripts/check.sh` (incl. oracle tests and gitleaks), staticcheck with the integration tag, `scripts/test/race.sh` on loadgen, workload, failpoint, app and the CLI | pass |
 
 ## Blockers / notes
 

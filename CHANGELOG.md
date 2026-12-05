@@ -133,6 +133,13 @@ All notable changes are recorded here. The project has not made a release yet.
 - `scripts/bench/oracle.py`: an independent event-time oracle (Python standard library) that recomputes every
   tumbling window from the events file and compares it with the state store and the analytics projection
   through the query API, including final status, the revision rule and the accounting counts.
+- Failure studies C–J (`scripts/bench/scenario.sh`, `scripts/bench/failcheck.py`): one fresh stack per
+  scenario, faults at fixed offsets (failpoints, hard kills, a second group member, PostgreSQL and Kafka
+  stopped), checks against the pre-registered plan, and a 1 s timeline per run. Results in
+  `docs/benchmarks/failure-results.md`. G, D1–D3, C, F and J pass. E fails its oracle: no event was
+  lost, but 132 on-time events were judged late after a partition stalled for the session timeout.
+- `docs/architecture/state.md`: `out_of_order` + `allowed_lateness` must cover the longest upstream
+  partition stall, as study E measured.
 
 ### Changed
 - `streamforge_ingest_events_total{outcome="rejected"}` no longer includes broker refusals: they are

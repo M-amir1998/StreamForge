@@ -1,0 +1,49 @@
+{
+  "tenant_id": "tenant-a",
+  "stage": "agg.v2",
+  "cutoff": "2026-12-05T03:12:38.7606141Z",
+  "settled": true,
+  "settle_wait": "21.9548ms",
+  "lag_at_cutoff": 0,
+  "attempts": 60000,
+  "ids": 56977,
+  "duplicate_attempts": 3023,
+  "client_accepted": 56977,
+  "client_rejected": 0,
+  "client_unknown": 0,
+  "classes": {
+    "dead_lettered": 520,
+    "processed": 56457
+  },
+  "examples": {
+    "dead_lettered": [
+      "20261205T031137Z-a45db3.e-00005048",
+      "20261205T031137Z-a45db3.e-00005185",
+      "20261205T031137Z-a45db3.e-00005201",
+      "20261205T031137Z-a45db3.e-00005239",
+      "20261205T031137Z-a45db3.e-00005508",
+      "20261205T031137Z-a45db3.e-00005841",
+      "20261205T031137Z-a45db3.e-00005969",
+      "20261205T031137Z-a45db3.e-00006274",
+      "20261205T031137Z-a45db3.e-00006286",
+      "20261205T031137Z-a45db3.e-00006374"
+    ],
+    "processed": [
+      "20261205T031137Z-a45db3.e-00000001",
+      "20261205T031137Z-a45db3.e-00000002",
+      "20261205T031137Z-a45db3.e-00000003",
+      "20261205T031137Z-a45db3.e-00000004",
+      "20261205T031137Z-a45db3.e-00000005",
+      "20261205T031137Z-a45db3.e-00000006",
+      "20261205T031137Z-a45db3.e-00000007",
+      "20261205T031137Z-a45db3.e-00000008",
+      "20261205T031137Z-a45db3.e-00000009",
+      "20261205T031137Z-a45db3.e-00000010"
+    ]
+  },
+  "conflicting": 0,
+  "windows": 808,
+  "final_windows": 584,
+  "zero_loss": true,
+  "statement": "zero loss for this fixture: every accepted ID (56977) was processed (56457) or dead-lettered (520) by the cutoff"
+}

@@ -10,7 +10,8 @@ The two kinds of number are never mixed in one table. Every number in these docu
 directory or command is cited. Nothing here is a capacity claim for other hardware.
 
 Results: [results.md](results.md) (Studies A and B, profiling, one optimisation). Plan fixed before the runs:
-[plan.md](plan.md).
+[plan.md](plan.md). Failure studies C–J: [failure-results.md](failure-results.md), plan
+[failure-plan.md](failure-plan.md).
 
 ## `streamforge load`
 
@@ -99,6 +100,33 @@ The run writes `results/<run-id>/`. `results/` is ignored by Git; only small sum
 | `metrics.csv` | per-second timeline by scheduled time: scheduled, attempted, shed and each class |
 | `latency.json` | non-empty histogram buckets for latency, service time and start lag |
 | `outcomes.jsonl` | one line per attempted event `{event_id, outcome, code}`, the accounting input |
+| `events.jsonl` | with `-events`: every attempted event as sent, with tenant, workload kind and outcome (the oracle's input) |
+
+The system harness adds, per run:
+
+| File | Content |
+|------|---------|
+| `samples.txt` | per service instance, about every 1–2 s: up, readiness, consumer lag, queued records, resident memory, lag-probe age; container CPU and memory every 5 s |
+| `markers.txt` | fault and recovery actions with millisecond UTC times (scenario runs) |
+| `scrape-before/`, `scrape-end/`, `scrape-after/` | `/metrics` (and `/status` of consumers) before the load, at load end and after the drain |
+| `reconciliation.json` | `streamforge accounting`: the fate of every accepted event ID |
+| `setup/` | effective configs, non-secret overrides, each instance's start-up line, container limits |
+| `oracle.json`, `checks.json`, `timeline.csv` | scenario runs: the oracle's comparison, the plan's criteria, a 1 s timeline |
+
+## Failure scenarios
+
+```bash
+SF_BENCH_RESERVE_GIB=20 scripts/bench/scenario.sh G      # or D1, D2, D3, E, C, F, J
+python scripts/bench/failcheck.py G results/<run-id>     # re-evaluate a run
+```
+
+- `scenario.sh` brings up a fresh stack, runs the load in the background and applies the scenario's faults
+  at fixed offsets from load start: hard kills (`taskkill /F`) and restarts of service instances by pid file,
+  a second instance in the same group, `docker compose stop|start` of Kafka or PostgreSQL, or a failpoint
+  (`SF_FAILPOINT=after_handle:N`, see `internal/failpoint`).
+- `scripts/bench/oracle.py` recomputes every window from `events.jsonl` with no code shared with the Go
+  implementation and compares it with the state store and the projection through the query API.
+- `scripts/bench/failcheck.py` evaluates the criteria fixed in [failure-plan.md](failure-plan.md).
 
 ### Precision
 

@@ -1,0 +1,49 @@
+{
+  "tenant_id": "tenant-a",
+  "stage": "agg.v2",
+  "cutoff": "2026-12-05T03:23:16.9407885Z",
+  "settled": true,
+  "settle_wait": "59.0788451s",
+  "lag_at_cutoff": 0,
+  "attempts": 119400,
+  "ids": 119400,
+  "duplicate_attempts": 0,
+  "client_accepted": 98960,
+  "client_rejected": 20440,
+  "client_unknown": 0,
+  "classes": {
+    "processed": 98960,
+    "rejected": 20440
+  },
+  "examples": {
+    "processed": [
+      "20261205T032116Z-2d28ef.e-00000001",
+      "20261205T032116Z-2d28ef.e-00000002",
+      "20261205T032116Z-2d28ef.e-00000003",
+      "20261205T032116Z-2d28ef.e-00000004",
+      "20261205T032116Z-2d28ef.e-00000005",
+      "20261205T032116Z-2d28ef.e-00000006",
+      "20261205T032116Z-2d28ef.e-00000007",
+      "20261205T032116Z-2d28ef.e-00000008",
+      "20261205T032116Z-2d28ef.e-00000009",
+      "20261205T032116Z-2d28ef.e-00000010"
+    ],
+    "rejected": [
+      "20261205T032116Z-2d28ef.e-00008931",
+      "20261205T032116Z-2d28ef.e-00008932",
+      "20261205T032116Z-2d28ef.e-00008933",
+      "20261205T032116Z-2d28ef.e-00008934",
+      "20261205T032116Z-2d28ef.e-00008935",
+      "20261205T032116Z-2d28ef.e-00008936",
+      "20261205T032116Z-2d28ef.e-00008937",
+      "20261205T032116Z-2d28ef.e-00008938",
+      "20261205T032116Z-2d28ef.e-00008939",
+      "20261205T032116Z-2d28ef.e-00008940"
+    ]
+  },
+  "conflicting": 0,
+  "windows": 224,
+  "final_windows": 0,
+  "zero_loss": true,
+  "statement": "zero loss for this fixture: every accepted ID (98960) was processed (98960) or dead-lettered (0) by the cutoff"
+}

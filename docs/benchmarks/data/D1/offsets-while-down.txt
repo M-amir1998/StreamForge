@@ -1,0 +1,5 @@
+GROUP  TOPIC  PARTITION  CURRENT-OFFSET  LOG-END-OFFSET  LAG
+sf-processor  sf.raw.v1  0  -  0  -
+sf-processor  sf.raw.v1  1  3443  5180  1737
+sf-processor  sf.raw.v1  2  -  0  -
+sf-processor  sf.raw.v1  3  5729  8650  2921

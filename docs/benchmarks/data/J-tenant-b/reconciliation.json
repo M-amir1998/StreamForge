@@ -1,0 +1,36 @@
+{
+  "tenant_id": "tenant-b",
+  "stage": "agg.v2",
+  "cutoff": "2026-12-05T03:28:13.4278409Z",
+  "settled": true,
+  "settle_wait": "33.5818ms",
+  "lag_at_cutoff": 0,
+  "attempts": 12010,
+  "ids": 12010,
+  "duplicate_attempts": 0,
+  "client_accepted": 12010,
+  "client_rejected": 0,
+  "client_unknown": 0,
+  "classes": {
+    "processed": 12010
+  },
+  "examples": {
+    "processed": [
+      "20261205T032731Z-3511d5.e-00000001",
+      "20261205T032731Z-3511d5.e-00000002",
+      "20261205T032731Z-3511d5.e-00000003",
+      "20261205T032731Z-3511d5.e-00000004",
+      "20261205T032731Z-3511d5.e-00000005",
+      "20261205T032731Z-3511d5.e-00000006",
+      "20261205T032731Z-3511d5.e-00000007",
+      "20261205T032731Z-3511d5.e-00000008",
+      "20261205T032731Z-3511d5.e-00000009",
+      "20261205T032731Z-3511d5.e-00000010"
+    ]
+  },
+  "conflicting": 0,
+  "windows": 224,
+  "final_windows": 0,
+  "zero_loss": true,
+  "statement": "zero loss for this fixture: every accepted ID (12010) was processed (12010) or dead-lettered (0) by the cutoff"
+}

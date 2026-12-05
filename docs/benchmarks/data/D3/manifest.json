@@ -1,0 +1,20 @@
+{
+  "run_id": "20261205T031635Z-1b4c4c",
+  "kind": "load",
+  "status": "completed",
+  "started": "2026-12-05T03:16:35.0361567Z",
+  "finished": "2026-12-05T03:17:35.0635758Z",
+  "files": [
+    "config.json",
+    "system.json",
+    "outcomes.jsonl",
+    "events.jsonl",
+    "metrics.json",
+    "metrics.csv",
+    "latency.json",
+    "manifest.json"
+  ],
+  "notes": [
+    "latency is per request from its scheduled time; goodput needs streamforge accounting after the pipeline drains"
+  ]
+}

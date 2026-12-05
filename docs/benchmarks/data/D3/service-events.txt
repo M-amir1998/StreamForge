@@ -1,0 +1,8 @@
+aggregator {"time":"2026-12-05T03:16:30.8343577Z","level":"INFO","msg":"aggregator ready","service":"aggregator","version":"dev","group":"sf-aggregator-v2","state_stage":"agg.v2","window_size":"10s","window_slide":"10s","out_of_order":"5s","allowed_lateness":"10s","lanes":1,"max_batch":500}
+aggregator {"time":"2026-12-05T03:16:57.1433682Z","level":"INFO","msg":"aggregator ready","service":"aggregator","version":"dev","group":"sf-aggregator-v2","state_stage":"agg.v2","window_size":"10s","window_slide":"10s","out_of_order":"5s","allowed_lateness":"10s","lanes":1,"max_batch":500}
+ingest {"time":"2026-12-05T03:16:26.9785952Z","level":"INFO","msg":"ingest ready","service":"ingest","version":"dev","broker":"kafka"}
+processor {"time":"2026-12-05T03:16:28.9033033Z","level":"INFO","msg":"processor ready","service":"processor","version":"dev","group":"sf-processor","transform_version":"v1+c0fcc8740062","lanes":4,"max_batch":100}
+processor {"time":"2026-12-05T03:17:11.9264314Z","level":"INFO","msg":"processor ready","service":"processor","version":"dev","group":"sf-processor","transform_version":"v1+c0fcc8740062","lanes":4,"max_batch":100}
+query {"time":"2026-12-05T03:16:33.7472089Z","level":"INFO","msg":"query ready","service":"query","version":"dev","stage":"agg.v2"}
+sink {"time":"2026-12-05T03:16:32.307404Z","level":"INFO","msg":"sink ready","service":"sink","version":"dev","group":"sf-analytics-sink-v1","topic":"sf.aggregate.v1","lanes":2,"max_batch":500}
+sink {"time":"2026-12-05T03:17:26.7172423Z","level":"INFO","msg":"sink ready","service":"sink","version":"dev","group":"sf-analytics-sink-v1","topic":"sf.aggregate.v1","lanes":2,"max_batch":500}
