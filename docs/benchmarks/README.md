@@ -9,6 +9,9 @@ StreamForge measures itself in two separate ways:
 The two kinds of number are never mixed in one table. Every number in these documents comes from a run whose
 directory or command is cited. Nothing here is a capacity claim for other hardware.
 
+Results: [results.md](results.md) (Studies A and B, profiling, one optimisation). Plan fixed before the runs:
+[plan.md](plan.md).
+
 ## `streamforge load`
 
 ```bash

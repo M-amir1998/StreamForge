@@ -1,0 +1,255 @@
+# Benchmark results (milestone 14)
+
+Measured on 2026-12-05. The plan, matrix and pass criteria were committed before the runs
+([plan](plan.md)). Every planned point is reported here. The method and the run-directory format are in
+[README](README.md).
+
+## Environment
+
+| Item | Value |
+|------|-------|
+| Host | 13th Gen Intel Core i5-1335U (10 cores, 12 threads), 15.6 GB RAM, Windows 11 Pro, CPU only |
+| Go | 1.27.4 windows/amd64 |
+| Containers | Docker Desktop (WSL2). Kafka 4.4.0: 1 broker, 2 CPUs, 1 GiB. PostgreSQL 18.7: 1 CPU, 512 MiB |
+| Services | `streamforge serve` ingest, processor, aggregator, sink and query, as native processes on the same host, with the configs in `configs/local` |
+| Client | `streamforge load` on the same host. HTTP, open loop, steady rate, at most 128 requests in flight. Mean event 237 bytes of JSON |
+| Build | Studies A and B: commit `664a05c`, clean tree. Study A-opt: `664a05c` plus the scanner change later committed as `3b968a3` (its `system.json` says `dirty: true`) |
+
+**Run length and repetitions.**
+
+- Each point: a fresh stack, 30 s of load (5 s warm-up, a 25 s measured window), then the drain and accounting.
+- One run per point. Differences smaller than run-to-run variation, which was not measured, cannot be told
+  apart.
+
+## How to read the tables
+
+| Column | Meaning |
+|--------|---------|
+| n req | requests in the measured window. Latency is per request (10 events), from the scheduled time. Quantiles are bucket upper bounds, within 1.6% |
+| late starts | requests that started more than 10 ms after their schedule. These are client or host saturation, not server latency |
+| lag at end | records waiting for each consumer group when the load stopped, scraped before the drain |
+| drain s | how long `streamforge accounting` waited for the lag to reach zero. It polls once a second and starts about 1 s after the load ends, so 1.0 means drained by the first check |
+| processed / accepted | IDs the state store applied, out of the IDs the gateway accepted (whole run, warm-up included). Equal numbers mean zero loss for that run |
+| CPU s | `process_cpu_seconds_total` of each service, from before the load to after the drain |
+| max CPU % | the highest container CPU in the 5–8 s samples (100% = one core). PostgreSQL is capped at 1 CPU |
+
+## Study A: offered rate
+
+| point | run | offered/s | n req | p50 / p95 / p99 ms | shed | late starts | lag at end proc/agg/sink | drain s | processed / accepted | CPU s ingest/proc/agg/sink | max CPU % kafka/pg |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| rate=250 | 20261205T014553Z-d9b26f | 250 | 625 | 6.0 / 14.8 / 52.2 | 0 | 2 | 210/230/281 | 1.0 | 7500 / 7500 | 1.1/2.0/7.2/2.3 | 204/73 |
+| rate=500 | 20261205T014701Z-4d52cc | 500 | 1250 | 6.1 / 48.1 / 135.2 | 0 | 0 | 110/220/174 | 1.0 | 15000 / 15000 | 2.7/5.0/7.5/2.0 | 203/109 |
+| rate=1000 | 20261205T014812Z-144a45 | 1000 | 2500 | 11.3 / 93.2 / 133.1 | 0 | 9 | 70/160/1238 | 1.0 | 30000 / 30000 | 7.5/9.6/10.8/2.6 | 212/104 |
+| rate=2000 | 20261205T014920Z-7062b6 | 2000 | 5000 | 23.3 / 98.3 / 155.6 | 0 | 35 | 230/355/884 | 1.0 | 60000 / 60000 | 12.8/12.9/10.6/1.9 | 205/103 |
+| rate=3000 | 20261205T015038Z-136bbe | 3000 | 7500 | 17.7 / 143.4 / 299.0 | 0 | 111 | 2375/1626/583 | 1.1 | 90010 / 90010 | 14.8/15.6/13.0/2.0 | 211/104 |
+| rate=4000 | 20261205T015153Z-42ccd0 | 4000 | 10000 | 58.9 / 188.4 / 217.1 | 0 | 114 | 4109/25011/390 | 2.1 | 119700 / 119700 | 24.6/19.8/12.5/2.0 | 211/106 |
+
+**Criterion check** (see [plan](plan.md#sustainability-criterion-study-a)):
+
+| Rate | 1. client not limiting (late ≤ 1%) | 2. all accepted | 3. p95 ≤ 250 ms | 4. lag ≤ 5 s of input | 5. drained, zero loss | Sustainable |
+|------|------|------|------|------|------|------|
+| 250 | 0.3% | yes | 14.8 | 440 ≤ 1,250 | yes | **yes** |
+| 500 | 0% | yes | 48.1 | 330 ≤ 2,500 | yes | **yes** |
+| 1000 | 0.4% | yes | 93.2 | 230 ≤ 5,000 | yes | **yes** |
+| 2000 | 0.7% | yes | 98.3 | 585 ≤ 10,000 | yes | **yes** |
+| 3000 | **1.5%** | yes | 143.4 | 4,001 ≤ 15,000 | yes | no (criterion 1) |
+| 4000 | **1.1%** | yes | 188.4 | **29,120 > 20,000** | yes | no (criteria 1, 4) |
+
+**Result.** The highest sustainable point on this host is **2000 events/s**.
+
+**What limits the rate.**
+
+- **PostgreSQL** ran at its 1-CPU cap from 500 events/s upward. At 4000/s the aggregator fell behind: 25,011
+  records of lag at load end, drained in about 2 s once the load stopped.
+- **3000/s** failed only on the client criterion. The generator shares the host with five services, Kafka and
+  PostgreSQL. Late starts mean the host, not the measured path, was saturated, so the criterion counts the
+  point as not sustainable instead of crediting the pipeline.
+- **Gateway latency** rose with load: p95 from 15 ms to 188 ms. Every accepted event was processed in every run.
+- **Gateway ceiling.** A closed-loop run with 16 workers and 50-event requests (run `20261205T014201Z-693e5c`,
+  not part of the matrix) sustained 3980 accepted events/s at the gateway, with p50 93 ms. That run hit the
+  120,000-event cap.
+
+## Study B: batching and concurrency
+
+### B1: events per request, 1000 events/s
+
+| point | run | offered/s | n req | p50 / p95 / p99 ms | shed | late starts | lag at end proc/agg/sink | drain s | processed / accepted | CPU s ingest/proc/agg/sink | max CPU % kafka/pg |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| batch=1 | 20261205T015311Z-325e56 | 1000 | 24650 | 20.5 / 87.0 / 149.5 | 350 | 245 | 303/1036/379 | 1.0 | 27832 / 27832 | 20.6/8.3/7.2/2.2 | 210/102 |
+| batch=10 | 20261205T015419Z-037b9d | 1000 | 2500 | 10.0 / 85.0 / 122.9 | 0 | 3 | 0/95/977 | 1.0 | 30000 / 30000 | 7.4/8.2/9.2/2.5 | 212/107 |
+| batch=50 | 20261205T015527Z-a16c57 | 1000 | 500 | 8.3 / 19.7 / 39.4 | 0 | 0 | 900/1050/956 | 1.0 | 30000 / 30000 | 2.2/5.4/10.4/2.4 | 77/107 |
+| batch=200 | 20261205T015635Z-bdc70b | 1000 | 125 | 17.2 / 28.7 / 35.3 | 0 | 1 | 200/600/105 | 0.0 | 30000 / 30000 | 1.9/2.8/6.0/2.6 | 196/76 |
+
+**Batch 1.**
+
+- This is 1000 requests/s.
+- The gateway used **20.6 CPU-seconds**, against 1.9 at batch 200: about 10× the cost per event.
+- The client could not keep the schedule: 350 events shed and 245 late starts. The point therefore does not
+  meet criterion 1. It is a limit of the request rate on this host, not of the pipeline.
+
+**Batch 50–200.** Lowest gateway CPU and the lowest tail latency per request. A 200-event request had a p99 of
+35 ms, against 123 ms at batch 10. Larger batches also mean fewer late starts.
+
+**Trade-off.** Larger requests delay each event until its batch is sent, and that wait is not part of these
+numbers: events are generated when their batch is due.
+
+### B2: aggregator records per transaction, 2000 events/s
+
+| point | run | offered/s | n req | p50 / p95 / p99 ms | shed | late starts | lag at end proc/agg/sink | drain s | processed / accepted | CPU s ingest/proc/agg/sink | max CPU % kafka/pg |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| agg_max_batch=16 | 20261205T015750Z-760da2 | 2000 | 5000 | 31.0 / 124.9 / 172.0 | 0 | 21 | 1360/38294/1297 | 31.5 | 60000 / 60000 | 12.1/13.4/15.7/5.0 | 204/107 |
+| agg_max_batch=64 | 20261205T015940Z-346973 | 2000 | 5000 | 36.9 / 92.2 / 114.7 | 0 | 89 | 1440/19014/753 | 6.1 | 60000 / 60000 | 13.9/13.5/8.9/2.3 | 210/106 |
+| agg_max_batch=256 | 20261205T020105Z-67d458 | 2000 | 5000 | 12.7 / 82.9 / 133.1 | 0 | 21 | 320/1224/1473 | 1.0 | 60000 / 60000 | 12.4/13.9/12.0/2.8 | 208/106 |
+| agg_max_batch=500 | 20261205T020212Z-01af87 | 2000 | 5000 | 49.2 / 141.3 / 172.0 | 0 | 27 | 490/1248/774 | 1.0 | 60000 / 60000 | 13.9/13.9/11.1/2.2 | 208/105 |
+
+This study shows the clearest effect.
+
+- **16 records per transaction:** the aggregator fell behind. 38,294 records of lag at load end, 31.5 s to
+  drain, goodput 975/s against 2000/s offered.
+- **64:** 19,014 records of lag, 6.1 s to drain.
+- **256 and 500:** both kept up.
+
+PostgreSQL was at its CPU cap in every case. The cost is per transaction, so batching is what makes 2000/s
+reachable with one database CPU. Every point still processed all 60,000 events: nothing was lost, it was late.
+
+### B3: processor lanes, 4 partitions, 2000 events/s
+
+| point | run | offered/s | n req | p50 / p95 / p99 ms | shed | late starts | lag at end proc/agg/sink | drain s | processed / accepted | CPU s ingest/proc/agg/sink | max CPU % kafka/pg |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| proc_lanes=1 | 20261205T020320Z-09513c | 2000 | 5000 | 38.9 / 128.0 / 172.0 | 0 | 32 | 1270/1944/1546 | 1.0 | 60000 / 60000 | 14.4/11.7/11.4/2.6 | 212/107 |
+| proc_lanes=2 | 20261205T020432Z-bfc102 | 2000 | 5000 | 41.0 / 167.9 / 200.7 | 0 | 30 | 831/718/673 | 1.0 | 60000 / 60000 | 13.6/12.5/11.3/2.7 | 207/105 |
+| proc_lanes=4 | 20261205T020540Z-e9c5ff | 2000 | 5000 | 23.6 / 127.0 / 182.3 | 0 | 20 | 1740/1755/494 | 1.0 | 60000 / 60000 | 12.7/13.4/10.6/2.5 | 206/103 |
+| proc_lanes=8 | 20261205T020649Z-e58cbf | 2000 | 5000 | 28.7 / 105.5 / 157.7 | 0 | 27 | 1610/734/631 | 1.0 | 60000 / 60000 | 12.8/12.9/11.9/2.8 | 207/105 |
+
+No effect beyond noise. At 2000/s the processor is not the bottleneck: 11.7–13.4 CPU-seconds in all
+cases, and lag at load end below 2000 records. More lanes would matter only for a processor-bound workload.
+
+### B4: partitions of every topic, 2000 events/s
+
+| point | run | offered/s | n req | p50 / p95 / p99 ms | shed | late starts | lag at end proc/agg/sink | drain s | processed / accepted | CPU s ingest/proc/agg/sink | max CPU % kafka/pg |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| partitions=1 | 20261205T020756Z-effa47 | 2000 | 5000 | 11.8 / 73.7 / 116.7 | 0 | 102 | 720/782/825 | 0.1 | 60000 / 60000 | 12.1/11.7/9.8/1.8 | 207/90 |
+| partitions=2 | 20261205T020913Z-30434e | 2000 | 5000 | 10.5 / 58.4 / 75.8 | 0 | 4 | 1120/1296/0 | 0.0 | 60000 / 60000 | 10.7/13.3/12.1/2.5 | 214/104 |
+| partitions=4 | 20261205T021030Z-ed65e4 | 2000 | 5000 | 20.5 / 85.0 / 165.9 | 0 | 14 | 259/1900/1256 | 0.0 | 60000 / 60000 | 11.5/11.9/10.9/2.1 | 215/110 |
+| partitions=8 | 20261205T021145Z-f27dfe | 2000 | 5000 | 18.2 / 111.6 / 282.6 | 0 | 21 | 2177/962/423 | 1.0 | 60000 / 60000 | 10.7/13.3/11.4/2.5 | 212/103 |
+
+- All four points met the throughput and loss criteria.
+- With one partition the processor and aggregator each run one lane, and the run still kept up.
+- Tail latency differs between points (p99 76–283 ms), but with one run per point and no trend, this is not
+  attributed to the partition count.
+- The `streamforge_consumer_lag_partitions` gauge in each run confirms the partition count actually used.
+
+## Profiling and one optimisation
+
+### What the profile showed
+
+- **Profile run.** CPU profiles of the ingest, processor and aggregator services were taken for 15 s at
+  2000 events/s, with `scripts/bench/system.sh profile`. pprof was on the loopback admin listener only.
+- **Operator error in that run.** The profile run (`20261205T021308Z-4b1634`) started its load about 3 s before
+  the gateway was listening (a shell-precedence mistake). Its first 6,530 events are `unknown` (`client_error`).
+  The run is not part of any table; the profiles were taken afterwards, while every service was serving.
+- **Result.** `event.DecodeStrict` (strict JSON decoding of requests, envelopes and normalized records) was the
+  largest application cost, measured as cumulative CPU samples:
+
+| Service | DecodeStrict | of which the key pre-pass (`checkKeys`) |
+|---------|--------------|------------------------------------------|
+| ingest | 17.5% | 7.7% |
+| processor | 26.2% | 13.8% |
+| aggregator | 28.5% | 15.6% |
+
+The pre-pass enforced the strict-decoding rules:
+
+- case-insensitive duplicate keys at any depth;
+- exact top-level field names;
+- nesting depth.
+
+It did this by walking every token through `encoding/json`'s `Decoder.Token`, which allocates for every token.
+
+### The change
+
+`checkKeys` became a byte scanner (`internal/event/scan.go`) that enforces the same rules:
+
+- **Allocations.** None for keys that are plain lowercase ASCII.
+- **Other keys.** Keys with escapes, non-ASCII bytes or capitals are decoded and lowered exactly as before.
+- **Malformed input.** Any syntax error falls back to the old token walk, so error messages do not change.
+
+**Evidence that behaviour did not change:**
+
+- The old function is kept as the reference.
+- `FuzzCheckKeysMatches` requires the same error for every input. It ran two 90-second fuzz sessions (2.17 million
+  inputs in the first) with no difference.
+- A table test covers escapes, Unicode case folding (including the Kelvin sign), depth 16/17, more than 16 keys
+  and malformed input.
+- Two mutations fail the tests: depth off by one, and treating ASCII capitals as plain.
+
+### Microbenchmarks, before and after
+
+Both versions were compiled as test binaries, the old one from a worktree of `664a05c`. They ran **interleaved**
+(10 alternating rounds, 300 ms each) with the stack stopped.
+
+An earlier non-interleaved run (all "before", then all "after") gave inconsistent numbers. It even showed the
+unchanged control benchmark 39% slower, so it is discarded.
+
+| Benchmark | Before ns/op, median (min-max) | After ns/op, median (min-max) | Change | allocs/op before / after |
+|---|---|---|---|---|
+| DecodeEnvelope | 6,681 (6,232-7,114) | 3,417 (3,326-4,308) | -48.9% | 89 / 11 |
+| Admit/http.request | 4,679 (4,363-5,796) | 3,339 (3,251-3,481) | -28.6% | 70 / 35 |
+| Admit/device.temperature | 3,465 (3,296-3,629) | 2,540 (2,403-2,737) | -26.7% | 55 / 34 |
+| HTTPBatch50 (REST batch of 50) | 662,200 (642,197-901,721) | 432,556 (419,599-489,600) | -34.7% | 8,570 / 2,688 |
+| Handle500 (aggregator, in-memory store) | 6,515,814 (6,069,776-6,748,442) | 3,756,046 (3,639,251-4,083,513) | -42.4% | 68,811 / 12,773 |
+| DecodeAndView (control: does not use the pre-pass) | 4,514 (4,365-4,793) | 4,614 (4,450-5,016) | +2.2% | 34 / 34 |
+
+The key scan on its own is 693 ns with 0 allocations, against 3,780 ns with 78 allocations for the token walk
+(`BenchmarkCheckKeys`, one envelope).
+
+### System effect (Study A-opt)
+
+Same settings as Study A, new build, one run per point:
+
+| point | run | offered/s | n req | p50 / p95 / p99 ms | shed | late starts | lag at end proc/agg/sink | drain s | processed / accepted | CPU s ingest/proc/agg/sink | max CPU % kafka/pg |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| rate=2000 | 20261205T022246Z-00f8af | 2000 | 5000 | 29.7 / 149.5 / 180.2 | 0 | 9 | 1280/1387/1102 | 1.0 | 60000 / 60000 | 11.0/11.2/9.0/2.4 | 205/104 |
+| rate=3000 | 20261205T022359Z-1da582 | 3000 | 7500 | 53.2 / 172.0 / 200.7 | 0 | 69 | 810/2195/1451 | 1.0 | 90010 / 90010 | 16.5/13.2/9.6/2.1 | 209/110 |
+| rate=4000 | 20261205T022516Z-2a8bfa | 4000 | 10000 | 53.8 / 200.7 / 266.2 | 0 | 127 | 555/19946/1087 | 1.0 | 119340 / 119340 | 22.0/15.0/9.1/1.6 | 214/105 |
+
+| Rate | CPU s ingest / processor / aggregator, before → after |
+|------|----------------------------------------------------------|
+| 2000 | 12.8 / 12.9 / 10.6 → 11.0 / 11.2 / 9.0 |
+| 3000 | 14.8 / 15.6 / 13.0 → 16.5 / 13.2 / 9.6 |
+| 4000 | 24.6 / 19.8 / 12.5 → 22.0 / 15.0 / 9.1 |
+
+**Service CPU.**
+
+- Processor and aggregator CPU fell 13–27% at every rate.
+- Gateway CPU fell at 2000/s and 4000/s and rose at 3000/s, which is within what one run per point cannot
+  resolve.
+
+**3000/s.** The point now met all five criteria: late starts 0.92% against 1.48%. Lower service CPU leaves more
+host CPU for the client. With one run per point this is **not** claimed as a higher sustainable rate.
+
+**4000/s.** Still fails criterion 4: 20,501 records of lag against the 20,000 bound. PostgreSQL stayed at its
+1-CPU cap, so system throughput is still bounded by the database. The decoder change lowered service CPU, not
+the bottleneck.
+
+## Limitations
+
+- **One host for everything.** Generator, services and containers share one laptop. Late starts and container
+  CPU are reported because of this, and absolute numbers do not transfer to other hardware or deployments.
+- **Run length and repetitions.** One run of 30 s per point: no variance estimate, no long-running behaviour
+  (compaction, vacuum, garbage-collection drift).
+- **Topology.** A single Kafka broker without replication and one PostgreSQL CPU. Nothing here says anything
+  about replication or network cost.
+- **Request-level latency.** Latency is measured from the scheduled send to the gateway's answer. End-to-end
+  latency to the committed aggregate is exported as `streamforge_aggregator_ingest_to_commit_seconds`, but it
+  was not summarized for these runs.
+- **Drain resolution.** Drain time has 1 s resolution.
+- **Data kept locally.** Results directories (`results/<run-id>/`) are not in Git. The tables above are the
+  committed summary, generated with `streamforge report`.
+
+## Reproduce
+
+```bash
+scripts/bench/study.sh A      # or A-opt, B1, B2, B3, B4; fresh stack per point, about 75 s each
+streamforge report results/<run-id> ...
+scripts/bench/system.sh up && scripts/bench/system.sh profile ingest 15 && scripts/bench/system.sh down
+```
