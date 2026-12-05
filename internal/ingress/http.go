@@ -165,7 +165,7 @@ func (h *httpAPI) submit(w http.ResponseWriter, r *http.Request, p auth.Principa
 		if errors.As(err, &re) {
 			writeErr(w, requestErrStatus(re), ErrorDetail{Code: re.Code, Message: re.Detail, Retryable: re.RetryAfter > 0}, re.RetryAfter)
 		} else {
-			h.log.Error("ingest submit failed", "err", err)
+			h.log.ErrorContext(r.Context(), "ingest submit failed", "err", err)
 			writeErr(w, http.StatusInternalServerError, ErrorDetail{Code: "internal", Message: "internal error"}, 0)
 		}
 		return nil, false

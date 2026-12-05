@@ -37,6 +37,12 @@ func RunAggregator(ctx context.Context, cfg config.Aggregator, log *slog.Logger)
 	if err := cfg.Validate(); err != nil {
 		return err
 	}
+	health := lifecycle.NewHealth()
+	m, err := newTelemetry("aggregator", cfg.Common, health)
+	if err != nil {
+		return err
+	}
+	defer m.shutdown(log)
 	rcfg := RuntimeConfig(cfg.Consumer, log)
 	if cfg.Broker.Kind == "kafka" {
 		if err := rcfg.Validate(cfg.Broker.RebalanceTimeout.Duration); err != nil {
@@ -44,7 +50,7 @@ func RunAggregator(ctx context.Context, cfg config.Aggregator, log *slog.Logger)
 		}
 	}
 	store, err := postgres.Open(ctx, postgres.Config{DSN: cfg.Postgres.DSN, Password: cfg.Postgres.Password, MaxConns: cfg.Postgres.MaxConns,
-		TxTimeout: cfg.Postgres.TxTimeout.Duration, LockTimeout: cfg.Postgres.LockTimeout.Duration})
+		TxTimeout: cfg.Postgres.TxTimeout.Duration, LockTimeout: cfg.Postgres.LockTimeout.Duration, Tracer: m.pgxTracer()})
 	if err != nil {
 		return err
 	}
@@ -61,14 +67,16 @@ func RunAggregator(ctx context.Context, cfg config.Aggregator, log *slog.Logger)
 		return err
 	}
 	defer tr.Close()
+	m.wrapProducer(tr)
 	if err := tr.EnsureTopics(ctx, topics.Local(cfg.Broker.Partitions)); err != nil {
 		return err
 	}
-	health := lifecycle.NewHealth()
 	health.AddCheck("broker", tr.Ping)
 	health.AddCheck("postgres", store.Ping)
-	m := serviceMetrics("aggregator", health, tr)
 	rcfg.Observer = m.ConsumerObserver(cfg.Consumer.Group)
+	if t := m.Tracer(); t != nil {
+		rcfg.Around = telemetry.ConsumerAround(t, "aggregator")
+	}
 	host, _ := os.Hostname()
 	agg, err := aggregator.New(aggregator.Config{StateStage: cfg.StateStage, Topic: topics.Normalized, Window: cfg.Window(),
 		MaxOpenWindows: cfg.MaxOpenWindows, MaxFutureSkew: cfg.MaxFutureSkew.Duration, MaxPendingOutbox: cfg.MaxPendingOutbox,
@@ -87,10 +95,13 @@ func RunAggregator(ctx context.Context, cfg config.Aggregator, log *slog.Logger)
 
 	var relay *outbox.Relay
 	if cfg.Relay.Enabled {
-		relay, err = outbox.New(outbox.Config{Owner: fmt.Sprintf("%s/%d/relay", host, os.Getpid()), Topic: topics.Aggregate, Batch: cfg.Relay.Batch,
+		ocfg := outbox.Config{Owner: fmt.Sprintf("%s/%d/relay", host, os.Getpid()), Topic: topics.Aggregate, Batch: cfg.Relay.Batch,
 			Lease: cfg.Relay.Lease.Duration, Interval: cfg.Relay.Interval.Duration, PruneAfter: cfg.Relay.PruneAfter.Duration,
-			PruneEvery: cfg.Relay.PruneEvery.Duration, PruneBatch: 10_000, Retry: retry.Policy{Initial: 100 * time.Millisecond, Max: 5 * time.Second}},
-			store, tr.Producer)
+			PruneEvery: cfg.Relay.PruneEvery.Duration, PruneBatch: 10_000, Retry: retry.Policy{Initial: 100 * time.Millisecond, Max: 5 * time.Second}}
+		if t := m.Tracer(); t != nil {
+			ocfg.Around = telemetry.RelayAround(t)
+		}
+		relay, err = outbox.New(ocfg, store, tr.Producer)
 		if err != nil {
 			return err
 		}
@@ -191,7 +202,7 @@ func outboxStatus(ctx context.Context, store *postgres.Store, relay *outbox.Rela
 }
 
 // registerAggregator exposes the aggregator's and the relay's counters.
-func registerAggregator(m *telemetry.Metrics, as *aggregator.Stats, relay *outbox.Relay) {
+func registerAggregator(m *svcTelemetry, as *aggregator.Stats, relay *outbox.Relay) {
 	m.Counters("aggregator_records_received_total", "Normalized records received.", "", map[string]*atomic.Int64{"": &as.Received})
 	m.Counters("aggregator_events_total", "Normalized events by outcome: applied, duplicate (already applied), conflict (same identity, other content), invalid, future_event_time, late (every window final), state_rejected.",
 		"outcome", map[string]*atomic.Int64{"applied": &as.Applied, "duplicate": &as.Duplicates, "conflict": &as.Conflicts, "invalid": &as.Invalid,

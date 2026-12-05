@@ -49,6 +49,8 @@ type Config struct {
 	// bounds every statement on the server. The query service uses both.
 	ReadOnly         bool
 	StatementTimeout time.Duration
+	// Tracer, if set, traces statements (telemetry.PgxTracer).
+	Tracer pgx.QueryTracer
 }
 
 // DSNHasPassword reports whether dsn embeds a password.
@@ -109,6 +111,9 @@ func Open(ctx context.Context, cfg Config) (*Store, error) {
 	}
 	if cfg.StatementTimeout > 0 {
 		pc.ConnConfig.RuntimeParams["statement_timeout"] = strconv.FormatInt(cfg.StatementTimeout.Milliseconds(), 10)
+	}
+	if cfg.Tracer != nil {
+		pc.ConnConfig.Tracer = cfg.Tracer
 	}
 	pool, err := pgxpool.NewWithConfig(ctx, pc)
 	if err != nil {

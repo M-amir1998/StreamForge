@@ -111,6 +111,10 @@ type Config struct {
 	Logger *slog.Logger
 	// Observer, if set, receives handler and commit timings (telemetry).
 	Observer Observer
+	// Around, if set, is called before each handler attempt. The handler
+	// and the attempt's failure log get the context it returns (a tracing
+	// span), and end is called with the attempt's result.
+	Around func(ctx context.Context, tp broker.TopicPartition, recs []*broker.Record) (_ context.Context, end func(handled int, err error))
 }
 
 // Observer receives the timing of every handler attempt and commit. Calls
@@ -562,9 +566,14 @@ func (rt *Runtime) lane(p *part, i int) {
 		var first time.Time
 		for attempt := 1; len(batch) > 0; attempt++ {
 			actx := context.WithValue(p.ctx, attemptKey{}, attemptInfo{n: attempt, firstFailure: first})
+			hctx, end := actx, func(int, error) {}
+			if rt.cfg.Around != nil {
+				hctx, end = rt.cfg.Around(actx, p.tp, batch)
+			}
 			hstart := time.Now()
-			handled, err := rt.h.Handle(actx, p.tp, batch)
+			handled, err := rt.h.Handle(hctx, p.tp, batch)
 			handled = max(0, min(handled, len(batch)))
+			end(handled, err)
 			if rt.cfg.Observer != nil {
 				rt.cfg.Observer.Handled(len(batch), handled, time.Since(hstart), err)
 			}
@@ -614,7 +623,7 @@ func (rt *Runtime) lane(p *part, i int) {
 				return
 			}
 			d := rt.cfg.Retry.Backoff(attempt, rand.Float64) //nolint:gosec // jitter only
-			rt.log.Warn("handler failed; retrying", "partition", p.tp.String(), "offset", batch[0].Offset, "attempt", attempt, "backoff", d, "err", err)
+			rt.log.WarnContext(hctx, "handler failed; retrying", "partition", p.tp.String(), "offset", batch[0].Offset, "attempt", attempt, "backoff", d, "err", err)
 			t := time.NewTimer(d)
 			select {
 			case <-t.C:

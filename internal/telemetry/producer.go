@@ -12,7 +12,8 @@ import (
 // Producer instruments a broker.Producer: records published by topic and
 // outcome (ok, error, ambiguous), and the duration of each Produce call
 // (one call waits for every record's acknowledgement). Topics are the
-// pipeline's own (a closed set), never request data.
+// pipeline's own (a closed set), never request data. It also propagates the
+// caller's span context in the traceparent header.
 type Producer struct {
 	inner    broker.Producer
 	records  *prometheus.CounterVec
@@ -33,8 +34,14 @@ func (m *Metrics) NewProducerMetrics() func(broker.Producer) broker.Producer {
 	}
 }
 
-// Produce implements broker.Producer.
+// Produce implements broker.Producer. Each record's traceparent header is
+// set to the span context in ctx, if there is one (tracing enabled).
 func (p *Producer) Produce(ctx context.Context, recs ...*broker.Record) []broker.ProduceResult {
+	for _, r := range recs {
+		if r != nil {
+			InjectRecord(ctx, r)
+		}
+	}
 	start := time.Now()
 	res := p.inner.Produce(ctx, recs...)
 	outcome := "ok"

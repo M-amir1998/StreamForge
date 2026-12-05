@@ -105,9 +105,7 @@ func truncate(s string, n int) string {
 	return s
 }
 
-// NewLogger returns a JSON slog logger at the given level with service metadata.
-func NewLogger(service, version, level string) *slog.Logger {
-	var lv slog.Level
-	_ = lv.UnmarshalText([]byte(level))
-	return slog.New(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{Level: lv})).With("service", service, "version", version)
+// NewLogger returns NewLoggerTo on standard error.
+func NewLogger(service, version, level string, repeatLimit int) *slog.Logger {
+	return NewLoggerTo(os.Stderr, service, version, level, repeatLimit)
 }

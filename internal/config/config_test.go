@@ -50,6 +50,12 @@ func TestValidation(t *testing.T) {
 		func(c *Ingest) { c.Broker.Kind = "kafka"; c.Broker.Brokers = []string{"nohost"} },
 		func(c *Ingest) { c.TenantRate = 5; c.TenantBurst = 0 },
 		func(c *Ingest) { c.LogLevel = "loud" },
+		func(c *Ingest) { c.LogRepeatLimit = -1 },
+		func(c *Ingest) { c.TraceExporter = "otlp" },
+		func(c *Ingest) { c.TraceExporter = "file" }, // no trace_file
+		func(c *Ingest) { c.TraceExporter, c.TraceFile, c.TraceMaxBytes = "file", "t.jsonl", 2<<30 },
+		func(c *Ingest) { c.TraceExporter, c.TraceFile, c.TraceSampleRatio = "file", "t.jsonl", 0 },
+		func(c *Ingest) { c.ProbeInterval = Duration{time.Millisecond} },
 	}
 	for i, m := range bad {
 		c := base()
@@ -57,6 +63,11 @@ func TestValidation(t *testing.T) {
 		if err := c.Validate(); err == nil {
 			t.Errorf("mutation %d accepted", i)
 		}
+	}
+	c = base()
+	c.TraceExporter, c.TraceFile = "file", "t.jsonl"
+	if err := c.Validate(); err != nil || c.LogRepeatLimit != 20 || c.TraceMaxBytes != 64<<20 || c.TraceSampleRatio != 1 {
+		t.Fatalf("file tracing with defaults rejected: %v %+v", err, c.Common)
 	}
 	c = base()
 	c.HTTPAddr, c.AllowPublicBind = "0.0.0.0:8080", true

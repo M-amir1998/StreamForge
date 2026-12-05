@@ -20,6 +20,7 @@ import (
 	"github.com/M-amir1998/StreamForge/internal/pipeline"
 	"github.com/M-amir1998/StreamForge/internal/processor"
 	"github.com/M-amir1998/StreamForge/internal/schema"
+	"github.com/M-amir1998/StreamForge/internal/telemetry"
 	"github.com/M-amir1998/StreamForge/internal/topics"
 )
 
@@ -42,6 +43,12 @@ func RunProcessor(ctx context.Context, cfg config.Processor, log *slog.Logger) e
 	if err := cfg.Validate(); err != nil {
 		return err
 	}
+	health := lifecycle.NewHealth()
+	m, err := newTelemetry("processor", cfg.Common, health)
+	if err != nil {
+		return err
+	}
+	defer m.shutdown(log)
 	rcfg := RuntimeConfig(cfg.Consumer, log)
 	if cfg.Broker.Kind == "kafka" {
 		if err := rcfg.Validate(cfg.Broker.RebalanceTimeout.Duration); err != nil {
@@ -57,13 +64,15 @@ func RunProcessor(ctx context.Context, cfg config.Processor, log *slog.Logger) e
 		return err
 	}
 	defer tr.Close()
+	m.wrapProducer(tr)
 	if err := tr.EnsureTopics(ctx, topics.Local(cfg.Broker.Partitions)); err != nil {
 		return err
 	}
-	health := lifecycle.NewHealth()
 	health.AddCheck("broker", tr.Ping)
-	m := serviceMetrics("processor", health, tr)
 	rcfg.Observer = m.ConsumerObserver(cfg.Consumer.Group)
+	if t := m.Tracer(); t != nil {
+		rcfg.Around = telemetry.ConsumerAround(t, "processor")
+	}
 	proc := processor.New(pipe, tr.Producer, nil)
 	rt := consumer.New(rcfg, proc, func(l broker.GroupListener) (broker.GroupConsumer, error) {
 		return tr.NewConsumer(cfg.Consumer.Group, []string{topics.Raw}, l)

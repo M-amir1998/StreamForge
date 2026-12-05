@@ -8,7 +8,11 @@ import (
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 )
 
@@ -17,6 +21,7 @@ import (
 // ServeMux pattern, "unmatched" otherwise: never the raw path), and code
 // (the status code, a closed set in practice).
 type HTTP struct {
+	tracer   trace.Tracer // nil: no spans
 	requests *prometheus.CounterVec
 	duration *prometheus.HistogramVec
 	reqSize  *prometheus.HistogramVec
@@ -37,6 +42,14 @@ func (m *Metrics) NewHTTP() *HTTP {
 	return h
 }
 
+// WithTracer makes Wrap start a server span per request. A client's
+// traceparent header becomes a link, never the parent: the request starts a
+// new trace whose sampling the client does not control.
+func (h *HTTP) WithTracer(t trace.Tracer) *HTTP {
+	h.tracer = t
+	return h
+}
+
 // Wrap instruments next. The route label is read after next ran: a
 // ServeMux records the matched pattern on the request.
 func (h *HTTP) Wrap(server string, next http.Handler) http.Handler {
@@ -48,6 +61,17 @@ func (h *HTTP) Wrap(server string, next http.Handler) http.Handler {
 		start := time.Now()
 		inflight.Inc()
 		defer inflight.Dec()
+		var span trace.Span
+		if h.tracer != nil {
+			opts := []trace.SpanStartOption{trace.WithNewRoot(), trace.WithSpanKind(trace.SpanKindServer),
+				trace.WithAttributes(attribute.String("http.request.method", r.Method))}
+			if l, ok := ClientLink(r.Header.Get(TraceHeader)); ok {
+				opts = append(opts, trace.WithLinks(l))
+			}
+			var ctx context.Context
+			ctx, span = h.tracer.Start(r.Context(), server+" request", opts...)
+			r = r.WithContext(ctx) // the mux records its pattern on this request
+		}
 		body := &countingBody{ReadCloser: r.Body}
 		if r.Body != nil {
 			r.Body = body
@@ -57,6 +81,14 @@ func (h *HTTP) Wrap(server string, next http.Handler) http.Handler {
 		route := r.Pattern
 		if route == "" {
 			route = "unmatched"
+		}
+		if span != nil {
+			span.SetName(route)
+			span.SetAttributes(attribute.String("http.route", route), attribute.Int("http.response.status_code", rw.code))
+			if rw.code >= 500 {
+				span.SetStatus(codes.Error, http.StatusText(rw.code))
+			}
+			span.End()
 		}
 		h.requests.WithLabelValues(server, route, strconv.Itoa(rw.code)).Inc()
 		h.duration.WithLabelValues(server, route).Observe(time.Since(start).Seconds())
@@ -101,13 +133,34 @@ func (w *statusWriter) Write(p []byte) (int, error) {
 func (w *statusWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
 // GRPC returns a unary server interceptor recording requests by full method
-// (a closed set: the registered service's methods) and status code.
-func (m *Metrics) GRPC() grpc.UnaryServerInterceptor {
+// (a closed set: the registered service's methods) and status code, with a
+// server span per request when tracer is not nil (a client traceparent in
+// the metadata becomes a link).
+func (m *Metrics) GRPC(tracer trace.Tracer) grpc.UnaryServerInterceptor {
 	requests := m.Counter("grpc_requests_total", "gRPC requests by method and status code.", "method", "code")
 	duration := m.Histogram("grpc_request_duration_seconds", "gRPC request duration.", DurationBuckets, "method")
 	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, next grpc.UnaryHandler) (any, error) {
 		start := time.Now()
+		var span trace.Span
+		if tracer != nil {
+			opts := []trace.SpanStartOption{trace.WithNewRoot(), trace.WithSpanKind(trace.SpanKindServer),
+				trace.WithAttributes(attribute.String("rpc.system", "grpc"), attribute.String("rpc.method", info.FullMethod))}
+			if md, ok := metadata.FromIncomingContext(ctx); ok {
+				if v := md.Get(TraceHeader); len(v) == 1 {
+					if l, ok := ClientLink(v[0]); ok {
+						opts = append(opts, trace.WithLinks(l))
+					}
+				}
+			}
+			ctx, span = tracer.Start(ctx, info.FullMethod, opts...)
+		}
 		resp, err := next(ctx, req)
+		if span != nil {
+			if err != nil {
+				span.SetStatus(codes.Error, status.Code(err).String())
+			}
+			span.End()
+		}
 		requests.WithLabelValues(info.FullMethod, status.Code(err).String()).Inc()
 		duration.WithLabelValues(info.FullMethod).Observe(time.Since(start).Seconds())
 		return resp, err

@@ -49,6 +49,10 @@ type Config struct {
 	PruneBatch             int
 	// Retry backs off after failed cycles (store or broker unavailable).
 	Retry retry.Policy
+	// Around, if set, wraps the publication of each non-empty claim: it
+	// returns the context to publish with (a tracing span) and end is called
+	// with the number of rows published and the error.
+	Around func(ctx context.Context, rows int) (_ context.Context, end func(published int, err error))
 }
 
 // Validate checks the configuration.
@@ -104,6 +108,17 @@ func (r *Relay) Once(ctx context.Context) (int, error) {
 		return 0, nil
 	}
 	r.Stats.Claimed.Add(int64(len(rows)))
+	if r.cfg.Around != nil {
+		actx, end := r.cfg.Around(ctx, len(rows))
+		n, err := r.publish(actx, rows)
+		end(n, err)
+		return n, err
+	}
+	return r.publish(ctx, rows)
+}
+
+// publish produces claimed rows and marks the acknowledged ones.
+func (r *Relay) publish(ctx context.Context, rows []state.OutboxRow) (int, error) {
 	recs := make([]*broker.Record, 0, len(rows))
 	sent := make([]state.OutboxRow, 0, len(rows))
 	for _, row := range rows {

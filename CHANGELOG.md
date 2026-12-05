@@ -93,6 +93,13 @@ All notable changes are recorded here. The project has not made a release yet.
   and latency; consumer queue depth, oldest queued age, handle and commit latency, batch sizes; background
   probes (`probe_interval`) for consumer lag (unknown kept distinct from zero), outbox backlog and event-time
   state, so a scrape never touches Kafka or PostgreSQL. Metric catalog in `docs/architecture/observability.md`.
+- OpenTelemetry tracing, off by default (`trace_exporter: none|file`): a bounded local span file
+  (`trace_max_bytes`, dropped spans counted); W3C `traceparent` written into every produced record; each
+  stage batch attempt is a new trace linked to at most 32 producing spans; the outbox relay starts a trace
+  per publication; API spans link (never adopt) the client's trace; PostgreSQL statement spans only inside a
+  recorded span, without arguments; consumer spans follow a sampled upstream span.
+- JSON logs carry `trace_id`/`span_id` for records logged in a span (API request errors, handler retries);
+  warnings and errors are limited per message per minute (`log_repeat_limit`, with a `suppressed` count).
 
 ### Changed
 - Undecodable records in the aggregator (`invalid_normalized`) and the sink (`invalid_aggregate`) go to the

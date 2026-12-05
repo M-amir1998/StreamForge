@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -21,6 +22,7 @@ import (
 	"github.com/M-amir1998/StreamForge/internal/analytics"
 	"github.com/M-amir1998/StreamForge/internal/analytics/pgproj"
 	"github.com/M-amir1998/StreamForge/internal/config"
+	"github.com/M-amir1998/StreamForge/internal/lifecycle"
 	"github.com/M-amir1998/StreamForge/internal/state"
 	"github.com/M-amir1998/StreamForge/internal/state/postgres/pgtest"
 	"github.com/M-amir1998/StreamForge/internal/state/statetest"
@@ -40,8 +42,9 @@ func TestIngestProcessorAggregatorKafkaPostgres(t *testing.T) {
 	run := time.Now().UnixNano()
 	tenant := fmt.Sprintf("tenant-agg-%d", run%1_000_000_000)
 	dir := t.TempDir()
-	sum := sha256.Sum256([]byte("tok"))
-	qsum := sha256.Sum256([]byte("qtok"))
+	itok, qtok := randomToken(t), randomToken(t)
+	sum := sha256.Sum256([]byte(itok))
+	qsum := sha256.Sum256([]byte(qtok))
 	tf := filepath.Join(dir, "tokens.json")
 	if err := os.WriteFile(tf, []byte(`[{"token_sha256":"`+hex.EncodeToString(sum[:])+`","subject":"t","tenant_id":"`+tenant+`","scopes":["ingest"]},`+
 		`{"token_sha256":"`+hex.EncodeToString(qsum[:])+`","subject":"q","tenant_id":"`+tenant+`","scopes":["query"]}]`), 0o600); err != nil {
@@ -72,27 +75,33 @@ func TestIngestProcessorAggregatorKafkaPostgres(t *testing.T) {
 	for _, c := range []*config.Common{&pcfg.Common, &acfg.Common, &scfg.Common} {
 		c.ProbeInterval = config.Duration{Duration: 200 * time.Millisecond}
 	}
+	traceDir := t.TempDir()
+	traceToFiles(traceDir, map[string]*config.Common{"ingest": &icfg.Common, "processor": &pcfg.Common, "aggregator": &acfg.Common,
+		"sink": &scfg.Common, "query": &qcfg.Common})
+	var logs logSink
+	logger := func(svc string) *slog.Logger { return lifecycle.NewLoggerTo(&logs, svc, "it", "debug", 20) }
 
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 5)
-	go func() { done <- RunIngest(ctx, icfg, slog.New(slog.DiscardHandler)) }()
+	go func() { done <- RunIngest(ctx, icfg, logger("ingest")) }()
 	waitReady(t, "http://"+icfg.AdminAddr+"/readyz")
-	go func() { done <- RunProcessor(ctx, pcfg, slog.New(slog.DiscardHandler)) }()
+	go func() { done <- RunProcessor(ctx, pcfg, logger("processor")) }()
 	waitReady(t, "http://"+pcfg.AdminAddr+"/readyz")
-	go func() { done <- RunAggregator(ctx, acfg, slog.New(slog.DiscardHandler)) }()
+	go func() { done <- RunAggregator(ctx, acfg, logger("aggregator")) }()
 	waitReady(t, "http://"+acfg.AdminAddr+"/readyz")
-	go func() { done <- RunSink(ctx, scfg, slog.New(slog.DiscardHandler)) }()
+	go func() { done <- RunSink(ctx, scfg, logger("sink")) }()
 	waitReady(t, "http://"+scfg.AdminAddr+"/readyz")
-	go func() { done <- RunQuery(ctx, qcfg, slog.New(slog.DiscardHandler)) }()
+	go func() { done <- RunQuery(ctx, qcfg, logger("query")) }()
 	waitReady(t, "http://"+qcfg.AdminAddr+"/readyz")
-	defer func() {
+	stop := sync.OnceFunc(func() {
 		cancel()
 		for range 5 {
 			if err := <-done; err != nil {
 				t.Error(err)
 			}
 		}
-	}()
+	})
+	defer stop()
 
 	// Event times inside one known minute, in the recent past (accepted by the time policy).
 	minute := time.Now().UTC().Truncate(time.Minute).Add(-2 * time.Minute)
@@ -118,7 +127,7 @@ func TestIngestProcessorAggregatorKafkaPostgres(t *testing.T) {
 	var attempts []accounting.Attempt
 	for range 2 { // the second submission is a client retry of the same batch
 		req, _ := http.NewRequest(http.MethodPost, "http://"+icfg.HTTPAddr+"/v1/events/batch", strings.NewReader(body))
-		req.Header.Set("Authorization", "Bearer tok")
+		req.Header.Set("Authorization", "Bearer "+itok)
 		req.Header.Set("Content-Type", "application/json")
 		resp, err := http.DefaultClient.Do(req)
 		if err != nil {
@@ -217,14 +226,14 @@ func TestIngestProcessorAggregatorKafkaPostgres(t *testing.T) {
 			}
 			Meta struct{ Backend string }
 		}
-		queryGet(t, qcfg.HTTPAddr, "/v1/analytics/timeseries?metric=cpu_pct&resolution=1m&backend="+be+
+		queryGet(t, qtok, qcfg.HTTPAddr, "/v1/analytics/timeseries?metric=cpu_pct&resolution=1m&backend="+be+
 			"&from="+minute.Format(time.RFC3339)+"&to="+minute.Add(2*time.Minute).Format(time.RFC3339), &ts)
 		if len(ts.Data) != 2 || ts.Data[0].Count != 30 || ts.Data[0].Sum == nil || *ts.Data[0].Sum != "435.000000" ||
 			ts.Data[1].Status != "no_data" || ts.Meta.Backend != be {
 			t.Fatalf("%s timeseries: %+v", be, ts)
 		}
 		var ws struct{ Data []json.RawMessage }
-		queryGet(t, qcfg.HTTPAddr, "/v1/analytics/windows?limit=1000&backend="+be, &ws)
+		queryGet(t, qtok, qcfg.HTTPAddr, "/v1/analytics/windows?limit=1000&backend="+be, &ws)
 		if len(ws.Data) != rep.StateWindows {
 			t.Fatalf("%s windows: %d, state has %d", be, len(ws.Data), rep.StateWindows)
 		}
@@ -258,15 +267,18 @@ func TestIngestProcessorAggregatorKafkaPostgres(t *testing.T) {
 		t.Fatalf("accounting %+v %v", acc, err)
 	}
 	t.Logf("accounting: %s", acc.Statement)
-	checkServiceMetrics(t, tenant, attempts, icfg.AdminAddr, pcfg, acfg, scfg, qcfg.AdminAddr)
+	checkServiceMetrics(t, tenant, []string{itok, qtok}, attempts, icfg.AdminAddr, pcfg, acfg, scfg, qcfg.AdminAddr)
+	stop() // flushes every service's spans
+	checkLogs(t, logs.String(), []string{"ingest", "processor", "aggregator", "sink", "query"}, itok, qtok, db.Password)
+	checkTraces(t, traceDir, itok, qtok, db.Password, tenant)
 	t.Logf("serve aggregator: 60 submissions (30 unique), applied %d, duplicates %d, windows equal the oracle; relay published all %d window revisions; serve sink projected them: %d windows reconcile with the state; serve query returned them from both backends",
 		st.Stats["applied"], st.Stats["duplicates"], st.Outbox.Published, rep.Matching)
 }
 
-func queryGet(t *testing.T, addr, path string, out any) {
+func queryGet(t *testing.T, token, addr, path string, out any) {
 	t.Helper()
 	req, _ := http.NewRequest(http.MethodGet, "http://"+addr+path, nil)
-	req.Header.Set("Authorization", "Bearer qtok")
+	req.Header.Set("Authorization", "Bearer "+token)
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatal(err)
@@ -285,7 +297,7 @@ func queryGet(t *testing.T, addr, path string, out any) {
 // drained: counters equal the services' own /status numbers (one source),
 // background probes report drained lag and outbox, the query and ingest
 // APIs are counted by route pattern, and no label leaks a tenant or token.
-func checkServiceMetrics(t *testing.T, tenant string, attempts []accounting.Attempt, ingestAdmin string, pcfg config.Processor,
+func checkServiceMetrics(t *testing.T, tenant string, secrets []string, attempts []accounting.Attempt, ingestAdmin string, pcfg config.Processor,
 	acfg config.Aggregator, scfg config.Sink, queryAdmin string) {
 	t.Helper()
 	status := func(addr string) map[string]int64 {
@@ -302,7 +314,7 @@ func checkServiceMetrics(t *testing.T, tenant string, attempts []accounting.Atte
 		}
 		return st.Stats
 	}
-	forbidden := []string{tenant, "tok"}
+	forbidden := append([]string{tenant}, secrets...)
 	accepted := 0
 	for _, a := range attempts {
 		if a.Outcome == accounting.Accepted {

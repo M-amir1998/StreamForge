@@ -21,6 +21,7 @@ import (
 	"github.com/M-amir1998/StreamForge/internal/lifecycle"
 	"github.com/M-amir1998/StreamForge/internal/sink"
 	"github.com/M-amir1998/StreamForge/internal/state/postgres"
+	"github.com/M-amir1998/StreamForge/internal/telemetry"
 	"github.com/M-amir1998/StreamForge/internal/topics"
 )
 
@@ -35,6 +36,12 @@ func RunSink(ctx context.Context, cfg config.Sink, log *slog.Logger) error {
 	if err := cfg.Validate(); err != nil {
 		return err
 	}
+	health := lifecycle.NewHealth()
+	m, err := newTelemetry("sink", cfg.Common, health)
+	if err != nil {
+		return err
+	}
+	defer m.shutdown(log)
 	rcfg := RuntimeConfig(cfg.Consumer, log)
 	if cfg.Broker.Kind == "kafka" {
 		if err := rcfg.Validate(cfg.Broker.RebalanceTimeout.Duration); err != nil {
@@ -42,7 +49,7 @@ func RunSink(ctx context.Context, cfg config.Sink, log *slog.Logger) error {
 		}
 	}
 	db, err := postgres.Open(ctx, postgres.Config{DSN: cfg.Postgres.DSN, Password: cfg.Postgres.Password, MaxConns: cfg.Postgres.MaxConns,
-		TxTimeout: cfg.Postgres.TxTimeout.Duration, LockTimeout: cfg.Postgres.LockTimeout.Duration})
+		TxTimeout: cfg.Postgres.TxTimeout.Duration, LockTimeout: cfg.Postgres.LockTimeout.Duration, Tracer: m.pgxTracer()})
 	if err != nil {
 		return err
 	}
@@ -60,16 +67,18 @@ func RunSink(ctx context.Context, cfg config.Sink, log *slog.Logger) error {
 		return err
 	}
 	defer tr.Close()
+	m.wrapProducer(tr)
 	if err := tr.EnsureTopics(ctx, topics.Local(cfg.Broker.Partitions)); err != nil {
 		return err
 	}
-	health := lifecycle.NewHealth()
 	health.AddCheck("broker", tr.Ping)
 	health.AddCheck("postgres", db.Ping)
-	m := serviceMetrics("sink", health, tr)
 	// The sink's insert transaction is its handler: consumer_handle_duration_seconds
 	// is the flush latency and consumer_batch_records the batch size.
 	rcfg.Observer = m.ConsumerObserver(cfg.Consumer.Group)
+	if t := m.Tracer(); t != nil {
+		rcfg.Around = telemetry.ConsumerAround(t, "sink")
+	}
 	sk := sink.New(proj, tr.Producer, nil)
 	rt := consumer.New(rcfg, sk, func(l broker.GroupListener) (broker.GroupConsumer, error) {
 		return tr.NewConsumer(cfg.Consumer.Group, []string{topics.Aggregate}, l)

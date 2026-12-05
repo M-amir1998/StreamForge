@@ -1,7 +1,9 @@
 # Observability
 
 Every service exposes Prometheus metrics on its admin listener (`GET /metrics`, next to `/healthz`,
-`/readyz` and `/status`). Code: [internal/telemetry](../../internal/telemetry).
+`/readyz` and `/status`), can record OpenTelemetry traces to a bounded local file, and writes JSON logs
+correlated with those traces. Code: [internal/telemetry](../../internal/telemetry),
+[internal/lifecycle/logging.go](../../internal/lifecycle/logging.go).
 
 ## Metrics
 
@@ -46,6 +48,7 @@ Every service also exports the Go runtime and process collectors (`go_*`, `proce
 | `streamforge_probe_up` | gauge | probe | 1 if the probe's last observation succeeded |
 | `streamforge_probe_age_seconds` | gauge | probe | age of the values the probe serves (absent before the first success) |
 | `streamforge_probe_failures_total` | counter | probe | failed observations |
+| `streamforge_trace_spans_dropped_total` | counter | — | spans the trace file exporter did not write because the file reached `trace_max_bytes` |
 
 **HTTP and gRPC APIs** (ingest and query)
 
@@ -150,6 +153,74 @@ The spec's list of suggested metrics includes some that are not exported:
   (`aggregator_errors_total{kind="store"}`, `sink_errors_total{kind="store"}`).
 - **Per-partition metrics.** None are exported. `/status` lists each partition session.
 
+## Traces
+
+Tracing is off by default (`trace_exporter: none`, a no-op provider: no span is created or allocated).
+`trace_exporter: file` writes spans as JSON lines (the OpenTelemetry stdout exporter format) to
+`trace_file`, batched (queue 2048, batches of 256, flushed every second and at shutdown). The file is
+bounded by `trace_max_bytes` (default 64 MiB, at most 1 GiB): once a span would exceed it, that span and
+every later one is dropped whole and counted in `streamforge_trace_spans_dropped_total`. There is no
+network exporter: nothing leaves the host.
+
+| Setting | Env | Default | Range |
+|---------|-----|---------|-------|
+| `trace_exporter` | `SF_TRACE_EXPORTER` | `none` | `none`, `file` |
+| `trace_file` | `SF_TRACE_FILE` | — | required with `file` |
+| `trace_max_bytes` | `SF_TRACE_MAX_BYTES` | 64 MiB | 1 B to 1 GiB |
+| `trace_sample_ratio` | `SF_TRACE_SAMPLE_RATIO` | 1 | (0, 1] |
+
+**Span model.** A stage handles batches of records from many requests, so a stage span is never a child
+of an upstream span. Each one starts a new trace and **links** to the spans that produced its records:
+
+| Span | Kind | Where | Links to |
+|------|------|-------|----------|
+| `POST /v1/events/batch` (route pattern) | server | ingest HTTP API | the client's `traceparent`, if valid |
+| `/streamforge.v1.IngestService/...` | server | ingest gRPC API | the client's `traceparent` metadata, if valid |
+| `processor process` | consumer | one handler attempt on a batch from `sf.raw.v1` | the ingest request spans |
+| `aggregator process` | consumer | one handler attempt on a batch from `sf.normalized.v1` | the processor batch spans |
+| `outbox publish` | producer | one relay publication of claimed outbox rows | — (a window revision aggregates many events) |
+| `sink process` | consumer | one handler attempt on a batch from `sf.aggregates.v1` | the outbox publications |
+| `GET /v1/analytics/...` (route pattern) | server | query API | the client's `traceparent`, if valid |
+| `db <VERB>` | client | one PostgreSQL statement | child of the span it runs in |
+
+- **Propagation.** The instrumented producer writes the current span context into each record's
+  `traceparent` header (W3C trace context), replacing a header the record already carries. The event
+  envelope keeps the client's own `traceparent` field for the record's lineage; it is not part of the
+  semantic hash. A DLQ record stores the original value, not the headers; replay builds new headers
+  for the records it publishes.
+- **Links are bounded.** A stage span links to at most 32 distinct producing spans (in record order);
+  the number of distinct spans it could not link is `streamforge.links_dropped`.
+- **Retries are separate spans.** Each handler attempt is its own span, ending with the attempt's
+  error status; the retry log line carries that span's IDs.
+- **Server spans never adopt the client's trace.** A client's `traceparent` becomes a link, not the
+  parent, so a client cannot choose the trace ID or force sampling.
+- **Sampling.** `ParentBased(TraceIDRatioBased(trace_sample_ratio))` for new traces, except that a
+  consumer span is sampled when any producing span it links to was sampled, so a sampled request is
+  followed through every stage. Server spans ignore the client's sampled flag.
+- **Statements.** `db` spans exist only inside a recorded span (probes, migrations and background
+  queries create none). They record the statement's first keyword and rows affected, never the SQL
+  arguments.
+- **Bounded attributes.** At most 32 attributes, 8 events and 32 links per span; attribute values at
+  most 512 bytes; error descriptions at most 300 characters. Attributes never include tenant IDs, event
+  IDs, tokens or statement arguments.
+
+## Logs
+
+Every service writes JSON records to standard error with `service` and `version` on each record
+(`log_level`, default `info`). A record logged with a context carrying a span gets `trace_id` and
+`span_id`: request errors in the ingest and query APIs and handler retries in the consumer runtime are
+logged that way, so a log line leads to its trace.
+
+Warnings and errors are limited per message: at most `log_repeat_limit` (`SF_LOG_REPEAT_LIMIT`,
+default 20, 0 for unlimited) records with the same level and message per minute. The first record
+of that message in a later minute carries `suppressed`, the number dropped. At most 1024 distinct
+messages are tracked per minute; further ones share one budget. Info and debug records are never
+limited.
+
+Secrets are read from `*_FILE` paths, and the services do not log configuration values, request headers
+or statement arguments. The services test below checks that neither bearer token nor the database
+password appears in any log record or span.
+
 ## Evidence
 
 - `internal/telemetry` unit tests:
@@ -174,3 +245,33 @@ The spec's list of suggested metrics includes some that are not exported:
   - no label name is outside the allowlist, and no label value contains the tenant or the token;
   - every `streamforge_*` family exposed is described in this document.
   - Mutation check: wiring `aggregator_events_total{outcome="applied"}` to the received counter fails it.
+- `internal/telemetry` tracing tests:
+  - record headers carry the producing span and the caller's header slice is not modified;
+  - malformed, oversized and all-zero `traceparent` values are ignored;
+  - a consumer span is a new root with at most 32 deduplicated links and the error status of its attempt;
+  - linked-sampled consumer spans are recorded at ratio 0, while a client's sampled flag records nothing;
+  - HTTP spans link the client trace without adopting it, and the route label survives;
+  - `db` spans are created only inside a span and never record arguments;
+  - the trace file stays under its bound, and written plus dropped spans equal created spans.
+  - Mutation checks: removing the consumer-kind check from the sampler, never sampling by link, and
+    removing the file bound each fail the tests.
+- `TestHandlerFailureLogCarriesTheAttemptSpan` runs the real consumer runtime on the in-memory broker
+  with a handler that fails once. The retry log record carries the trace and span IDs of the failed
+  attempt's span, and both attempt spans link to the producing span. Mutation check: logging the retry
+  with the runtime's outer context fails it.
+- `internal/lifecycle` tests: `trace_id`/`span_id` only with a span; the repeat limiter passes 3 of 10
+  repeats per message and reports `suppressed` 7 once in the next window; info is never limited; the
+  tracked keys stay bounded.
+- `TestIngestProcessorAggregatorKafkaPostgres` also runs the five services with JSON loggers into one
+  buffer and the trace file exporter, using random 48-character bearer tokens:
+  - every log record is JSON from a known service;
+  - no log line and no span contains either token or the database password, and no span contains the
+    tenant;
+  - the two ingest request spans are both linked from processor spans;
+  - every aggregator link resolves to a processor batch span;
+  - every sink link resolves to an outbox publication;
+  - every stage span is a new root;
+  - `db` spans run inside aggregator batches, sink batches and query requests.
+  - Mutation check: not writing `traceparent` into produced records fails it (processor spans link to no
+    span of the run).
+  - Recorded summary: [docs/evidence/trace-summary.txt](../evidence/trace-summary.txt).

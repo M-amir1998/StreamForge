@@ -53,7 +53,7 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) erro
 			_, err = fmt.Fprintln(stdout, string(b))
 			return err
 		}
-		log := lifecycle.NewLogger("ingest", buildinfo.Get().Version, cfg.LogLevel)
+		log := lifecycle.NewLogger("ingest", buildinfo.Get().Version, cfg.LogLevel, cfg.LogRepeatLimit)
 		return app.RunIngest(ctx, cfg, log)
 	case "processor":
 		cfg := config.DefaultProcessor()
@@ -68,7 +68,7 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) erro
 			_, err = fmt.Fprintln(stdout, string(b))
 			return err
 		}
-		log := lifecycle.NewLogger("processor", buildinfo.Get().Version, cfg.LogLevel)
+		log := lifecycle.NewLogger("processor", buildinfo.Get().Version, cfg.LogLevel, cfg.LogRepeatLimit)
 		return app.RunProcessor(ctx, cfg, log)
 	case "aggregator":
 		cfg := config.DefaultAggregator()
@@ -83,7 +83,7 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) erro
 			_, err = fmt.Fprintln(stdout, string(b))
 			return err
 		}
-		log := lifecycle.NewLogger("aggregator", buildinfo.Get().Version, cfg.LogLevel)
+		log := lifecycle.NewLogger("aggregator", buildinfo.Get().Version, cfg.LogLevel, cfg.LogRepeatLimit)
 		return app.RunAggregator(ctx, cfg, log)
 	case "sink":
 		cfg := config.DefaultSink()
@@ -98,7 +98,7 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) erro
 			_, err = fmt.Fprintln(stdout, string(b))
 			return err
 		}
-		log := lifecycle.NewLogger("sink", buildinfo.Get().Version, cfg.LogLevel)
+		log := lifecycle.NewLogger("sink", buildinfo.Get().Version, cfg.LogLevel, cfg.LogRepeatLimit)
 		return app.RunSink(ctx, cfg, log)
 	case "query":
 		cfg := config.DefaultQuery()
@@ -113,7 +113,7 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) erro
 			_, err = fmt.Fprintln(stdout, string(b))
 			return err
 		}
-		log := lifecycle.NewLogger("query", buildinfo.Get().Version, cfg.LogLevel)
+		log := lifecycle.NewLogger("query", buildinfo.Get().Version, cfg.LogLevel, cfg.LogRepeatLimit)
 		return app.RunQuery(ctx, cfg, log)
 	default:
 		return fmt.Errorf("%w: unknown service %q", errUsage, name)

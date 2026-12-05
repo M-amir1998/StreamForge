@@ -22,6 +22,16 @@ type Common struct {
 	// outbox backlog, watermarks) observe the broker and the database; a
 	// /metrics scrape never does.
 	ProbeInterval Duration `json:"probe_interval" env:"SF_PROBE_INTERVAL"`
+	// LogRepeatLimit bounds warning and error records per message per
+	// minute (repetitive failures); the rest are dropped and the count is
+	// reported on the message's next record. 0 disables the bound.
+	LogRepeatLimit int `json:"log_repeat_limit" env:"SF_LOG_REPEAT_LIMIT"`
+	// Tracing: exporter none (default) or file (JSON spans, bounded by
+	// trace_max_bytes); trace_sample_ratio of new traces is recorded.
+	TraceExporter    string  `json:"trace_exporter" env:"SF_TRACE_EXPORTER"`
+	TraceFile        string  `json:"trace_file" env:"SF_TRACE_FILE"`
+	TraceMaxBytes    int64   `json:"trace_max_bytes" env:"SF_TRACE_MAX_BYTES"`
+	TraceSampleRatio float64 `json:"trace_sample_ratio" env:"SF_TRACE_SAMPLE_RATIO"`
 }
 
 // Broker selects and configures the transport.
@@ -300,7 +310,8 @@ type Ingest struct {
 
 // DefaultCommon returns safe defaults (loopback binds).
 func DefaultCommon(adminAddr string) Common {
-	return Common{LogLevel: "info", AdminAddr: adminAddr, ShutdownTimeout: Duration{20 * time.Second}, ProbeInterval: Duration{15 * time.Second}}
+	return Common{LogLevel: "info", AdminAddr: adminAddr, ShutdownTimeout: Duration{20 * time.Second}, ProbeInterval: Duration{15 * time.Second},
+		LogRepeatLimit: 20, TraceExporter: "none", TraceMaxBytes: 64 << 20, TraceSampleRatio: 1}
 }
 
 // DefaultBroker returns local defaults.
@@ -333,6 +344,24 @@ func (c *Common) ValidateCommon() error {
 	}
 	if c.ProbeInterval.Duration < 100*time.Millisecond || c.ProbeInterval.Duration > 10*time.Minute {
 		return errors.New("config: probe_interval must be in [100ms,10m]")
+	}
+	if c.LogRepeatLimit < 0 || c.LogRepeatLimit > 100_000 {
+		return errors.New("config: log_repeat_limit must be in [0,100000]")
+	}
+	switch c.TraceExporter {
+	case "", "none":
+	case "file":
+		if c.TraceFile == "" {
+			return errors.New("config: trace_exporter file needs trace_file")
+		}
+		if c.TraceMaxBytes <= 0 || c.TraceMaxBytes > 1<<30 {
+			return errors.New("config: trace_max_bytes must be in (0,1GiB]")
+		}
+		if c.TraceSampleRatio <= 0 || c.TraceSampleRatio > 1 {
+			return errors.New("config: trace_sample_ratio must be in (0,1]")
+		}
+	default:
+		return fmt.Errorf("config: trace_exporter %q (none or file)", c.TraceExporter)
 	}
 	return CheckListenAddr("admin_addr", c.AdminAddr, c.AllowPublicBind)
 }

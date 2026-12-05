@@ -29,6 +29,10 @@ moved up when adopted (and verified) in their milestone.
 | github.com/prometheus/common (expfmt) | v0.72.0 | Apache-2.0 | parsing scrapes in the services test |
 | github.com/prometheus/client_model, prometheus/procfs (indirect) | v0.6.3, v0.22.0 | Apache-2.0 | metric data model; process collector |
 | github.com/beorn7/perks, cespare/xxhash/v2, munnerz/goautoneg (indirect) | v1.0.1, v2.3.0, v0.0.0-20191010083416 | MIT, MIT, BSD-3-Clause | dependencies of client_golang |
+| go.opentelemetry.io/otel, otel/trace, otel/sdk | v1.48.0 | Apache-2.0 | tracing API, W3C trace-context propagation, tracer provider and sampler |
+| go.opentelemetry.io/otel/exporters/stdout/stdouttrace | v1.48.0 | Apache-2.0 | span encoder for the bounded trace file |
+| go.opentelemetry.io/otel/metric, otel/log, auto/sdk (indirect) | v1.48.0, v1.48.0, v1.2.2 | Apache-2.0 | dependencies of the OpenTelemetry SDK (no OpenTelemetry metrics or logs are exported) |
+| github.com/go-logr/logr, go-logr/stdr, google/uuid (indirect) | v1.4.4, v1.2.2, v1.6.0 | Apache-2.0, Apache-2.0, BSD-3-Clause | dependencies of the OpenTelemetry SDK |
 
 ## Container images in use
 
@@ -57,7 +61,6 @@ tool dependency footprint small.
 | Module / image | Version | License |
 |----------------|---------|---------|
 | github.com/ClickHouse/clickhouse-go/v2 | v2.52.0 | Apache-2.0 |
-| go.opentelemetry.io/otel (+sdk) | v1.48.0 | Apache-2.0 |
 | clickhouse/clickhouse-server image | 26.8 (LTS) alpine | Apache-2.0 |
 
 ## Broker choice

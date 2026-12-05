@@ -34,6 +34,12 @@ func RunIngest(ctx context.Context, cfg config.Ingest, log *slog.Logger) error {
 	if err := cfg.Validate(); err != nil {
 		return err
 	}
+	health := lifecycle.NewHealth()
+	m, err := newTelemetry("ingest", cfg.Common, health)
+	if err != nil {
+		return err
+	}
+	defer m.shutdown(log)
 	authn, err := auth.LoadTokenFile(cfg.TokensFile)
 	if err != nil {
 		return err
@@ -43,12 +49,11 @@ func RunIngest(ctx context.Context, cfg config.Ingest, log *slog.Logger) error {
 		return err
 	}
 	defer tr.Close()
+	m.wrapProducer(tr)
 	if err := tr.EnsureTopics(ctx, topics.Local(cfg.Broker.Partitions)); err != nil {
 		return err
 	}
-	health := lifecycle.NewHealth()
 	health.AddCheck("broker", tr.Ping)
-	m := serviceMetrics("ingest", health, tr)
 	var lim *ratelimit.Limiter
 	if cfg.TenantRate > 0 || cfg.GlobalRate > 0 {
 		if lim, err = ratelimit.New(ratelimit.Config{TenantRate: cfg.TenantRate, TenantBurst: cfg.TenantBurst, GlobalRate: cfg.GlobalRate, GlobalBurst: cfg.GlobalBurst}); err != nil {
@@ -70,7 +75,7 @@ func RunIngest(ctx context.Context, cfg config.Ingest, log *slog.Logger) error {
 	m.GaugeFunc("ingest_in_flight_requests", "Requests admitted and not yet answered.", nil, func() float64 { return float64(svc.InFlight()) })
 	m.GaugeFunc("ingest_in_flight_capacity", "Bound on admitted requests (max_in_flight).", nil, func() float64 { return float64(svc.InFlightCapacity()) })
 	admin := ingress.NewServer(cfg.AdminAddr, lifecycle.AdminMux(health, m.Handler(), cfg.EnablePprof))
-	apiMetrics := m.NewHTTP()
+	apiMetrics := m.NewHTTP().WithTracer(m.Tracer())
 
 	g, gctx := errgroup.WithContext(ctx)
 	serve := func(name string, srv *http.Server) {
@@ -91,7 +96,7 @@ func RunIngest(ctx context.Context, cfg config.Ingest, log *slog.Logger) error {
 		serve("http", api)
 	}
 	// The metrics interceptor is outermost, so refused authentication counts.
-	grpcSrv := ingress.NewGRPCServer(svc, authn, grpc.UnaryInterceptor(m.GRPC()))
+	grpcSrv := ingress.NewGRPCServer(svc, authn, grpc.UnaryInterceptor(m.GRPC(m.Tracer())))
 	if cfg.GRPCAddr != "" {
 		lis, err := net.Listen("tcp", cfg.GRPCAddr)
 		if err != nil {

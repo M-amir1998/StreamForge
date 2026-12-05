@@ -260,7 +260,7 @@ func (s *Service) wrap(path string, e endpoint) http.Handler {
 					Message: fmt.Sprintf("query exceeded %v; narrow the range or the filters", s.cfg.Timeout)}
 			default:
 				s.Stats.BackendErrors.Add(1)
-				s.log.Warn("query backend error", "path", path, "err", err)
+				s.log.WarnContext(r.Context(), "query backend error", "path", path, "err", err)
 				ae = &apiError{status: http.StatusServiceUnavailable, Code: "backend_unavailable", Retryable: true, retryAfter: 1,
 					Message: "the analytics backend is unavailable"}
 			}

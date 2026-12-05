@@ -39,6 +39,12 @@ func RunQuery(ctx context.Context, cfg config.Query, log *slog.Logger) error {
 	if err := cfg.Validate(); err != nil {
 		return err
 	}
+	health := lifecycle.NewHealth()
+	m, err := newTelemetry("query", cfg.Common, health)
+	if err != nil {
+		return err
+	}
+	defer m.shutdown(log)
 	qcfg := QueryConfig(cfg)
 	if err := qcfg.Validate(); err != nil {
 		return err
@@ -49,7 +55,7 @@ func RunQuery(ctx context.Context, cfg config.Query, log *slog.Logger) error {
 	}
 	open := func(p config.Postgres) (*postgres.Store, error) {
 		return postgres.Open(ctx, postgres.Config{DSN: p.DSN, Password: p.Password, MaxConns: p.MaxConns, TxTimeout: p.TxTimeout.Duration,
-			LockTimeout: p.LockTimeout.Duration, ReadOnly: true, StatementTimeout: cfg.Limits.Timeout.Duration})
+			LockTimeout: p.LockTimeout.Duration, ReadOnly: true, StatementTimeout: cfg.Limits.Timeout.Duration, Tracer: m.pgxTracer()})
 	}
 	sdb, err := open(cfg.State)
 	if err != nil {
@@ -66,10 +72,8 @@ func RunQuery(ctx context.Context, cfg config.Query, log *slog.Logger) error {
 		return err
 	}
 
-	health := lifecycle.NewHealth()
 	health.AddCheck("state", sdb.Ping)
 	health.AddCheck("projection", pdb.Ping)
-	m := serviceMetrics("query", health, nil)
 	st := &svc.Stats
 	m.Counters("query_requests_total", "Query API requests by result: ok, client_error, unauthorized, overloaded, timeout, backend_error, too_large.",
 		"result", map[string]*atomic.Int64{"ok": &st.OK, "client_error": &st.ClientErrors, "unauthorized": &st.Unauthorized, "overloaded": &st.Overloaded,
@@ -84,7 +88,7 @@ func RunQuery(ctx context.Context, cfg config.Query, log *slog.Logger) error {
 		}})
 	})
 	admin := ingress.NewServer(cfg.AdminAddr, mux)
-	api := ingress.NewServer(cfg.HTTPAddr, m.NewHTTP().Wrap("query", svc.Handler()))
+	api := ingress.NewServer(cfg.HTTPAddr, m.NewHTTP().WithTracer(m.Tracer()).Wrap("query", svc.Handler()))
 	g, gctx := errgroup.WithContext(ctx)
 	for name, srv := range map[string]*http.Server{"admin": admin, "query": api} {
 		g.Go(func() error {
