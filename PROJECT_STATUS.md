@@ -20,7 +20,7 @@ Last updated: 2026-12-05. This file is the recovery point for resumed sessions: 
 | 11 | Analytics projection (PostgreSQL backend; ClickHouse blocked by disk), sink, reconciliation | done, pushed | 8f46aea, 24092f1 |
 | 12 | Query API (projection and state backends), DLQ list/replay with audit, event accounting, projection pruning | done, pushed | 63ff295 |
 | 13 | Observability: Prometheus metrics, tracing, log correlation, generated dashboards, SLO rules, 22 alerts, runbooks | done, pushed | cc8d12d, 3f2b18a, db25427, 3d762ca |
-| 14 | Workload driver, microbenchmarks, system-run harness, Studies A and B, profiling-driven decoder optimisation | done, pushed | f124f44, cb34fb8, 664a05c, 3b968a3, (this record) |
+| 14 | Workload driver, microbenchmarks, system-run harness, Studies A and B, profiling-driven decoder optimisation | done, pushed | f124f44, cb34fb8, 664a05c, 3b968a3, 6d802cd, (review fixes) |
 | 15–18 | see docs/development/IMPLEMENTATION_PLAN.md | planned | — |
 
 Each pushed SHA was verified with `git ls-remote origin main` after the push.
@@ -72,7 +72,7 @@ could continue; the user may veto it:
 | M12, after the full integration lifecycle (stack and volumes removed) | 29.70 GB (28,321 MiB) |
 | M13, after the full integration lifecycle (stack and volumes removed) | 38.2 GB (35.6 GiB, `storage status`) |
 | M13, after cleaning the project Go build cache and pulling `prom/prometheus:v3.13.5` | 40.10 GB (38,238 MiB) |
-| M14, after 27 fresh-stack system runs (stacks removed; `results/` 126 MB, not in Git) | 39.65 GB (37,809 MiB) |
+| M14, after 28 system runs (stacks removed; `results/` 126 MB, not in Git) | 39.65 GB (37,809 MiB) |
 
 ## Validation evidence (milestone 1)
 
@@ -311,11 +311,13 @@ Method: [benchmarks](docs/benchmarks/README.md), pre-registered [plan](docs/benc
 | mutation checks (all fail the tests): latency measured from the send; blocking instead of shedding; shed not counted; late starts not counted; disk probe free/total swap | killed |
 | pprof: served by the admin mux only when enabled; the public API answers 404 | pass |
 | system runs: 22 planned points (Studies A, B1-B4) + 3 A-opt points, each on a fresh stack with services as separate processes; every point reconciled by `streamforge accounting` with zero loss | pass |
-| Study A: sustainable rate 2000 events/s on this host by the pre-registered criterion (3000/s failed the client-saturation criterion; 4000/s also the lag criterion); PostgreSQL (1 CPU) at its cap from 500/s | measured |
+| Study A: sustainable rate 2000 events/s on this host by the pre-registered criterion (3000/s failed the client-saturation criterion; 4000/s also the lag criterion); the median in-load readings put PostgreSQL (1 CPU) and Kafka (2 CPUs) at their caps from 1000/s, but at the same rate 200-event requests brought them to 41% and 27%, so the caps reflect transaction and request counts, not a throughput limit by themselves | measured |
 | Study B: aggregator transactions of 16/64 records fall behind at 2000/s (lag 38k/19k, drain 31.5/6.1 s), 256/500 keep up; single-event requests cost the gateway ~10× CPU per event; processor lanes and partition count show no effect at 2000/s | measured |
 | profiling: `event.DecodeStrict` 17.5/26.2/28.5% of ingest/processor/aggregator CPU samples; key pre-pass replaced by a byte scanner; differential fuzz against the old token walk (two 90 s sessions), table test, 2 mutations killed | pass |
 | interleaved microbenchmarks (10 rounds): envelope decode -49%, admission -27/-29%, REST batch -35%, aggregator batch -42%, control +2%; a non-interleaved run was inconsistent (control +39%) and is discarded | measured |
-| A-opt: processor and aggregator CPU -13..-27% at 2000-4000/s; system throughput still bounded by PostgreSQL; no claim of a higher sustainable rate (one run per point) | measured |
+| A-opt: processor and aggregator CPU -13..-27% at 2000-4000/s; 4000/s unresolved against the lag criterion (20,501 vs 20,000 with a 2.5 s old probe); aggregator cost per transaction unchanged; no claim of a higher sustainable rate (one run per point) | measured |
+| review fixes after 6d802cd: ramp and burst schedules sampled the rate once per batch (a ramp from 0 sent one batch, bursts started up to a base interval late) → the scheduler integrates the rate, tests check scheduled ≈ ∫rate and burst onset (mutation: sampling once fails them); container CPU in reports is now the median of in-load readings, not a maximum that included pre-load samples; lag figures carry the probe age; services log lanes and `max_batch` at start and the harness saves those lines per run; processor lane override confirmed on a fresh stack (`"lanes":1`); 10 s gRPC smoke against the real gateway: 5,000 accepted = 5,000 processed | fixed / pass |
+| gates after the review fixes: `scripts/check.sh`, staticcheck with the integration tag, `scripts/test/race.sh` (39 packages, race detector in Docker), `scripts/test/integration.sh all` (real Kafka + PostgreSQL) | pass |
 | issues found: benchmark state grew per iteration (Handle500 7.7 → 164 ms/op between 0.3 s and 2 s) → state rebuilt per iteration; harness `ls` picked an older directory; a shell-precedence error started one profiling load before the gateway (run excluded and documented); an unrelated Windows process holds port 8090, so the harness uses its own ports | fixed |
 
 ## Blockers / notes

@@ -187,6 +187,45 @@ func (c *Config) RateAt(t time.Duration) float64 {
 	return c.Rate
 }
 
+// rampStep is the integration step for a ramp; the midpoint rule is exact for
+// a linear rate, so the step only bounds where the ramp ends mid-step.
+const rampStep = time.Millisecond
+
+// advance returns the offset at which n more events have arrived after
+// offset t, integrating RateAt (not sampling it once): a ramp from zero or a
+// burst that starts between two base-rate batches is followed as it happens.
+// It returns c.Duration when the n events do not arrive before the end.
+func (c *Config) advance(t time.Duration, n int) time.Duration {
+	need := float64(n)
+	for t < c.Duration {
+		var segEnd time.Duration
+		var rate float64
+		switch c.Shape {
+		case ShapeRamp:
+			segEnd = t + rampStep
+			rate = c.RateAt(t + rampStep/2)
+		case ShapeBurst:
+			start := t - t%c.BurstEvery
+			if t%c.BurstEvery < c.BurstFor {
+				segEnd = start + c.BurstFor
+			} else {
+				segEnd = start + c.BurstEvery
+			}
+			rate = c.RateAt(t)
+		default:
+			return t + time.Duration(need/c.Rate*float64(time.Second))
+		}
+		segEnd = min(segEnd, c.Duration)
+		if got := rate * (segEnd - t).Seconds(); rate > 0 && got >= need {
+			return t + time.Duration(need/rate*float64(time.Second))
+		} else if rate > 0 {
+			need -= got
+		}
+		t = segEnd
+	}
+	return c.Duration
+}
+
 // counters are event counts unless named otherwise.
 type counters struct {
 	scheduled, attempted, shed atomic.Int64
@@ -478,11 +517,6 @@ func (d *Driver) runOpen(ctx context.Context) {
 		}
 		now := time.Now()
 		for !due.After(now) && due.Before(end) && d.remaining() > 0 {
-			rate := d.cfg.RateAt(due.Sub(d.start))
-			if rate <= 0 {
-				due = due.Add(10 * time.Millisecond)
-				continue
-			}
 			n := int(min(int64(d.cfg.Batch), d.remaining()))
 			for _, items := range d.batch(n, due) {
 				d.schedule(items, due)
@@ -497,7 +531,7 @@ func (d *Driver) runOpen(ctx context.Context) {
 					d.shed(items, due)
 				}
 			}
-			due = due.Add(time.Duration(float64(n) / rate * float64(time.Second)))
+			due = d.start.Add(d.cfg.advance(due.Sub(d.start), n))
 		}
 		if wait := time.Until(due); wait > 0 && due.Before(end) {
 			timer.Reset(wait)

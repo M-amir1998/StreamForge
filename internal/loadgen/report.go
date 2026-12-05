@@ -37,19 +37,24 @@ type RunSummary struct {
 	MaxMS           float64 `json:"max_ms"`
 
 	// Pipeline, from the scrapes and the accounting report (zero when absent).
-	LagAtEnd     map[string]float64 `json:"lag_at_load_end,omitempty"`
-	LagKnown     bool               `json:"lag_known"`
-	HasAccount   bool               `json:"has_accounting"`
-	Settled      bool               `json:"settled"`
-	DrainSeconds float64            `json:"drain_seconds"`
-	AcceptedIDs  int                `json:"accepted_ids"`
-	ProcessedIDs int                `json:"processed_ids"`
-	ZeroLoss     bool               `json:"zero_loss"`
+	LagAtEnd map[string]float64 `json:"lag_at_load_end,omitempty"`
+	LagKnown bool               `json:"lag_known"`
+	// LagAge is the oldest lag probe value in the load-end scrape: the lag
+	// figures describe the pipeline up to this many seconds before load end.
+	LagAge       float64 `json:"lag_probe_age_seconds"`
+	HasAccount   bool    `json:"has_accounting"`
+	Settled      bool    `json:"settled"`
+	DrainSeconds float64 `json:"drain_seconds"`
+	AcceptedIDs  int     `json:"accepted_ids"`
+	ProcessedIDs int     `json:"processed_ids"`
+	ZeroLoss     bool    `json:"zero_loss"`
 	// Goodput: unique IDs processed / (load duration + time to drain).
 	Goodput float64            `json:"goodput"`
 	CPUSecs map[string]float64 `json:"cpu_seconds,omitempty"` // per service, scrape-after minus scrape-before
-	// Max container CPU seen by the sampler, percent of one core.
-	ContainerCPU map[string]float64 `json:"container_cpu_max_pct,omitempty"`
+	// Container CPU from the sampler's readings inside the load window
+	// (percent of one core): median, maximum and number of readings. Readings
+	// taken before the load starts or after it ends are not used.
+	ContainerCPU map[string]CPUReadings `json:"container_cpu_in_load,omitempty"`
 }
 
 // Summarize reads a run directory.
@@ -84,6 +89,9 @@ func Summarize(dir string) (*RunSummary, error) {
 				if strings.HasPrefix(series, "streamforge_consumer_lag_known{") && v != 1 {
 					s.LagKnown = false
 				}
+				if strings.HasPrefix(series, `streamforge_probe_age_seconds{probe="lag_`) {
+					s.LagAge = max(s.LagAge, v)
+				}
 			}
 		}
 	}
@@ -111,7 +119,7 @@ func Summarize(dir string) (*RunSummary, error) {
 			s.Goodput = float64(s.ProcessedIDs) / total
 		}
 	}
-	s.ContainerCPU = containerCPU(filepath.Join(dir, "samples.txt"))
+	s.ContainerCPU = containerCPU(filepath.Join(dir, "samples.txt"), rep.Started, rep.Finished)
 	return s, nil
 }
 
@@ -162,27 +170,55 @@ func parseProm(r io.Reader) map[string]float64 {
 	return m
 }
 
-// containerCPU returns the highest CPU percentage per container in the samples.
-func containerCPU(path string) map[string]float64 {
+// CPUReadings summarizes one container's CPU readings in the load window.
+type CPUReadings struct {
+	N      int     `json:"n"`
+	Median float64 `json:"median_pct"`
+	Max    float64 `json:"max_pct"`
+}
+
+func (c CPUReadings) String() string {
+	if c.N == 0 {
+		return "n/a"
+	}
+	return fmt.Sprintf("%.0f (%.0f, n=%d)", c.Median, c.Max, c.N)
+}
+
+// containerCPU summarizes the CPU readings per container whose timestamp lies
+// in the load window [from, to] (seconds resolution, as the sampler writes).
+func containerCPU(path string, from, to time.Time) map[string]CPUReadings {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil
 	}
 	defer f.Close()
-	out := map[string]float64{}
+	vals := map[string][]float64{}
 	sc := bufio.NewScanner(f)
 	for sc.Scan() {
 		fields := strings.Fields(sc.Text())
 		if len(fields) < 4 || fields[1] != "container" || !strings.HasPrefix(fields[3], "cpu=") {
 			continue
 		}
+		at, err := time.Parse(time.RFC3339, fields[0])
+		if err != nil || at.Before(from.Truncate(time.Second)) || at.After(to) {
+			continue
+		}
 		name := fields[2]
 		if i := strings.LastIndex(name, "-"); i > 0 { // streamforge-bench-kafka-1 -> kafka
 			name = strings.TrimPrefix(name[:i], "streamforge-bench-")
 		}
-		if v, err := strconv.ParseFloat(strings.TrimSuffix(strings.TrimPrefix(fields[3], "cpu="), "%"), 64); err == nil && v > out[name] {
-			out[name] = v
+		if v, err := strconv.ParseFloat(strings.TrimSuffix(strings.TrimPrefix(fields[3], "cpu="), "%"), 64); err == nil {
+			vals[name] = append(vals[name], v)
 		}
+	}
+	out := map[string]CPUReadings{}
+	for name, v := range vals {
+		sort.Float64s(v)
+		med := v[len(v)/2]
+		if len(v)%2 == 0 {
+			med = (v[len(v)/2-1] + v[len(v)/2]) / 2
+		}
+		out[name] = CPUReadings{N: len(v), Median: med, Max: v[len(v)-1]}
 	}
 	return out
 }
@@ -190,7 +226,7 @@ func containerCPU(path string) map[string]float64 {
 // Markdown renders summaries as a table, in the given order.
 func Markdown(rows []*RunSummary) string {
 	var b strings.Builder
-	b.WriteString("| run | labels | mode | offered/s | accepted/s | requests (n) | p50 ms | p95 ms | p99 ms | shed | not accepted | late starts | lag at load end (proc/agg/sink) | drain s | processed / accepted IDs | goodput/s | CPU s (ingest/proc/agg/sink) | max container CPU % (kafka/pg) |\n")
+	b.WriteString("| run | labels | mode | offered/s | accepted/s | requests (n) | p50 ms | p95 ms | p99 ms | shed | not accepted | late starts | lag at load end (proc/agg/sink) | drain s | processed / accepted IDs | goodput/s | CPU s (ingest/proc/agg/sink) | container CPU % in load, median (max, n) kafka / pg |\n")
 	b.WriteString("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|\n")
 	for _, r := range rows {
 		labels := make([]string, 0, len(r.Labels))
@@ -204,6 +240,7 @@ func Markdown(rows []*RunSummary) string {
 			if !r.LagKnown {
 				lag += " (unknown partitions)"
 			}
+			lag += fmt.Sprintf(" (probe age %.1f s)", r.LagAge)
 		}
 		acct := "n/a"
 		if r.HasAccount {
@@ -215,7 +252,7 @@ func Markdown(rows []*RunSummary) string {
 				acct += " NOT ZERO-LOSS"
 			}
 		}
-		fmt.Fprintf(&b, "| %s | %s | %s | %.0f | %.0f | %d | %.1f | %.1f | %.1f | %d | %d | %d | %s | %.1f | %s | %.0f | %.1f/%.1f/%.1f/%.1f | %.0f/%.0f |\n",
+		fmt.Fprintf(&b, "| %s | %s | %s | %.0f | %.0f | %d | %.1f | %.1f | %.1f | %d | %d | %d | %s | %.1f | %s | %.0f | %.1f/%.1f/%.1f/%.1f | %s / %s |\n",
 			r.RunID, strings.Join(labels, " "), r.Mode, r.OfferedRate, r.AcceptedRate, r.Requests, r.P50MS, r.P95MS, r.P99MS,
 			r.Shed, r.NotAccepted, r.LateStarts, lag, r.DrainSeconds, acct, r.Goodput,
 			r.CPUSecs["ingest"], r.CPUSecs["processor"], r.CPUSecs["aggregator"], r.CPUSecs["sink"],

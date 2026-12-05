@@ -159,6 +159,8 @@ record_setup() { # run-dir: effective service configs, overrides and container l
   mkdir -p "$1/setup"
   cp configs/local/*.json "$1/setup/"
   env | grep -E '^SF_' | grep -vE 'PASSWORD|TOKEN|DSN|_FILE=' | sort >"$1/setup/env-overrides.txt"
+  # The settings each service started with, as it logged them ("<svc> ready").
+  grep -h '"msg":"[a-z]* ready"' "$B"/logs/*.log >"$1/setup/service-ready.jsonl" 2>/dev/null || true
   for c in $(compose ps -q); do
     docker inspect -f '{{.Name}} image={{.Config.Image}} nano_cpus={{.HostConfig.NanoCpus}} memory={{.HostConfig.Memory}}' "$c"
   done >"$1/setup/containers.txt"

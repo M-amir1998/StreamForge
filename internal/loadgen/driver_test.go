@@ -230,6 +230,62 @@ func TestOutcomesAreClassified(t *testing.T) {
 	}
 }
 
+// schedule lists the batch offsets the open loop would use, as runOpen does.
+func scheduleOffsets(c *Config, n int) []time.Duration {
+	var out []time.Duration
+	for t := time.Duration(0); t < c.Duration; t = c.advance(t, n) {
+		out = append(out, t)
+	}
+	return out
+}
+
+func TestScheduleIntegratesTheRate(t *testing.T) {
+	const batch = 10
+	cases := []struct {
+		name     string
+		cfg      Config
+		integral float64 // events the rate function gives over the run
+	}{
+		{"steady", Config{Shape: ShapeSteady, Rate: 500, Duration: 10 * time.Second}, 5000},
+		// The bug fixed here: sampling the rate once at t=0 sent one batch, then waited "forever".
+		{"ramp from zero", Config{Shape: ShapeRamp, Rate: 0, PeakRate: 1000, Duration: 10 * time.Second}, 5000},
+		{"ramp from one", Config{Shape: ShapeRamp, Rate: 1, PeakRate: 1000, Duration: 10 * time.Second}, 5005},
+		{"burst on zero", Config{Shape: ShapeBurst, Rate: 0, PeakRate: 1000, BurstEvery: time.Second, BurstFor: 200 * time.Millisecond, Duration: 10 * time.Second}, 2000},
+		{"burst on base", Config{Shape: ShapeBurst, Rate: 10, PeakRate: 1000, BurstEvery: time.Second, BurstFor: 200 * time.Millisecond, Duration: 10 * time.Second}, 2080},
+	}
+	for _, tc := range cases {
+		got := float64(len(scheduleOffsets(&tc.cfg, batch)) * batch)
+		// The first batch goes at t=0, so the count may exceed the integral by one batch.
+		if got < tc.integral-batch || got > tc.integral+batch {
+			t.Errorf("%s: scheduled %v events, rate integral %v", tc.name, got, tc.integral)
+		}
+	}
+}
+
+func TestBurstStartsOnTime(t *testing.T) {
+	// Base 10/s with batch 10 used to step one second at a time from t=0, so
+	// each burst began up to a base interval late.
+	c := Config{Shape: ShapeBurst, Rate: 10, PeakRate: 1000, BurstEvery: time.Second, BurstFor: 200 * time.Millisecond, Duration: 5 * time.Second}
+	offs := scheduleOffsets(&c, 10)
+	for k := 1; k < 5; k++ {
+		burst := time.Duration(k) * time.Second
+		inBurst := 0
+		first := time.Duration(-1)
+		for _, o := range offs {
+			if o >= burst && o < burst+c.BurstFor {
+				if first < 0 {
+					first = o
+				}
+				inBurst++
+			}
+		}
+		// 1000/s for 200 ms is 200 events, 20 batches; the first within one peak interval (10 ms).
+		if first < 0 || first > burst+10*time.Millisecond || inBurst < 19 || inBurst > 21 {
+			t.Errorf("burst %d: first batch at %v, %d batches in the burst", k, first, inBurst)
+		}
+	}
+}
+
 func TestShapesAndBounds(t *testing.T) {
 	c := Config{Shape: ShapeBurst, Rate: 10, PeakRate: 100, BurstEvery: time.Second, BurstFor: 200 * time.Millisecond, Duration: 10 * time.Second}
 	if c.RateAt(100*time.Millisecond) != 100 || c.RateAt(500*time.Millisecond) != 10 || c.RateAt(2100*time.Millisecond) != 100 {

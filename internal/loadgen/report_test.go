@@ -30,22 +30,27 @@ func TestSummarizeReadsARunDirectory(t *testing.T) {
 	m, _ := json.Marshal(rep)
 	write("metrics.json", string(m))
 	write("scrape-end/processor.prom", "# HELP x\nstreamforge_consumer_lag_records{group=\"g\",topic=\"t\"} 120\nstreamforge_consumer_lag_known{group=\"g\",topic=\"t\"} 1\n")
-	write("scrape-end/aggregator.prom", "streamforge_consumer_lag_records{group=\"a\",topic=\"n\"} 30\nstreamforge_consumer_lag_known{group=\"a\",topic=\"n\"} 0\n")
+	write("scrape-end/aggregator.prom", "streamforge_consumer_lag_records{group=\"a\",topic=\"n\"} 30\nstreamforge_consumer_lag_known{group=\"a\",topic=\"n\"} 0\n"+
+		"streamforge_probe_age_seconds{probe=\"lag_a\"} 2.1\nstreamforge_probe_age_seconds{probe=\"other\"} 99\n")
 	write("scrape-before/processor.prom", "process_cpu_seconds_total 1.5\n")
 	write("scrape-after/processor.prom", "process_cpu_seconds_total 4\n")
 	write("reconciliation.json", `{"settled":true,"settle_wait":"10s","client_accepted":30000,"classes":{"processed":29990},"zero_loss":false}`)
-	write("samples.txt", "2026-12-05T01:00:05Z container streamforge-bench-postgres-1 cpu=55.5% mem=1MiB\n"+
-		"2026-12-05T01:00:10Z container streamforge-bench-postgres-1 cpu=98.25% mem=1MiB\n")
+	write("samples.txt", "2026-12-05T00:59:55Z container streamforge-bench-postgres-1 cpu=180% mem=1MiB\n"+ // before the load
+		"2026-12-05T01:00:05Z container streamforge-bench-postgres-1 cpu=55.5% mem=1MiB\n"+
+		"2026-12-05T01:00:10Z container streamforge-bench-postgres-1 cpu=98.25% mem=1MiB\n"+
+		"2026-12-05T01:00:20Z container streamforge-bench-postgres-1 cpu=90% mem=1MiB\n"+
+		"2026-12-05T01:00:45Z container streamforge-bench-postgres-1 cpu=1% mem=1MiB\n") // after the load
 	s, err := Summarize(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if s.LagAtEnd["processor"] != 120 || s.LagAtEnd["aggregator"] != 30 || s.LagKnown || s.CPUSecs["processor"] != 2.5 ||
-		s.DrainSeconds != 10 || s.Goodput != 29990.0/40 || s.NotAccepted != 250 || s.ContainerCPU["postgres"] != 98.25 || s.Requests != 1250 {
+		s.DrainSeconds != 10 || s.Goodput != 29990.0/40 || s.NotAccepted != 250 || s.ContainerCPU["postgres"] != (CPUReadings{N: 3, Median: 90, Max: 98.25}) || s.Requests != 1250 {
 		t.Fatalf("%+v", s)
 	}
 	md := Markdown([]*RunSummary{s})
-	if !strings.Contains(md, "NOT ZERO-LOSS") || !strings.Contains(md, "unknown partitions") || !strings.Contains(md, "study=A") {
+	if !strings.Contains(md, "NOT ZERO-LOSS") || !strings.Contains(md, "unknown partitions") || !strings.Contains(md, "study=A") || !strings.Contains(md, "n/a / 90 (98, n=3)") ||
+		!strings.Contains(md, "(probe age 2.1 s)") {
 		t.Fatal(md)
 	}
 }

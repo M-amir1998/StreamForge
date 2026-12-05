@@ -118,6 +118,14 @@ All notable changes are recorded here. The project has not made a release yet.
   info, metrics JSON/CSV, histogram, accounting input). Methodology in `docs/benchmarks/README.md`.
 - Workload generator: run-scoped event ID prefix, event time from the schedule (`NextAt`), valid filler up to 400
   bytes (`PadBytes`); hot keys now share one source and so one partition.
+- Microbenchmarks of the hot paths (envelope codec, semantic hash, partitioner, admission, window assignment,
+  REST batch, aggregator batch) and tests that pprof is served only on the admin listener and only when enabled.
+- System-run harness `scripts/bench/system.sh` (isolated compose project, services as separate processes,
+  sampler, scrapes, drain and accounting per run) and `scripts/bench/study.sh` for the pre-registered studies.
+- `streamforge report`: one table row per run directory (latency, lag at load end with the lag probe's age, drain,
+  goodput, CPU seconds per service, median in-load container CPU).
+- Processor, aggregator and sink log their consumer lanes and `max_batch` when ready; the harness keeps those
+  lines with each run (`setup/service-ready.jsonl`).
 
 ### Changed
 - `streamforge_ingest_events_total{outcome="rejected"}` no longer includes broker refusals: they are
@@ -134,6 +142,9 @@ All notable changes are recorded here. The project has not made a release yet.
   a 50-event REST batch -35%, a 500-record aggregator batch -42% (see `docs/benchmarks/results.md`).
 
 ### Fixed
+- `streamforge load` ramp and burst shapes: the next batch time came from the rate at the current batch, so a
+  ramp from zero sent one batch and a burst could start up to one base-rate interval late. The schedule now
+  integrates the rate. Steady runs were not affected.
 - `analytics reconcile` read the state before the projection, so a pipeline running during reconciliation
   could be reported as divergence (`ahead`, `extra`); it now reads the projection first, and live progress
   shows up only as lag.
