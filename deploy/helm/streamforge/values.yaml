@@ -1,0 +1,152 @@
+# StreamForge Helm values. The chart deploys the five services only; Kafka and
+# PostgreSQL are external (values below), and no secret value is ever stored
+# here: the chart references Secrets that the operator creates.
+#
+# Validated with `scripts/dev/helm-check.sh` (helm lint, helm template and
+# kubeconform against the Kubernetes schemas). Not installed on a cluster in
+# this repository's validation; see docs/deploy/profiles.md.
+
+image:
+  repository: streamforge
+  tag: ""            # defaults to the chart's appVersion
+  pullPolicy: IfNotPresent
+imagePullSecrets: []
+
+# External dependencies.
+kafka:
+  brokers: "kafka:9092"          # comma-separated bootstrap servers
+  partitions: 4                  # partitions per topic; never changed on existing topics
+postgres:
+  # DSN without a password; the password comes from passwordSecret.
+  dsn: "postgres://streamforge@postgres:5432/streamforge?sslmode=require"
+  passwordSecret:
+    name: streamforge-postgres   # kubectl create secret generic streamforge-postgres --from-file=password=...
+    key: password
+  # The analytics projection may use another database; empty means the same.
+  analyticsDsn: ""
+
+# Hashed bearer tokens (`streamforge auth gen-token` prints the hash entry):
+# a JSON array, mounted read-only into ingest and query only.
+tokensSecret:
+  name: streamforge-tokens       # kubectl create secret generic streamforge-tokens --from-file=tokens.json=...
+  key: tokens.json
+
+# Extra environment for every service (non-secret settings only, e.g.
+# SF_TENANT_RATE). Secrets belong in Secrets, never here.
+extraEnv: {}
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 65532
+  runAsGroup: 65532
+  fsGroup: 65532
+  seccompProfile:
+    type: RuntimeDefault
+securityContext:
+  readOnlyRootFilesystem: true
+  allowPrivilegeEscalation: false
+  privileged: false
+  capabilities:
+    drop: [ALL]
+
+# Longer than every service's shutdown_timeout (at most 20 s), so consumers
+# drain and commit before the kubelet kills them.
+terminationGracePeriodSeconds: 30
+
+serviceAccount:
+  create: true
+  name: ""
+  # No service needs the Kubernetes API.
+  automountToken: false
+
+# One entry per service. replicas: consumer parallelism is bounded by the
+# topic's partitions (kafka.partitions); more replicas than partitions only
+# stand by. The aggregator and sink keep their offsets and windows in
+# PostgreSQL and fence stale owners, so replicas > 1 are safe but not faster
+# than the partitions allow.
+services:
+  ingest:
+    enabled: true
+    replicas: 1
+    adminPort: 9181
+    ports: { http: 8080, grpc: 8090 }
+    resources:
+      requests: { cpu: 100m, memory: 64Mi }
+      limits: { cpu: "1", memory: 256Mi }
+  processor:
+    enabled: true
+    replicas: 1
+    adminPort: 9182
+    resources:
+      requests: { cpu: 100m, memory: 64Mi }
+      limits: { cpu: "1", memory: 256Mi }
+  aggregator:
+    enabled: true
+    replicas: 1
+    adminPort: 9183
+    resources:
+      requests: { cpu: 100m, memory: 64Mi }
+      limits: { cpu: "1", memory: 256Mi }
+  sink:
+    enabled: true
+    replicas: 1
+    adminPort: 9184
+    resources:
+      requests: { cpu: 50m, memory: 64Mi }
+      limits: { cpu: "1", memory: 256Mi }
+  query:
+    enabled: true
+    replicas: 1
+    adminPort: 9185
+    ports: { http: 8081 }
+    resources:
+      requests: { cpu: 50m, memory: 32Mi }
+      limits: { cpu: "1", memory: 256Mi }
+
+# Probes on the admin port. Liveness (/healthz) checks only the process, so a
+# broker or database outage never causes restart loops; readiness (/readyz)
+# includes the dependencies; the startup probe covers topic provisioning and
+# migrations.
+probes:
+  startup: { periodSeconds: 5, failureThreshold: 36, timeoutSeconds: 3 }
+  readiness: { periodSeconds: 5, failureThreshold: 3, timeoutSeconds: 3 }
+  liveness: { periodSeconds: 10, failureThreshold: 6, timeoutSeconds: 3 }
+
+# PodDisruptionBudget only for services with more than one replica: with a
+# single replica it would block node maintenance.
+podDisruptionBudget:
+  enabled: true
+  maxUnavailable: 1
+
+# Default-deny NetworkPolicy for the release's pods, then explicit allows.
+# Needs a CNI that enforces NetworkPolicy.
+networkPolicy:
+  enabled: true
+  # Who may call the public APIs (ingest HTTP/gRPC, query HTTP).
+  apiFrom:
+    - podSelector: {}            # pods in the same namespace
+  # Who may scrape /metrics on the admin ports (e.g. Prometheus's namespace).
+  metricsFrom:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: monitoring
+  # Egress: DNS plus the external Kafka and PostgreSQL ports.
+  egress:
+    kafkaPorts: [9092]
+    postgresPorts: [5432]
+    # Restrict destinations with CIDRs when the endpoints are known; empty
+    # means any address on those ports.
+    kafkaCIDRs: []
+    postgresCIDRs: []
+
+# Prometheus Operator ServiceMonitor (off by default; needs the CRD).
+serviceMonitor:
+  enabled: false
+  interval: 15s
+  labels: {}
+
+podLabels: {}
+podAnnotations: {}
+nodeSelector: {}
+tolerations: []
+affinity: {}

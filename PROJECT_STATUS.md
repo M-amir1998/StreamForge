@@ -21,8 +21,9 @@ Last updated: 2026-12-05. This file is the recovery point for resumed sessions: 
 | 12 | Query API (projection and state backends), DLQ list/replay with audit, event accounting, projection pruning | done, pushed | 63ff295 |
 | 13 | Observability: Prometheus metrics, tracing, log correlation, generated dashboards, SLO rules, 22 alerts, runbooks | done, pushed | cc8d12d, 3f2b18a, db25427, 3d762ca |
 | 14 | Workload driver, microbenchmarks, system-run harness, Studies A and B, profiling-driven decoder optimisation | done, pushed | f124f44, cb34fb8, 664a05c, 3b968a3, 6d802cd, (review fixes) |
-| 15 | Failure studies C–J on the real stack: failpoint, late events, independent oracle, scenario runner; 7 of 8 runs pass, E fails its oracle (no loss; lateness bound shorter than a partition stall) | done, pushed | cfc6123, ff866ef, e52a246, 91427cc, 2b2e7c4, 3de1e86, (review fixes) |
-| 16–18 | see docs/development/IMPLEMENTATION_PLAN.md | planned | — |
+| 15 | Failure studies C–J on the real stack: failpoint, late events, independent oracle, scenario runner; 7 of 8 runs pass, E fails its oracle (no loss; lateness bound shorter than a partition stall) | done, pushed | cfc6123, ff866ef, e52a246, 91427cc, 2b2e7c4, 3de1e86, c36ee58, 5bf2a3a |
+| 16 | Deployment profiles: container image, compose `app` and `observability` profiles with a smoke test, Helm chart (rendered and schema-validated, not installed), Jenkins stages, Grafana screenshots; PostgreSQL plan-cache fix found by the smoke run | done, pushed | (this commit) |
+| 17–18 | see docs/development/IMPLEMENTATION_PLAN.md | planned | — |
 
 Each pushed SHA was verified with `git ls-remote origin main` after the push.
 
@@ -60,6 +61,10 @@ could continue; the user may veto it:
 - M15 failure studies: free space was ≈ 24 GiB, so the runs used `SF_BENCH_RESERVE_GIB=20`. That is an
   explicit floor passed to `streamforge load -reserve-gib`, and the default stays 30. Each run writes
   ≈ 30 MB to `results/`, which is not in Git, and every stack was removed after its run.
+- M16 compose smoke and demo runs: after the Grafana pull and the image builds, free space was ≈ 19 GiB,
+  so they ran with `SF_SMOKE_RESERVE_GIB=18` and `-reserve-gib 18`. One demo was refused at 17.8 GiB.
+  The project Go build cache (2.1 GB, `go clean -cache` with the project-local `GOCACHE`) was cleared to
+  make room. Docker's VM disk only grows, so space freed inside Docker does not come back to the host.
 
 | When | Free on C: |
 |------|-----------|
@@ -79,6 +84,9 @@ could continue; the user may veto it:
 | M14, after 28 system runs (stacks removed; `results/` 126 MB, not in Git) | 39.65 GB (37,809 MiB) |
 | M15, before the failure runs (cause of the drop since M14 not identified; Docker VM disk 13.84 GB at the time) | 25.54 GB (24,352 MiB) |
 | M15, after 8 scenario runs (stacks removed) | 25.34 GB (24,167 MiB) |
+| M16, before and after pulling `grafana/grafana:13.2.7-distroless` (1.9 GB image) | 24.39 → 23.42 GB (23,261 → 22,334 MiB) |
+| M16, after image builds and three compose smoke runs (Docker VM disk 18.2 GB; build cache 1.16 GB) | 19.99 GB (19,064 MiB) |
+| M16, after clearing the project Go build cache (2.1 GB) | 21.59 GB (20,587 MiB) |
 
 ## Validation evidence (milestone 1)
 
@@ -351,11 +359,30 @@ Plan committed before the runs: [failure-plan](docs/benchmarks/failure-plan.md).
 | gates: `scripts/check.sh` (incl. oracle tests and gitleaks), staticcheck with the integration tag, `scripts/test/race.sh` on loadgen, workload, failpoint, app and the CLI | pass |
 | gates after the review fixes: `scripts/check.sh`, staticcheck with the integration tag, `scripts/test/race.sh` on broker and ingress, `scripts/test/integration.sh all` (real Kafka + PostgreSQL) | pass |
 
+## Validation evidence (milestone 16)
+
+Details: [deployment profiles](docs/deploy/profiles.md), [Jenkins](docs/ci/jenkins.md).
+
+| Check | Result |
+|-------|--------|
+| image: `docker build` (pinned builder, `scratch` runtime), 38 MB; runs read-only without capabilities as `65532:65532`; `version -json` reports the linked revision, and `dirty` for a `-dirty` suffix (unit test) | pass |
+| `streamforge health`: loopback HTTP only, exit 0 only on 200 (unit tests); used as every app container's health check | pass |
+| compose smoke, all four profiles (`tmp/compose/smoke-20261205T040945Z`): 9 containers up, healthy in 44 s; app containers non-root, read-only, no capabilities; 12,500/12,500 accepted at 500/s; accounting 15,000 = 15,000; query API answers; 5 Prometheus targets up; Grafana healthy | pass |
+| demo with the sink stopped for 33 s (`20261205T041751Z-b7b90b`): 172,500/172,500 accepted; accounting 180,010 = 180,010; four Grafana screenshots in `docs/assets/grafana/`, listed in the manifest | pass |
+| bug found by the smoke run: a cached generic plan of the inbox lookup, built on the empty table, took 0.5–2.6 s per batch until the first autoanalyze; one aggregator retry → `plan_cache_mode=force_custom_plan`; `TestNoGenericPlanFromAnEmptyTable` (both assertions fail without the setting); the rerun had no slow statement and no retry | fixed |
+| demo after the fix: 30 commits and inserts of 0.5–1.3 s, several connections at the same instant (a shared write stall, not investigated); no retries | observed |
+| Helm (`scripts/dev/helm-check.sh`, Helm 4.3.2 and kubeconform v0.8.0 from pinned images): lint, 13 resources valid by default, 20 with replicas (5 ServiceMonitors skipped); 5 unsafe values refused | pass; **never installed on a cluster** |
+| Jenkinsfile: protobuf check, oracle tests, JSON test report, bounded demo with accounting checks, history secret scan, image, compose-smoke, Helm and asset stages; the ClickHouse stage called a script mode that does not exist and now fails as `NOT RUN` | changed; **no Jenkins run** |
+| gates: `scripts/check.sh`, staticcheck with the integration tag, `scripts/test/race.sh` on cmd, obsgen, buildinfo and state/postgres, `scripts/test/fuzz-smoke.sh 10s`, `scripts/test/demo-check.sh`, `scripts/test/promtool.sh`, `python scripts/render/assets.py check` | pass |
+| `scripts/test/integration.sh all` | first run: one subtest timed out (`event_time_late_events_crash_rebalance`, 30 s wait); not reproduced in 15 reruns; second full run: pass. The test now reports progress on timeout |
+
 ## Blockers / notes
 
 - Analytics projection on PostgreSQL, not ClickHouse (spec §16, P1): disk kept the ClickHouse image out during M11, and the
   user then chose PostgreSQL for milestone 11. The projection sits behind `analytics.Projection`; the ClickHouse mapping is
   documented in [analytics](docs/architecture/analytics.md#what-a-clickhouse-backend-changes). Study I (duplicate
   projection) runs on the PostgreSQL projection.
-- Grafana not run yet: deferred to M16 (see milestone 13).
-- None blocking. Jenkins server not available locally: CI status is "pending", local gate is the evidence.
+- Grafana: run in M16 with the compose `observability` profile; screenshots in `docs/assets/grafana/`.
+- None blocking. Jenkins server not available locally: CI status is "pending", and the local run of
+  every stage's command is the evidence ([jenkins](docs/ci/jenkins.md)).
+- Kubernetes: the Helm chart is linted, rendered and schema-validated, never installed (no cluster).

@@ -1,0 +1,35 @@
+{{- $root := . -}}
+{{- range $svc := list "ingest" "processor" "aggregator" "sink" "query" }}
+{{- $s := index $root.Values.services $svc }}
+{{- if $s.enabled }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "streamforge.fullname" $root }}-{{ $svc }}
+  labels:
+    {{- include "streamforge.labels" $root | nindent 4 }}
+    app.kubernetes.io/component: {{ $svc }}
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "streamforge.selectorLabels" (dict "root" $root "svc" $svc) | nindent 4 }}
+  ports:
+    - name: admin
+      port: {{ $s.adminPort }}
+      targetPort: admin
+    {{- if eq $svc "ingest" }}
+    - name: http
+      port: {{ $s.ports.http }}
+      targetPort: http
+    - name: grpc
+      port: {{ $s.ports.grpc }}
+      targetPort: grpc
+    {{- end }}
+    {{- if eq $svc "query" }}
+    - name: http
+      port: {{ $s.ports.http }}
+      targetPort: http
+    {{- end }}
+{{- end }}
+{{- end }}

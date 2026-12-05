@@ -1,11 +1,12 @@
 # Next steps
 
-Milestone 15 is done: [failure results](docs/benchmarks/failure-results.md). Rerun a scenario with
-`SF_BENCH_RESERVE_GIB=20 scripts/bench/scenario.sh <G|D1|D2|D3|E|C|F|J>` (a fresh stack each time).
+Milestone 16 is done: [deployment profiles](docs/deploy/profiles.md), [Jenkins](docs/ci/jenkins.md).
+`scripts/dev/compose-smoke.sh` runs every compose profile and tears it down; `scripts/dev/helm-check.sh`
+validates the chart without a cluster.
 
-1. Milestone 16: compose profiles (Prometheus and Grafana scraping `streamforge-<service>` jobs with the
-   `traffic` label; Grafana screenshots), Dockerfile, Helm, Jenkins gates.
-2. Milestones 17-18: measured demos, README visuals, design walkthrough; release validation.
+1. Milestone 17: plots and animations from recorded traces (`docs/benchmarks/data/`), README rewrite
+   with Mermaid diagrams, ADRs, interview guide, tutorials; every asset in `docs/assets/manifest.json`.
+2. Milestone 18: release validation from a clean clone, final status report, release notes.
 
 Resume commands:
 
@@ -16,4 +17,6 @@ scripts/check.sh --quick
 scripts/test/integration.sh          # needs Docker; apache/kafka:4.4.0 + postgres:18.7-alpine
 scripts/test/promtool.sh             # needs Docker; prom/prometheus:v3.13.5
 scripts/bench/system.sh up|load|down # local system runs (ports 28080/28090/29181-29185, Kafka 29092, PG 25432)
+scripts/dev/compose-smoke.sh         # all compose profiles as containers (ports 18080/18081, 19090, 13000)
+scripts/dev/helm-check.sh            # Helm lint/template/kubeconform from pinned images
 ```

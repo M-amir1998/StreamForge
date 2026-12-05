@@ -1,0 +1,11 @@
+[
+  {
+    "labels": {
+      "profile": "compose",
+      "traffic": "synthetic"
+    },
+    "targets": [
+      "aggregator:9183"
+    ]
+  }
+]

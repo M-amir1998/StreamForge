@@ -1,0 +1,11 @@
+# Only the Go sources, module files and default configs go into the build
+# context; never caches, results, binaries, secrets or Git metadata.
+*
+!go.mod
+!go.sum
+!api/
+!cmd/
+!internal/
+!configs/local/
+**/*_test.go
+**/testdata/

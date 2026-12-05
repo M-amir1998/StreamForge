@@ -1,0 +1,93 @@
+{
+  "description": "Visual assets: how each was made, from which run, and whether it is measured or illustrative.",
+  "assets": [
+    {
+      "asset": "docs/assets/grafana/event-time.png",
+      "kind": "measured",
+      "type": "screenshot",
+      "command": "scripts/render/grafana-screenshots.sh 2026-12-05T04:17:30Z 2026-12-05T04:23:00Z; python scripts/render/assets.py grafana --run results/20261205T041751Z-b7b90b ...",
+      "run": "20261205T041751Z-b7b90b",
+      "seed": 3,
+      "window_utc": [
+        "2026-12-05T04:17:30Z",
+        "2026-12-05T04:23:00Z"
+      ],
+      "source_revision": "5bf2a3a with the M16 working-tree changes (committed as M16)",
+      "source_trace": "outcomes.jsonl of the run (not committed)",
+      "source_trace_sha256": "1c1354bd7bfbc4acce95b1daa0530b688143019b13ffc9dba6e13809c7fd0118",
+      "renderer": "Grafana 13.2.7, headless Chrome",
+      "size_px": [
+        1600,
+        1100
+      ],
+      "bytes": 44180,
+      "alt": "Grafana Event-Time Windows dashboard: event-time lag, open windows and windows finalized per second during the demo load."
+    },
+    {
+      "asset": "docs/assets/grafana/pipeline-overview.png",
+      "kind": "measured",
+      "type": "screenshot",
+      "command": "scripts/render/grafana-screenshots.sh 2026-12-05T04:17:30Z 2026-12-05T04:23:00Z; python scripts/render/assets.py grafana --run results/20261205T041751Z-b7b90b ...",
+      "run": "20261205T041751Z-b7b90b",
+      "seed": 3,
+      "window_utc": [
+        "2026-12-05T04:17:30Z",
+        "2026-12-05T04:23:00Z"
+      ],
+      "source_revision": "5bf2a3a with the M16 working-tree changes (committed as M16)",
+      "source_trace": "outcomes.jsonl of the run (not committed)",
+      "source_trace_sha256": "1c1354bd7bfbc4acce95b1daa0530b688143019b13ffc9dba6e13809c7fd0118",
+      "renderer": "Grafana 13.2.7, headless Chrome",
+      "size_px": [
+        1600,
+        1100
+      ],
+      "bytes": 44300,
+      "alt": "Grafana Pipeline Overview dashboard: all five services up and ready; ingest accepting 600 to 800 events per second with bursts, no refusals."
+    },
+    {
+      "asset": "docs/assets/grafana/processing.png",
+      "kind": "measured",
+      "type": "screenshot",
+      "command": "scripts/render/grafana-screenshots.sh 2026-12-05T04:17:30Z 2026-12-05T04:23:00Z; python scripts/render/assets.py grafana --run results/20261205T041751Z-b7b90b ...",
+      "run": "20261205T041751Z-b7b90b",
+      "seed": 3,
+      "window_utc": [
+        "2026-12-05T04:17:30Z",
+        "2026-12-05T04:23:00Z"
+      ],
+      "source_revision": "5bf2a3a with the M16 working-tree changes (committed as M16)",
+      "source_trace": "outcomes.jsonl of the run (not committed)",
+      "source_trace_sha256": "1c1354bd7bfbc4acce95b1daa0530b688143019b13ffc9dba6e13809c7fd0118",
+      "renderer": "Grafana 13.2.7, headless Chrome",
+      "size_px": [
+        1600,
+        1100
+      ],
+      "bytes": 66975,
+      "alt": "Grafana Processing dashboard: handler latency, batch sizes and ingest-to-commit latency per stage during the demo load; no handler errors or retries."
+    },
+    {
+      "asset": "docs/assets/grafana/stream-health.png",
+      "kind": "measured",
+      "type": "screenshot",
+      "command": "scripts/render/grafana-screenshots.sh 2026-12-05T04:17:30Z 2026-12-05T04:23:00Z; python scripts/render/assets.py grafana --run results/20261205T041751Z-b7b90b ...",
+      "run": "20261205T041751Z-b7b90b",
+      "seed": 3,
+      "window_utc": [
+        "2026-12-05T04:17:30Z",
+        "2026-12-05T04:23:00Z"
+      ],
+      "source_revision": "5bf2a3a with the M16 working-tree changes (committed as M16)",
+      "source_trace": "outcomes.jsonl of the run (not committed)",
+      "source_trace_sha256": "1c1354bd7bfbc4acce95b1daa0530b688143019b13ffc9dba6e13809c7fd0118",
+      "renderer": "Grafana 13.2.7, headless Chrome",
+      "size_px": [
+        1600,
+        1100
+      ],
+      "bytes": 52639,
+      "alt": "Grafana Stream Health dashboard: consumer lag near zero except a spike of about 27,000 records for the sink after it was stopped for 33 seconds; queued records and oldest queued age."
+    }
+  ]
+}

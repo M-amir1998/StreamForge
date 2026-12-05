@@ -1,0 +1,128 @@
+{{- $root := . -}}
+{{- if .Values.serviceAccount.create }}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ include "streamforge.serviceAccountName" . }}
+  labels:
+    {{- include "streamforge.labels" . | nindent 4 }}
+automountServiceAccountToken: {{ .Values.serviceAccount.automountToken }}
+{{- end }}
+{{- if .Values.podDisruptionBudget.enabled }}
+{{- range $svc := list "ingest" "processor" "aggregator" "sink" "query" }}
+{{- $s := index $root.Values.services $svc }}
+{{- if and $s.enabled (gt (int $s.replicas) 1) }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "streamforge.fullname" $root }}-{{ $svc }}
+  labels:
+    {{- include "streamforge.labels" $root | nindent 4 }}
+    app.kubernetes.io/component: {{ $svc }}
+spec:
+  maxUnavailable: {{ $root.Values.podDisruptionBudget.maxUnavailable }}
+  selector:
+    matchLabels:
+      {{- include "streamforge.selectorLabels" (dict "root" $root "svc" $svc) | nindent 6 }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- if .Values.networkPolicy.enabled }}
+---
+# Default deny for every pod of this release, in both directions.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "streamforge.fullname" . }}-default-deny
+  labels:
+    {{- include "streamforge.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: {{ include "streamforge.name" . }}
+      app.kubernetes.io/instance: {{ .Release.Name }}
+  policyTypes: [Ingress, Egress]
+---
+# Allowed: public API ports, metrics scraping, DNS, Kafka and PostgreSQL.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "streamforge.fullname" . }}-allow
+  labels:
+    {{- include "streamforge.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: {{ include "streamforge.name" . }}
+      app.kubernetes.io/instance: {{ .Release.Name }}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        {{- toYaml .Values.networkPolicy.apiFrom | nindent 8 }}
+      ports:
+        - { protocol: TCP, port: {{ .Values.services.ingest.ports.http }} }
+        - { protocol: TCP, port: {{ .Values.services.ingest.ports.grpc }} }
+        - { protocol: TCP, port: {{ .Values.services.query.ports.http }} }
+    - from:
+        {{- toYaml .Values.networkPolicy.metricsFrom | nindent 8 }}
+      ports:
+        {{- range $svc := list "ingest" "processor" "aggregator" "sink" "query" }}
+        - { protocol: TCP, port: {{ (index $root.Values.services $svc).adminPort }} }
+        {{- end }}
+  egress:
+    - ports:
+        - { protocol: UDP, port: 53 }
+        - { protocol: TCP, port: 53 }
+    - ports:
+        {{- range .Values.networkPolicy.egress.kafkaPorts }}
+        - { protocol: TCP, port: {{ . }} }
+        {{- end }}
+      {{- with .Values.networkPolicy.egress.kafkaCIDRs }}
+      to:
+        {{- range . }}
+        - ipBlock: { cidr: {{ . | quote }} }
+        {{- end }}
+      {{- end }}
+    - ports:
+        {{- range .Values.networkPolicy.egress.postgresPorts }}
+        - { protocol: TCP, port: {{ . }} }
+        {{- end }}
+      {{- with .Values.networkPolicy.egress.postgresCIDRs }}
+      to:
+        {{- range . }}
+        - ipBlock: { cidr: {{ . | quote }} }
+        {{- end }}
+      {{- end }}
+{{- end }}
+{{- if .Values.serviceMonitor.enabled }}
+{{- range $svc := list "ingest" "processor" "aggregator" "sink" "query" }}
+{{- if (index $root.Values.services $svc).enabled }}
+---
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: {{ include "streamforge.fullname" $root }}-{{ $svc }}
+  labels:
+    {{- include "streamforge.labels" $root | nindent 4 }}
+    {{- with $root.Values.serviceMonitor.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  jobLabel: app.kubernetes.io/component
+  selector:
+    matchLabels:
+      {{- include "streamforge.selectorLabels" (dict "root" $root "svc" $svc) | nindent 6 }}
+  endpoints:
+    - port: admin
+      path: /metrics
+      interval: {{ $root.Values.serviceMonitor.interval }}
+      relabelings:
+        - targetLabel: job
+          replacement: streamforge-{{ $svc }}
+        - targetLabel: traffic
+          replacement: synthetic
+{{- end }}
+{{- end }}
+{{- end }}

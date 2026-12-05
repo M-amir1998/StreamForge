@@ -20,6 +20,7 @@ func Files() map[string][]byte {
 	}
 	for _, s := range Services {
 		out["deploy/observability/prometheus/targets/local-"+s+".json"] = localTargets(s)
+		out["deploy/observability/prometheus/targets-compose/compose-"+s+".json"] = composeTargets(s)
 	}
 	for _, d := range Dashboards() {
 		out["deploy/observability/grafana/dashboards/"+strings.TrimPrefix(d.UID, "sf-")+".json"] = dashboardJSON(d)
@@ -56,6 +57,18 @@ func localTargets(service string) []byte {
 	v := []map[string]any{{
 		"targets": []string{fmt.Sprintf("127.0.0.1:%d", LocalAdminPorts[service])},
 		"labels":  map[string]string{"traffic": "synthetic", "profile": "local"},
+	}}
+	b, _ := json.MarshalIndent(v, "", "  ")
+	return append(b, '\n')
+}
+
+// composeTargets addresses a service by its compose service name; the admin
+// listener keeps its local port inside the container. The compose profile
+// mounts this directory as Prometheus's targets/ (compose.yaml).
+func composeTargets(service string) []byte {
+	v := []map[string]any{{
+		"targets": []string{fmt.Sprintf("%s:%d", service, LocalAdminPorts[service])},
+		"labels":  map[string]string{"traffic": "synthetic", "profile": "compose"},
 	}}
 	b, _ := json.MarshalIndent(v, "", "  ")
 	return append(b, '\n')

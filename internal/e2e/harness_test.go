@@ -26,9 +26,19 @@ var t0 = time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
 
 func waitFor(t *testing.T, what string, timeout time.Duration, cond func() bool) {
 	t.Helper()
+	waitForDetail(t, what, timeout, cond, nil)
+}
+
+// waitForDetail is waitFor that reports detail() (progress at the deadline)
+// when it times out.
+func waitForDetail(t *testing.T, what string, timeout time.Duration, cond func() bool, detail func() string) {
+	t.Helper()
 	deadline := time.Now().Add(timeout)
 	for !cond() {
 		if time.Now().After(deadline) {
+			if detail != nil {
+				t.Fatalf("timed out waiting for %s: %s", what, detail())
+			}
 			t.Fatalf("timed out waiting for %s", what)
 		}
 		time.Sleep(2 * time.Millisecond) // polling an observable condition

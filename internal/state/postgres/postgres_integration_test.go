@@ -312,6 +312,51 @@ func TestExplainPlans(t *testing.T) {
 	}
 }
 
+// TestNoGenericPlanFromAnEmptyTable guards the compose-smoke finding: pgx
+// caches prepared statements, and after five executions PostgreSQL may switch
+// to a generic plan. Built while the inbox is empty and unanalyzed, that plan
+// was a nested loop comparing every inbox row with every key, and it stayed
+// until the first autoanalyze. The store's connections must plan every
+// execution.
+func TestNoGenericPlanFromAnEmptyTable(t *testing.T) {
+	s := openStore(t, freshDB(t, "plancache"))
+	ctx := context.Background()
+	conn, err := s.Pool().Acquire(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Release()
+	var mode string
+	if err := conn.QueryRow(ctx, "SHOW plan_cache_mode").Scan(&mode); err != nil {
+		t.Fatal(err)
+	}
+	if mode != "force_custom_plan" {
+		t.Fatalf("plan_cache_mode = %q, want force_custom_plan", mode)
+	}
+	const lookup = `SELECT i.tenant_id, i.event_id, i.semantic_hash FROM sf_inbox i
+		JOIN unnest($1::text[], $2::text[]) AS u(t, e) ON i.tenant_id = u.t AND i.event_id = u.e
+		WHERE i.stage = $3`
+	for range 8 {
+		rows, err := conn.Query(ctx, lookup, []string{"tenant-a", "tenant-a"}, []string{"e1", "e2"}, "agg")
+		if err != nil {
+			t.Fatal(err)
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var generic, custom int64
+	if err := conn.QueryRow(ctx, `SELECT coalesce(sum(generic_plans), 0), coalesce(sum(custom_plans), 0)
+		FROM pg_prepared_statements WHERE statement LIKE '%unnest($1::text[], $2::text[]) AS u(t, e)%'
+		AND statement NOT LIKE '%pg_prepared_statements%'`).Scan(&generic, &custom); err != nil {
+		t.Fatal(err)
+	}
+	if custom < 8 || generic != 0 {
+		t.Fatalf("after 8 executions: %d custom, %d generic plans; want only custom plans", custom, generic)
+	}
+}
+
 // TestDurability runs in two phases around a database restart
 // (scripts/test/integration.sh durability): "write" commits known state in a
 // dedicated database, "read" verifies it after the restart and drops the

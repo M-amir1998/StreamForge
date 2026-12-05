@@ -1,0 +1,408 @@
+{
+  "$schema": "https://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "required": [
+    "image",
+    "kafka",
+    "postgres",
+    "tokensSecret",
+    "services",
+    "securityContext",
+    "podSecurityContext"
+  ],
+  "properties": {
+    "image": {
+      "type": "object",
+      "required": [
+        "repository"
+      ],
+      "properties": {
+        "repository": {
+          "type": "string",
+          "minLength": 1
+        },
+        "tag": {
+          "type": "string"
+        },
+        "pullPolicy": {
+          "enum": [
+            "Always",
+            "IfNotPresent",
+            "Never"
+          ]
+        }
+      }
+    },
+    "kafka": {
+      "type": "object",
+      "required": [
+        "brokers",
+        "partitions"
+      ],
+      "properties": {
+        "brokers": {
+          "type": "string",
+          "minLength": 1
+        },
+        "partitions": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1024
+        }
+      }
+    },
+    "postgres": {
+      "type": "object",
+      "required": [
+        "dsn",
+        "passwordSecret"
+      ],
+      "properties": {
+        "dsn": {
+          "type": "string",
+          "pattern": "^postgres(ql)?://[^:@/]+@",
+          "description": "no password in the DSN: use passwordSecret"
+        },
+        "analyticsDsn": {
+          "type": "string",
+          "pattern": "^$|^postgres(ql)?://[^:@/]+@"
+        },
+        "passwordSecret": {
+          "type": "object",
+          "required": [
+            "name",
+            "key"
+          ],
+          "properties": {
+            "name": {
+              "type": "string",
+              "minLength": 1
+            },
+            "key": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "additionalProperties": false
+        }
+      }
+    },
+    "tokensSecret": {
+      "type": "object",
+      "required": [
+        "name",
+        "key"
+      ],
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "key": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "additionalProperties": false
+    },
+    "extraEnv": {
+      "type": "object",
+      "propertyNames": {
+        "pattern": "^SF_[A-Z0-9_]+$",
+        "not": {
+          "pattern": "(PASSWORD|TOKEN|SECRET|DSN)"
+        }
+      },
+      "additionalProperties": {
+        "type": [
+          "string",
+          "number",
+          "boolean"
+        ]
+      }
+    },
+    "securityContext": {
+      "type": "object",
+      "properties": {
+        "readOnlyRootFilesystem": {
+          "const": true
+        },
+        "allowPrivilegeEscalation": {
+          "const": false
+        },
+        "privileged": {
+          "const": false
+        }
+      }
+    },
+    "podSecurityContext": {
+      "type": "object",
+      "properties": {
+        "runAsNonRoot": {
+          "const": true
+        }
+      }
+    },
+    "terminationGracePeriodSeconds": {
+      "type": "integer",
+      "minimum": 25
+    },
+    "services": {
+      "type": "object",
+      "required": [
+        "ingest",
+        "processor",
+        "aggregator",
+        "sink",
+        "query"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "ingest": {
+          "type": "object",
+          "required": [
+            "enabled",
+            "replicas",
+            "adminPort",
+            "resources"
+          ],
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "replicas": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 64
+            },
+            "adminPort": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 65535
+            },
+            "ports": {
+              "type": "object",
+              "required": [
+                "http",
+                "grpc"
+              ],
+              "properties": {
+                "http": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 65535
+                },
+                "grpc": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 65535
+                }
+              },
+              "additionalProperties": false
+            },
+            "resources": {
+              "type": "object",
+              "required": [
+                "limits"
+              ],
+              "properties": {
+                "requests": {
+                  "type": "object"
+                },
+                "limits": {
+                  "type": "object",
+                  "required": [
+                    "memory"
+                  ]
+                }
+              }
+            }
+          },
+          "additionalProperties": false
+        },
+        "processor": {
+          "type": "object",
+          "required": [
+            "enabled",
+            "replicas",
+            "adminPort",
+            "resources"
+          ],
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "replicas": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 64
+            },
+            "adminPort": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 65535
+            },
+            "resources": {
+              "type": "object",
+              "required": [
+                "limits"
+              ],
+              "properties": {
+                "requests": {
+                  "type": "object"
+                },
+                "limits": {
+                  "type": "object",
+                  "required": [
+                    "memory"
+                  ]
+                }
+              }
+            }
+          },
+          "additionalProperties": false
+        },
+        "aggregator": {
+          "type": "object",
+          "required": [
+            "enabled",
+            "replicas",
+            "adminPort",
+            "resources"
+          ],
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "replicas": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 64
+            },
+            "adminPort": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 65535
+            },
+            "resources": {
+              "type": "object",
+              "required": [
+                "limits"
+              ],
+              "properties": {
+                "requests": {
+                  "type": "object"
+                },
+                "limits": {
+                  "type": "object",
+                  "required": [
+                    "memory"
+                  ]
+                }
+              }
+            }
+          },
+          "additionalProperties": false
+        },
+        "sink": {
+          "type": "object",
+          "required": [
+            "enabled",
+            "replicas",
+            "adminPort",
+            "resources"
+          ],
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "replicas": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 64
+            },
+            "adminPort": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 65535
+            },
+            "resources": {
+              "type": "object",
+              "required": [
+                "limits"
+              ],
+              "properties": {
+                "requests": {
+                  "type": "object"
+                },
+                "limits": {
+                  "type": "object",
+                  "required": [
+                    "memory"
+                  ]
+                }
+              }
+            }
+          },
+          "additionalProperties": false
+        },
+        "query": {
+          "type": "object",
+          "required": [
+            "enabled",
+            "replicas",
+            "adminPort",
+            "resources"
+          ],
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "replicas": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 64
+            },
+            "adminPort": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 65535
+            },
+            "ports": {
+              "type": "object",
+              "required": [
+                "http"
+              ],
+              "properties": {
+                "http": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 65535
+                }
+              },
+              "additionalProperties": false
+            },
+            "resources": {
+              "type": "object",
+              "required": [
+                "limits"
+              ],
+              "properties": {
+                "requests": {
+                  "type": "object"
+                },
+                "limits": {
+                  "type": "object",
+                  "required": [
+                    "memory"
+                  ]
+                }
+              }
+            }
+          },
+          "additionalProperties": false
+        }
+      }
+    }
+  }
+}

@@ -10,9 +10,14 @@ It is not a production topology.
 |---------|----------|----------|
 | `core` | Kafka 4.4.0 (KRaft, combined broker + controller) | milestone 5 |
 | `state` | PostgreSQL 18.7 (alpine, pinned by digest) | milestone 8 |
+| `app` | the five services as containers (`streamforge:dev`, built from the `Dockerfile`) | milestone 16 |
+| `observability` | Prometheus v3.13.5 and Grafana 13.2.7, provisioned from generated files | milestone 16 |
 
-ClickHouse and the observability stack join in later milestones as separate profiles, so a
-contributor can run only what a task needs.
+Each profile adds only what a task needs: the integration tests and the benchmarks use `core` and
+`state` with the services as host processes. There is no ClickHouse profile; the analytical projection
+runs on PostgreSQL. The container profiles, their limits and their measured footprint are in
+[deployment profiles](../deploy/profiles.md); `scripts/dev/compose-smoke.sh` brings all four up in a
+separate project and tears them down.
 
 ## PostgreSQL (`state` profile)
 
@@ -40,9 +45,8 @@ while the app, e2e and state integration tests ran.
 | kafka | 1 GiB | 541 MiB | removed with the project (`down -v`) |
 | postgres | 512 MiB | 84 MiB | 160 MiB (64 MiB WAL) |
 
-The Go services ran as host processes inside the tests and are not included. Profiles C–E
-(analytics, observability, Kubernetes) are not built yet; their figures will be measured when
-they exist, not estimated here.
+The Go services ran as host processes inside the tests and are not included. The container profiles
+(`app`, `observability`) were measured separately; see [deployment profiles](../deploy/profiles.md).
 
 ## Network exposure
 

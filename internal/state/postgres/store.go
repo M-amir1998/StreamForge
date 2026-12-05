@@ -106,6 +106,14 @@ func Open(ctx context.Context, cfg Config) (*Store, error) {
 	pc.MaxConns, pc.MaxConnLifetime = cfg.MaxConns, cfg.MaxConnLifetime
 	pc.ConnConfig.ConnectTimeout = 5 * time.Second
 	pc.ConnConfig.RuntimeParams["application_name"] = "streamforge"
+	// pgx caches prepared statements, and after five executions PostgreSQL may
+	// keep a generic plan. One built while a table is still empty and
+	// unanalyzed (a fresh deployment) can be a nested loop over the whole table
+	// for every key of an unnest batch: measured at 381 ms for 200 keys against
+	// 15,000 inbox rows, 0.5–2.6 s under load, until the first autoanalyze
+	// replaces it. Custom plans see the arrays and the table's current size;
+	// planning costs well under a millisecond per batch.
+	pc.ConnConfig.RuntimeParams["plan_cache_mode"] = "force_custom_plan"
 	if cfg.ReadOnly {
 		pc.ConnConfig.RuntimeParams["default_transaction_read_only"] = "on"
 	}

@@ -1,0 +1,159 @@
+{{- $root := . -}}
+{{- range $svc := list "ingest" "processor" "aggregator" "sink" "query" }}
+{{- $s := index $root.Values.services $svc }}
+{{- if $s.enabled }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "streamforge.fullname" $root }}-{{ $svc }}
+  labels:
+    {{- include "streamforge.labels" $root | nindent 4 }}
+    app.kubernetes.io/component: {{ $svc }}
+spec:
+  replicas: {{ $s.replicas }}
+  revisionHistoryLimit: 3
+  selector:
+    matchLabels:
+      {{- include "streamforge.selectorLabels" (dict "root" $root "svc" $svc) | nindent 6 }}
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 1
+      maxSurge: 0
+  template:
+    metadata:
+      labels:
+        {{- include "streamforge.selectorLabels" (dict "root" $root "svc" $svc) | nindent 8 }}
+        {{- with $root.Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- with $root.Values.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    spec:
+      serviceAccountName: {{ include "streamforge.serviceAccountName" $root }}
+      automountServiceAccountToken: {{ $root.Values.serviceAccount.automountToken }}
+      terminationGracePeriodSeconds: {{ $root.Values.terminationGracePeriodSeconds }}
+      securityContext:
+        {{- toYaml $root.Values.podSecurityContext | nindent 8 }}
+      {{- with $root.Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: {{ $svc }}
+          image: {{ include "streamforge.image" $root | quote }}
+          imagePullPolicy: {{ $root.Values.image.pullPolicy }}
+          args: ["serve", {{ $svc | quote }}, "-config", "/etc/streamforge/{{ $svc }}.json"]
+          securityContext:
+            {{- toYaml $root.Values.securityContext | nindent 12 }}
+          env:
+            - name: SF_ALLOW_PUBLIC_BIND
+              value: "true"
+            - name: SF_ADMIN_ADDR
+              value: "0.0.0.0:{{ $s.adminPort }}"
+            - name: SF_KAFKA_BROKERS
+              value: {{ $root.Values.kafka.brokers | quote }}
+            - name: SF_TOPIC_PARTITIONS
+              value: {{ $root.Values.kafka.partitions | quote }}
+            - name: SF_DISK_PATH
+              value: "/tmp"
+            {{- if eq $svc "ingest" }}
+            - name: SF_INGEST_HTTP_ADDR
+              value: "0.0.0.0:{{ $s.ports.http }}"
+            - name: SF_INGEST_GRPC_ADDR
+              value: "0.0.0.0:{{ $s.ports.grpc }}"
+            {{- end }}
+            {{- if eq $svc "query" }}
+            - name: SF_QUERY_HTTP_ADDR
+              value: "0.0.0.0:{{ $s.ports.http }}"
+            {{- end }}
+            {{- if include "streamforge.usesPostgres" $svc }}
+            - name: SF_POSTGRES_DSN
+              value: {{ $root.Values.postgres.dsn | quote }}
+            - name: SF_POSTGRES_PASSWORD_FILE
+              value: /run/secrets/streamforge/postgres-password
+            - name: SF_ANALYTICS_POSTGRES_DSN
+              value: {{ $root.Values.postgres.analyticsDsn | default $root.Values.postgres.dsn | quote }}
+            - name: SF_ANALYTICS_POSTGRES_PASSWORD_FILE
+              value: /run/secrets/streamforge/postgres-password
+            {{- end }}
+            {{- if include "streamforge.usesTokens" $svc }}
+            - name: SF_TOKENS_FILE
+              value: /run/secrets/streamforge/tokens.json
+            {{- end }}
+            {{- range $k, $v := $root.Values.extraEnv }}
+            - name: {{ $k }}
+              value: {{ $v | quote }}
+            {{- end }}
+          ports:
+            - name: admin
+              containerPort: {{ $s.adminPort }}
+            {{- if eq $svc "ingest" }}
+            - name: http
+              containerPort: {{ $s.ports.http }}
+            - name: grpc
+              containerPort: {{ $s.ports.grpc }}
+            {{- end }}
+            {{- if eq $svc "query" }}
+            - name: http
+              containerPort: {{ $s.ports.http }}
+            {{- end }}
+          startupProbe:
+            httpGet: { path: /readyz, port: admin }
+            {{- toYaml $root.Values.probes.startup | nindent 12 }}
+          readinessProbe:
+            httpGet: { path: /readyz, port: admin }
+            {{- toYaml $root.Values.probes.readiness | nindent 12 }}
+          livenessProbe:
+            httpGet: { path: /healthz, port: admin }
+            {{- toYaml $root.Values.probes.liveness | nindent 12 }}
+          resources:
+            {{- toYaml $s.resources | nindent 12 }}
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            {{- if or (include "streamforge.usesPostgres" $svc) (include "streamforge.usesTokens" $svc) }}
+            - name: secrets
+              mountPath: /run/secrets/streamforge
+              readOnly: true
+            {{- end }}
+      volumes:
+        - name: tmp
+          emptyDir: { sizeLimit: 64Mi }
+        {{- if or (include "streamforge.usesPostgres" $svc) (include "streamforge.usesTokens" $svc) }}
+        - name: secrets
+          projected:
+            defaultMode: 0440
+            sources:
+              {{- if include "streamforge.usesPostgres" $svc }}
+              - secret:
+                  name: {{ $root.Values.postgres.passwordSecret.name }}
+                  items:
+                    - key: {{ $root.Values.postgres.passwordSecret.key }}
+                      path: postgres-password
+              {{- end }}
+              {{- if include "streamforge.usesTokens" $svc }}
+              - secret:
+                  name: {{ $root.Values.tokensSecret.name }}
+                  items:
+                    - key: {{ $root.Values.tokensSecret.key }}
+                      path: tokens.json
+              {{- end }}
+        {{- end }}
+      {{- with $root.Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $root.Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $root.Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- end }}
+{{- end }}

@@ -1,0 +1,12 @@
+StreamForge {{ .Values.image.tag | default .Chart.AppVersion }} in namespace {{ .Release.Namespace }}.
+
+Before the pods become ready, these Secrets must exist (the chart never creates them):
+  {{ .Values.postgres.passwordSecret.name }} (key {{ .Values.postgres.passwordSecret.key }}): the PostgreSQL password
+  {{ .Values.tokensSecret.name }} (key {{ .Values.tokensSecret.key }}): hashed tokens from `streamforge auth gen-token`
+
+Kafka: {{ .Values.kafka.brokers }} ({{ .Values.kafka.partitions }} partitions per topic; each service creates missing topics and never repartitions).
+APIs (ClusterIP only, no Ingress):
+  ingest  {{ include "streamforge.fullname" . }}-ingest:{{ .Values.services.ingest.ports.http }} (HTTP), :{{ .Values.services.ingest.ports.grpc }} (gRPC)
+  query   {{ include "streamforge.fullname" . }}-query:{{ .Values.services.query.ports.http }}
+
+Readiness reports dependencies; liveness only the process, so a broker or database outage makes pods not ready, not restarted.

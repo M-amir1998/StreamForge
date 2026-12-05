@@ -32,6 +32,7 @@ func commands() map[string]command {
 	return map[string]command{
 		"version":    {"print build metadata", runVersion},
 		"doctor":     {"run read-only environment checks", runDoctor},
+		"health":     {"health [-url http://127.0.0.1:<port>/readyz] (probe an admin endpoint; for container health checks)", runHealth},
 		"storage":    {"storage status | clean [--dry-run|--yes]", runStorage},
 		"schema":     {"schema list | validate [-tenant t] file.json...", runSchema},
 		"demo":       {"demo native [-events n -seed s ...] (in-process pipeline demo)", runDemo},

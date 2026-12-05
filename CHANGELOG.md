@@ -140,6 +140,19 @@ All notable changes are recorded here. The project has not made a release yet.
   lost, but 132 on-time events were judged late after a partition stalled for the session timeout.
 - `docs/architecture/state.md`: `out_of_order` + `allowed_lateness` must cover the longest upstream
   partition stall, as study E measured.
+- Container image (`Dockerfile`): static binary on `scratch`, pinned builder, non-root `65532:65532`, needs
+  no writable path; `streamforge health` gives it a health check without a shell.
+- Compose profiles `app` (the five services as hardened containers, secrets as files) and `observability`
+  (Prometheus and Grafana from the generated configuration and dashboards); `scripts/dev/compose-smoke.sh`
+  runs all four profiles in an isolated project, loads them and checks accounting, targets and Grafana.
+- Helm chart `deploy/helm/streamforge` with a values schema that refuses unsafe settings, and
+  `scripts/dev/helm-check.sh` (lint, template, kubeconform from pinned images; no cluster).
+- Jenkins: protobuf consistency, oracle tests, a JSON test report, a bounded native demo with accounting
+  checks (`scripts/test/demo-check.sh`), the image, compose-smoke and Helm stages, history secret scan,
+  and an asset-manifest check; stages that cannot run here fail as `NOT RUN`. See `docs/ci/jenkins.md`.
+- Grafana screenshots of the provisioned dashboards from a compose demo run, recorded in
+  `docs/assets/manifest.json` (`scripts/render/`).
+- Deployment profiles A–E with measured resources: `docs/deploy/profiles.md`.
 
 ### Changed
 - `streamforge_ingest_events_total{outcome="rejected"}` no longer includes broker refusals: they are
@@ -156,6 +169,11 @@ All notable changes are recorded here. The project has not made a release yet.
   a 50-event REST batch -35%, a 500-record aggregator batch -42% (see `docs/benchmarks/results.md`).
 
 ### Fixed
+- PostgreSQL connections force custom plans (`plan_cache_mode=force_custom_plan`). On a fresh database the
+  cached generic plan of the inbox lookup, built while the table was empty, compared every inbox row with
+  every key until the first autoanalyze. In the compose smoke run, 35 lookups took 0.5–2.6 s and one
+  aggregator transaction hit its 5 s timeout and was retried. With the setting there were none.
+- Jenkins' optional ClickHouse stage called a script mode that does not exist; it now fails as `NOT RUN`.
 - Kafka producer: `Produce` waited for every record's acknowledgement regardless of its context. With the
   broker stopped mid-request (failure study F), gateway requests outlived `publish_timeout` and held its
   in-flight slots. It now returns when the context ends, with unacknowledged records reported as ambiguous

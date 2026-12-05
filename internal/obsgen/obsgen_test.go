@@ -39,7 +39,7 @@ func TestGeneratedFilesAreCurrent(t *testing.T) {
 	}
 	// No stale generated file is left behind.
 	files := Files()
-	for _, dir := range []string{"deploy/observability/grafana/dashboards", "deploy/observability/prometheus/targets"} {
+	for _, dir := range []string{"deploy/observability/grafana/dashboards", "deploy/observability/prometheus/targets", "deploy/observability/prometheus/targets-compose"} {
 		es, _ := os.ReadDir(filepath.Join(root, dir))
 		for _, e := range es {
 			if _, ok := files[dir+"/"+e.Name()]; !ok {

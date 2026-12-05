@@ -265,6 +265,19 @@ func aggCommitted(b *memory.Broker) func() bool {
 	}
 }
 
+// aggProgress lists committed/end offsets of the aggregator group per partition.
+func aggProgress(b *memory.Broker) string {
+	s := ""
+	for p := range int32(2) {
+		end := int64(len(b.Records(topics.Normalized, p)))
+		if s != "" {
+			s += ", "
+		}
+		s += fmt.Sprintf("p%d committed %d of %d", p, b.Committed(aggGroup, broker.TopicPartition{Topic: topics.Normalized, Partition: p}), end)
+	}
+	return s
+}
+
 // hookStore runs hooks around Apply for batches containing a target event.
 type hookStore struct {
 	state.Store
@@ -355,7 +368,11 @@ func aggregationScenarios(t *testing.T, open func(t *testing.T) state.Store) {
 		m2 := startAggregatorWith(t, b, store, stage, spec, 1)
 		waitFor(t, "m2 progressing", 5*time.Second, func() bool { return m2.agg.Stats.Applied.Load() > 0 })
 		m3 := startAggregatorWith(t, b, store, stage, spec, 100) // rebalance
-		waitFor(t, "all committed", 30*time.Second, aggCommitted(b))
+		// Timed out once in a full integration run on a loaded machine (not
+		// reproduced in 15 reruns); the detail says where progress stopped.
+		waitForDetail(t, "all committed", 30*time.Second, aggCommitted(b), func() string {
+			return fmt.Sprintf("%s; applied m2 %d, m3 %d", aggProgress(b), m2.agg.Stats.Applied.Load(), m3.agg.Stats.Applied.Load())
+		})
 		m2.stop(t, true)
 		m3.stop(t, true)
 		o.Check(t, store, stage, "tenant-a")

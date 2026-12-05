@@ -7,11 +7,50 @@
 #   docker compose --profile core --profile state up -d   # Kafka + PostgreSQL
 #   docker compose --profile core down       # keep volumes
 #   docker compose --profile core down -v    # also delete this project's volumes
+#
+# Profiles (docs/deploy/profiles.md): core (Kafka), state (PostgreSQL), app
+# (the five services as containers), observability (Prometheus, Grafana).
+#   scripts/dev/compose-smoke.sh             # all four, a short load, checks, then down
 name: ${SF_COMPOSE_PROJECT:-streamforge}
 
 x-logging: &logging
   driver: json-file
   options: { max-size: "10m", max-file: "2" }
+
+x-app: &app
+  profiles: ["app"]
+  image: streamforge:${SF_IMAGE_TAG:-dev}
+  build:
+    context: .
+    args: { VERSION: "${SF_VERSION:-dev}", REVISION: "${SF_REVISION:-unknown}" }
+  restart: "no"
+  mem_limit: 256m
+  cpus: 1.0
+  logging: *logging
+  read_only: true
+  user: "65532:65532"
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  # Longer than every service's shutdown_timeout (at most 20 s), so a stop
+  # drains and commits instead of being killed.
+  stop_grace_period: 30s
+
+x-app-env: &app-env
+  SF_ALLOW_PUBLIC_BIND: "true"
+  SF_KAFKA_BROKERS: "kafka:19093"
+  SF_TOKENS_FILE: /run/secrets/sf-tokens
+
+x-app-pg: &app-pg
+  SF_POSTGRES_DSN: "postgres://streamforge@postgres:5432/streamforge?sslmode=disable"
+  SF_POSTGRES_PASSWORD_FILE: /run/secrets/pg-password
+  SF_ANALYTICS_POSTGRES_DSN: "postgres://streamforge@postgres:5432/streamforge?sslmode=disable"
+  SF_ANALYTICS_POSTGRES_PASSWORD_FILE: /run/secrets/pg-password
+
+x-app-health: &app-health
+  interval: 5s
+  timeout: 3s
+  retries: 24
+  start_period: 10s
 
 services:
   kafka:
@@ -111,10 +150,175 @@ services:
       retries: 20
       start_period: 10s
 
+
+  # ---- Profile "app": the five services as containers (image: Dockerfile) ----
+  # Each runs as a non-root user on a read-only root filesystem, with no Linux
+  # capabilities, small memory and CPU limits, and only the secrets it needs.
+  # Listeners bind all interfaces inside the container (SF_ALLOW_PUBLIC_BIND);
+  # host ports bind to 127.0.0.1 only. Start order: ingest provisions the
+  # topics, the aggregator and sink migrate their schemas, query only reads.
+  ingest:
+    <<: *app
+    command: ["serve", "ingest", "-config", "/etc/streamforge/ingest.json"]
+    environment:
+      <<: *app-env
+      SF_ADMIN_ADDR: "0.0.0.0:9181"
+      SF_INGEST_HTTP_ADDR: "0.0.0.0:8080"
+      SF_INGEST_GRPC_ADDR: "0.0.0.0:8090"
+    secrets: [sf-tokens]
+    ports:
+      - "127.0.0.1:${SF_COMPOSE_INGEST_PORT:-18080}:8080"
+      - "127.0.0.1:${SF_COMPOSE_GRPC_PORT:-18090}:8090"
+      - "127.0.0.1:${SF_COMPOSE_INGEST_ADMIN_PORT:-19181}:9181"
+    healthcheck:
+      <<: *app-health
+      test: ["CMD", "/streamforge", "health", "-q", "-url", "http://127.0.0.1:9181/readyz"]
+    depends_on:
+      kafka: { condition: service_healthy }
+
+  processor:
+    <<: *app
+    command: ["serve", "processor", "-config", "/etc/streamforge/processor.json"]
+    environment:
+      <<: *app-env
+      SF_ADMIN_ADDR: "0.0.0.0:9182"
+    ports:
+      - "127.0.0.1:${SF_COMPOSE_PROCESSOR_ADMIN_PORT:-19182}:9182"
+    healthcheck:
+      <<: *app-health
+      test: ["CMD", "/streamforge", "health", "-q", "-url", "http://127.0.0.1:9182/readyz"]
+    depends_on:
+      ingest: { condition: service_healthy }
+
+  aggregator:
+    <<: *app
+    command: ["serve", "aggregator", "-config", "/etc/streamforge/aggregator.json"]
+    environment:
+      <<: [*app-env, *app-pg]
+      SF_ADMIN_ADDR: "0.0.0.0:9183"
+    secrets: [pg-password]
+    ports:
+      - "127.0.0.1:${SF_COMPOSE_AGGREGATOR_ADMIN_PORT:-19183}:9183"
+    healthcheck:
+      <<: *app-health
+      test: ["CMD", "/streamforge", "health", "-q", "-url", "http://127.0.0.1:9183/readyz"]
+    depends_on:
+      postgres: { condition: service_healthy }
+      processor: { condition: service_healthy }
+
+  sink:
+    <<: *app
+    command: ["serve", "sink", "-config", "/etc/streamforge/sink.json"]
+    environment:
+      <<: [*app-env, *app-pg]
+      SF_ADMIN_ADDR: "0.0.0.0:9184"
+    secrets: [pg-password]
+    ports:
+      - "127.0.0.1:${SF_COMPOSE_SINK_ADMIN_PORT:-19184}:9184"
+    healthcheck:
+      <<: *app-health
+      test: ["CMD", "/streamforge", "health", "-q", "-url", "http://127.0.0.1:9184/readyz"]
+    depends_on:
+      aggregator: { condition: service_healthy }
+
+  query:
+    <<: *app
+    command: ["serve", "query", "-config", "/etc/streamforge/query.json"]
+    environment:
+      <<: [*app-env, *app-pg]
+      SF_ADMIN_ADDR: "0.0.0.0:9185"
+      SF_QUERY_HTTP_ADDR: "0.0.0.0:8081"
+    secrets: [pg-password, sf-tokens]
+    ports:
+      - "127.0.0.1:${SF_COMPOSE_QUERY_PORT:-18081}:8081"
+      - "127.0.0.1:${SF_COMPOSE_QUERY_ADMIN_PORT:-19185}:9185"
+    healthcheck:
+      <<: *app-health
+      test: ["CMD", "/streamforge", "health", "-q", "-url", "http://127.0.0.1:9185/readyz"]
+    depends_on:
+      sink: { condition: service_healthy }
+
+  # ---- Profile "observability": Prometheus and Grafana ----
+  # Prometheus scrapes the app profile's containers by service name
+  # (deploy/observability/prometheus/targets-compose, generated). Grafana
+  # provisions the generated dashboards read-only and allows anonymous viewers
+  # on 127.0.0.1 only; its admin password is a secret file.
+  prometheus:
+    profiles: ["observability"]
+    image: prom/prometheus:v3.13.5@sha256:aafa9d694e6a883c02db516d9f6e5b84e14195f49a2a6456a4cca815edda72b9
+    restart: "no"
+    mem_limit: 512m
+    cpus: 1.0
+    logging: *logging
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=2d
+      - --storage.tsdb.retention.size=256MB
+      - --web.listen-address=:9090
+    volumes:
+      - ./deploy/observability/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./deploy/observability/prometheus/rules:/etc/prometheus/rules:ro
+      - ./deploy/observability/prometheus/targets-compose:/etc/prometheus/targets:ro
+      - prom-data:/prometheus
+    ports:
+      - "127.0.0.1:${SF_COMPOSE_PROMETHEUS_PORT:-19090}:9090"
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:9090/-/ready"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  grafana:
+    profiles: ["observability"]
+    image: grafana/grafana:13.2.7-distroless@sha256:8ab7a89c158ef69de8ed6d7d7a34a2751de9ad2d2d51110546618da5aba19fcc
+    restart: "no"
+    mem_limit: 384m
+    cpus: 1.0
+    logging: *logging
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD__FILE: /run/secrets/grafana-admin-password
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: "Viewer"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES: "false"
+      GF_NEWS_NEWS_FEED_ENABLED: "false"
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      # No plugin downloads at start-up: the bundled plugins are used as they
+      # are. (With auto-update on, Grafana fetched a newer Prometheus plugin,
+      # could not replace the bundled one on the read-only filesystem and was
+      # left without it.)
+      GF_PLUGINS_PREINSTALL_DISABLED: "true"
+      GF_PLUGINS_PREINSTALL_AUTO_UPDATE: "false"
+    secrets: [grafana-admin-password]
+    tmpfs:
+      - /var/lib/grafana:uid=472,gid=0,mode=0770
+      - /tmp
+    volumes:
+      - ./deploy/observability/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./deploy/observability/grafana/dashboards:/var/lib/grafana/dashboards/streamforge:ro
+    ports:
+      - "127.0.0.1:${SF_COMPOSE_GRAFANA_PORT:-13000}:3000"
+    depends_on:
+      prometheus: { condition: service_healthy }
+
 secrets:
   pg-password:
     file: ${SF_POSTGRES_PASSWORD_FILE:-./tmp/pg-password}
+  # Hashed bearer tokens (streamforge auth gen-token); scripts/dev/compose-smoke.sh writes one.
+  sf-tokens:
+    file: ${SF_COMPOSE_TOKENS_FILE:-./tmp/compose/tokens.json}
+  grafana-admin-password:
+    file: ${SF_GRAFANA_PASSWORD_FILE:-./tmp/compose/grafana-admin-password}
 
 volumes:
   kafka-data:
   pg-data:
+  prom-data:

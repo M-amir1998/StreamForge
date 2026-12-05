@@ -1,0 +1,11 @@
+[
+  {
+    "labels": {
+      "profile": "compose",
+      "traffic": "synthetic"
+    },
+    "targets": [
+      "sink:9184"
+    ]
+  }
+]
