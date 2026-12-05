@@ -93,8 +93,11 @@ type frame struct {
 	expect bool // next string token in this object is a key
 }
 
-// checkKeys walks the token stream once. It is bounded by len(data) and MaxJSONDepth.
-func checkKeys(data []byte, topLevel map[string]bool) error {
+// checkKeysTokens walks the token stream of encoding/json once. It is
+// bounded by len(data) and MaxJSONDepth. checkKeys is the fast path; this
+// is its reference (differential fuzz test) and its fallback for malformed
+// input, so syntax errors are reported exactly as before.
+func checkKeysTokens(data []byte, topLevel map[string]bool) error {
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.UseNumber()
 	var stack []*frame

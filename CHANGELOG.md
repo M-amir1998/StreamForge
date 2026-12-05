@@ -128,6 +128,10 @@ All notable changes are recorded here. The project has not made a release yet.
   restricted quarantine topic instead of the DLQ, like the processor's malformed envelopes: no tenant can be
   trusted for them.
 - The analytics projection's database is configured with its own variables (`SF_ANALYTICS_POSTGRES_*`).
+- Strict JSON decoding checks keys with a byte scanner instead of encoding/json's token stream (no allocation for
+  plain keys); the old token walk stays as the fallback for malformed input and as the reference of a differential
+  fuzz test (`FuzzCheckKeysMatches`). Interleaved microbenchmarks: envelope decoding -49%, admission -27..-29%,
+  a 50-event REST batch -35%, a 500-record aggregator batch -42% (see `docs/benchmarks/results.md`).
 
 ### Fixed
 - `analytics reconcile` read the state before the projection, so a pipeline running during reconciliation

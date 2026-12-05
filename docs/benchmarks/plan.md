@@ -65,6 +65,17 @@ Each point reports:
 - CPU seconds per service, from `process_cpu_seconds_total` before and after;
 - the highest container CPU that the sampler saw.
 
+## Addendum (after the A and B runs): optimisation check
+
+Added after Studies A and B had run and the services had been profiled. It is therefore not part of the
+pre-registered matrix.
+
+- **Profile result.** `event.DecodeStrict` was the largest application-level CPU cost in ingest, processor and
+  aggregator. About half of it was the key-check pre-pass.
+- **Change.** That pre-pass was replaced by a byte scanner.
+- **Study A-opt.** Repeats the Study A points at 2000, 3000 and 4000 events/s with the new build, under the same
+  settings, and compares CPU seconds per service and the five criteria.
+
 ## What these runs do not show
 
 - **Capacity of other hardware or deployments.** Everything shares one laptop.
