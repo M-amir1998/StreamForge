@@ -6,7 +6,9 @@ validates the chart without a cluster.
 
 1. Milestone 17: plots and animations from recorded traces (`docs/benchmarks/data/`), README rewrite
    with Mermaid diagrams, ADRs, interview guide, tutorials; every asset in `docs/assets/manifest.json`.
-2. Milestone 18: release validation from a clean clone, final status report, release notes.
+2. Milestone 18: release validation from a clean clone, final status report, release notes. Watch
+   `TestAggregationScenariosPostgres/event_time_late_events_crash_rebalance`: it stalled once in M16
+   and now reports per-partition progress when it times out.
 
 Resume commands:
 

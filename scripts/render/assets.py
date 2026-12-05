@@ -128,7 +128,8 @@ def main():
             w, h = optimize_png(os.path.join(args.src, name + ".png"), dst)
             upsert(m, {
                 "asset": dst, "kind": "measured", "type": "screenshot",
-                "command": f"scripts/render/grafana-screenshots.sh {window['from']} {window['to']}; "
+                "command": f"SF_SMOKE_KEEP=1 scripts/dev/compose-smoke.sh; scripts/render/demo-load.sh; "
+                           f"scripts/render/grafana-screenshots.sh {window['from']} {window['to']}; "
                            f"python scripts/render/assets.py grafana --run {args.run} ...",
                 "run": os.path.basename(args.run.rstrip("/")), "seed": args.seed,
                 "window_utc": [window["from"], window["to"]],

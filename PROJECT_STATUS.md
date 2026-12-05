@@ -22,7 +22,7 @@ Last updated: 2026-12-05. This file is the recovery point for resumed sessions: 
 | 13 | Observability: Prometheus metrics, tracing, log correlation, generated dashboards, SLO rules, 22 alerts, runbooks | done, pushed | cc8d12d, 3f2b18a, db25427, 3d762ca |
 | 14 | Workload driver, microbenchmarks, system-run harness, Studies A and B, profiling-driven decoder optimisation | done, pushed | f124f44, cb34fb8, 664a05c, 3b968a3, 6d802cd, (review fixes) |
 | 15 | Failure studies C–J on the real stack: failpoint, late events, independent oracle, scenario runner; 7 of 8 runs pass, E fails its oracle (no loss; lateness bound shorter than a partition stall) | done, pushed | cfc6123, ff866ef, e52a246, 91427cc, 2b2e7c4, 3de1e86, c36ee58, 5bf2a3a |
-| 16 | Deployment profiles: container image, compose `app` and `observability` profiles with a smoke test, Helm chart (rendered and schema-validated, not installed), Jenkins stages, Grafana screenshots; PostgreSQL plan-cache fix found by the smoke run | done, pushed | (this commit) |
+| 16 | Deployment profiles: container image, compose `app` and `observability` profiles with a smoke test, Helm chart (rendered and schema-validated, not installed), Jenkins stages, Grafana screenshots; PostgreSQL plan-cache fix found by the smoke run | done, pushed | a3884c0, (review fixes) |
 | 17–18 | see docs/development/IMPLEMENTATION_PLAN.md | planned | — |
 
 Each pushed SHA was verified with `git ls-remote origin main` after the push.
@@ -87,6 +87,7 @@ could continue; the user may veto it:
 | M16, before and after pulling `grafana/grafana:13.2.7-distroless` (1.9 GB image) | 24.39 → 23.42 GB (23,261 → 22,334 MiB) |
 | M16, after image builds and three compose smoke runs (Docker VM disk 18.2 GB; build cache 1.16 GB) | 19.99 GB (19,064 MiB) |
 | M16, after clearing the project Go build cache (2.1 GB) | 21.59 GB (20,587 MiB) |
+| M16, after the review gates (Helm-check images `alpine/helm:4.3.2` 145 MB and `ghcr.io/yannh/kubeconform:v0.8.0` 36.6 MB present since the Helm work) | 21.27 GB (20,288 MiB) |
 
 ## Validation evidence (milestone 1)
 
@@ -373,8 +374,9 @@ Details: [deployment profiles](docs/deploy/profiles.md), [Jenkins](docs/ci/jenki
 | demo after the fix: 30 commits and inserts of 0.5–1.3 s, several connections at the same instant (a shared write stall, not investigated); no retries | observed |
 | Helm (`scripts/dev/helm-check.sh`, Helm 4.3.2 and kubeconform v0.8.0 from pinned images): lint, 13 resources valid by default, 20 with replicas (5 ServiceMonitors skipped); 5 unsafe values refused | pass; **never installed on a cluster** |
 | Jenkinsfile: protobuf check, oracle tests, JSON test report, bounded demo with accounting checks, history secret scan, image, compose-smoke, Helm and asset stages; the ClickHouse stage called a script mode that does not exist and now fails as `NOT RUN` | changed; **no Jenkins run** |
-| gates: `scripts/check.sh`, staticcheck with the integration tag, `scripts/test/race.sh` on cmd, obsgen, buildinfo and state/postgres, `scripts/test/fuzz-smoke.sh 10s`, `scripts/test/demo-check.sh`, `scripts/test/promtool.sh`, `python scripts/render/assets.py check` | pass |
-| `scripts/test/integration.sh all` | first run: one subtest timed out (`event_time_late_events_crash_rebalance`, 30 s wait); not reproduced in 15 reruns; second full run: pass. The test now reports progress on timeout |
+| gates: `scripts/check.sh`, staticcheck with the integration tag, `scripts/test/race.sh` (all 41 packages), `scripts/test/fuzz-smoke.sh 10s`, `scripts/test/demo-check.sh`, `scripts/test/promtool.sh`, `python scripts/render/assets.py check`, the Jenkins unit-test lines (47 packages, 56.4% coverage), the integration packages under `-race`, the compose smoke at the Jenkins settings (6,010 = 6,010) | pass |
+| `scripts/test/integration.sh all` | first run: `event_time_late_events_crash_rebalance` made no progress for 30 s after a normal start (a stall, cause unknown); not reproduced in 45 reruns (30 under parallel PostgreSQL load); second full run: pass. The test now reports progress on timeout. **Open** |
+| not run for M16 | Jenkins' extended benchmarks; a Jenkins controller |
 
 ## Blockers / notes
 
@@ -386,3 +388,5 @@ Details: [deployment profiles](docs/deploy/profiles.md), [Jenkins](docs/ci/jenki
 - None blocking. Jenkins server not available locally: CI status is "pending", and the local run of
   every stage's command is the evidence ([jenkins](docs/ci/jenkins.md)).
 - Kubernetes: the Helm chart is linted, rendered and schema-validated, never installed (no cluster).
+- Open intermittent: one 30 s stall in the e2e crash/rebalance subtest with PostgreSQL (M16, see
+  [jenkins](docs/ci/jenkins.md#local-run-of-every-stage)). M18's release gates must pass cleanly.

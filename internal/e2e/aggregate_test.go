@@ -368,8 +368,8 @@ func aggregationScenarios(t *testing.T, open func(t *testing.T) state.Store) {
 		m2 := startAggregatorWith(t, b, store, stage, spec, 1)
 		waitFor(t, "m2 progressing", 5*time.Second, func() bool { return m2.agg.Stats.Applied.Load() > 0 })
 		m3 := startAggregatorWith(t, b, store, stage, spec, 100) // rebalance
-		// Timed out once in a full integration run on a loaded machine (not
-		// reproduced in 15 reruns); the detail says where progress stopped.
+		// Stalled once in a full integration run (M16; not reproduced in 45
+		// reruns); the detail says where progress stops if it happens again.
 		waitForDetail(t, "all committed", 30*time.Second, aggCommitted(b), func() string {
 			return fmt.Sprintf("%s; applied m2 %d, m3 %d", aggProgress(b), m2.agg.Stats.Applied.Load(), m3.agg.Stats.Applied.Load())
 		})

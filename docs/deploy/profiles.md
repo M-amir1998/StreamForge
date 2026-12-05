@@ -108,8 +108,7 @@ was not investigated.
 (`tmp/compose/smoke-20261205T040443Z`):
 
 - 35 executions of the aggregator's inbox lookup took 0.5–2.6 s.
-- One transaction hit the 5 s `tx_timeout` and was retried. Earlier, the processing dashboard had shown
-  these retries.
+- One transaction hit the 5 s `tx_timeout` and was retried.
 - Accounting was still exact.
 
 The cause, reproduced in `psql`:
@@ -158,8 +157,18 @@ need about 1.2 GB of images.
 
 ### Grafana screenshots
 
-These were captured with `scripts/render/grafana-screenshots.sh` (headless Chrome, a throwaway profile under
-`tmp/`) from the compose stack:
+These were captured from the compose stack with `scripts/render/grafana-screenshots.sh`, using headless
+Chrome and a throwaway profile under `tmp/`. `scripts/render/demo-load.sh` drives the load. The run used an
+uncommitted copy of that script with the same steps; the committed copy has not been run as such.
+
+```bash
+SF_SMOKE_KEEP=1 scripts/dev/compose-smoke.sh
+scripts/render/demo-load.sh
+scripts/render/grafana-screenshots.sh 2026-12-05T04:17:30Z 2026-12-05T04:23:00Z   # times from tmp/compose/demo-markers.txt
+scripts/dev/compose-smoke.sh down
+```
+
+The run behind the screenshots:
 
 - the window was 2026-12-05 04:17:30–04:23:00 UTC, on the image with the plan-cache fix;
 - the demo run was `20261205T041751Z-b7b90b`: 240 s at 600 events/s with bursts to 1,500/s every 60 s;
@@ -176,11 +185,12 @@ During this demo, 30 PostgreSQL statements took 0.5–1.3 s, but none was the in
 
 - They were commits and inserts.
 - Several connections stalled at the same instant; for example, four commits of about 1.3 s each ended at
-  04:18:11.86. That looks like a shared write stall in Docker Desktop's VM disk, but it was not
-  investigated further.
+  04:18:11.86. A checkpoint was in progress then: it completed at 04:18:42, writing 3,066 buffers over
+  221 s, and a WAL-triggered one started right after. The stalls' cause was not investigated.
 - They caused no retries and no warnings.
 
-The first screenshots, taken before the fix, showed the aggregator retries described under
+The first screenshots were taken before the fix, on an earlier stack. They also showed aggregator retries.
+That stack's logs were not inspected, so the retries are only likely to have the cause described under
 [smoke test](#smoke-test).
 
 ## Helm chart (profile E)

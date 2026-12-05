@@ -14,8 +14,8 @@ workflows.
   and nothing is downloaded.
 - Docker for the optional Docker stages: race (when there is no C compiler), integration, image, compose
   smoke, Helm.
-- `python3` (standard library only) for the benchmark oracle tests and the asset check. Without it the
-  oracle tests print `SKIPPED`.
+- `python3` (standard library only). The bounded demo's accounting checks need it and fail without it. The
+  asset check needs it too. Without it, the oracle tests print `SKIPPED`.
 - Caches are workspace-local (`.cache/go-build`, `.cache/gomod`) and survive the cleanup. Everything
   else in the workspace is deleted in `post`.
 
@@ -60,33 +60,43 @@ take tens of minutes, need a quiet machine, and are run and reviewed by hand.
 
 ## Local run of every stage
 
-The commands of every stage were run on the development machine. That is Windows 11 with Git Bash, and
-Docker Desktop on WSL2, not a Linux Jenkins agent. These results come from a local run, not from Jenkins.
-They were recorded for the M16 commit; see `PROJECT_STATUS.md` for the dated record.
+For M16, each stage's commands were run by hand on the development machine. That machine runs Windows 11
+with Git Bash and Docker Desktop on WSL2, not a Linux Jenkins agent. These are local results, not a
+Jenkins run. The dated record is in `PROJECT_STATUS.md`.
 
-| Stage | Local result |
-|-------|--------------|
-| Toolchain, static checks, unit tests, security scans | `scripts/check.sh`: passed |
-| Race tests | `scripts/test/race.sh` on the changed packages: passed |
-| Fuzz smoke | `scripts/test/fuzz-smoke.sh 10s`: passed |
-| Build binaries, bounded demo | `scripts/test/demo-check.sh`: four checks ok |
-| Integration, Prometheus rules | `scripts/test/integration.sh all`: the first run failed one subtest (a 30 s wait timed out; see below), the second passed; `scripts/test/promtool.sh`: passed |
-| Compose smoke, Helm | passed; see [deployment profiles](../deploy/profiles.md) |
-| Container image | build, read-only run without capabilities, user `65532:65532`: passed |
-| Visual assets | `assets.py check`: 0 problems |
-| Analytics (ClickHouse), Kubernetes smoke | not run (no adapter, no cluster) |
+| Stage | What ran | Result |
+|-------|----------|--------|
+| Toolchain, static checks, security scans | `scripts/check.sh`: the same checks, plus the protobuf check and gitleaks on history | passed |
+| Unit tests | the stage's exact lines: `go test -count=1 -json -coverprofile=… ./... > results/ci/unit.jsonl`, then `go tool cover` | passed: 47 packages, no failure, 56.4% statement coverage |
+| Unit tests (oracle) | `python scripts/bench/oracle_test.py`, inside `scripts/check.sh` | passed |
+| Race tests | `scripts/test/race.sh`, all packages (no C compiler here, so the container path) | passed: 41 packages |
+| Fuzz smoke | `scripts/test/fuzz-smoke.sh 10s` | passed: 3 targets |
+| Build binaries, bounded demo | `go build -trimpath -o bin/ ./cmd/...`; `scripts/test/demo-check.sh bin/streamforge 5000` | passed: 4 checks ok |
+| Integration | `scripts/test/integration.sh` (`all`) | first run: one subtest timed out (see below); second run: passed |
+| Integration (race) | the stage's second line, verbatim: the integration packages under `-race` in the compose network | passed |
+| Prometheus rules | `scripts/test/promtool.sh` | passed |
+| Container image | the stage's three commands, with a local tag | passed |
+| Compose deployment smoke | `SF_SMOKE_RATE=300 SF_SMOKE_DURATION=20s scripts/dev/compose-smoke.sh`, with `SF_SMOKE_RESERVE_GIB=18` for the low disk (see `PROJECT_STATUS.md`) | passed: 6,010 accepted, 6,010 processed |
+| Helm | `scripts/dev/helm-check.sh` | passed |
+| Visual assets | `python scripts/render/assets.py check` (`python3` is the Windows Store alias here) | passed: 0 problems |
+| Benchmarks (extended) | — | **not run** for M16 |
+| Analytics (ClickHouse), Kubernetes smoke | — | not run: no adapter, no cluster |
 
 **Intermittent failure.** In the first full integration run,
 `TestAggregationScenariosPostgres/event_time_late_events_crash_rebalance` timed out waiting for every
-offset to be committed: 30 s, where it normally takes 8–15 s. The machine was more loaded than usual: the
-state-store package took 79 s, against 34–43 s in later runs.
+offset to be committed. It ran about 9.5 s before that wait, which is normal for the whole subtest,
+and then made no progress for 30 s. A slower machine does not explain that, so it looks like a stall.
+(The state-store package also took 79 s in that run, against 34–43 s later; that is noted, not
+explained.)
 
 It did not fail again:
 
 - 12 reruns of the subtest alone;
 - 3 runs alongside the heaviest PostgreSQL packages;
-- a second full integration run.
+- 30 runs while those packages ran in a loop;
+- a second full integration run;
+- the integration packages under `-race`.
 
 The plan-cache change was ruled out: with and without it, the subtest took 12.6–14.8 s. The cause is not
-known. The test now reports each partition's committed and end offsets, and what each member applied,
-when the wait times out, so a recurrence shows where progress stopped.
+known, and it stays open. The test now reports each partition's committed and end offsets, and what
+each member applied, when the wait times out, so a recurrence shows where progress stopped.
