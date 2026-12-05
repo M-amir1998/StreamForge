@@ -82,7 +82,8 @@ SF_LOAD_TOKENS_FILE=tmp/compose/load-tokens.json "$BIN" load -url "http://127.0.
   -tokens-file tmp/compose/load-tokens.json -gateway-config configs/local/ingest.json \
   -rate "${SF_SMOKE_RATE:-500}" -duration "${SF_SMOKE_DURATION:-30s}" -warmup 5s -batch 10 -in-flight 64 \
   -sources 8 -entities 16 -seed 1 -tenants tenant-a -reserve-gib "$reserve" \
-  -label profile=compose -label smoke=1 >"$OUT/load.out" 2>&1
+  -label profile=compose -label smoke=1 >"$OUT/load.out" 2>&1 ||
+  { cat "$OUT/load.out" >&2; echo "load step failed; the stack is still running: scripts/dev/compose-smoke.sh down" >&2; exit 1; }
 run=$(sed -n 's/^  results in //p' "$OUT/load.out" | tail -1 | tr '\\' '/')
 cat "$OUT/load.out"
 echo "$run" >"$OUT/run.txt"

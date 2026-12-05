@@ -111,18 +111,20 @@ Integration tests against a real broker and database: `scripts/test/integration.
 
 ```bash
 TOKEN=$(sed -E 's/.*"tenant-a":"([^"]+)".*/\1/' tmp/compose/load-tokens.json)   # written by compose-smoke.sh
+NOW=$(date -u +%Y-%m-%dT%H:%M:%SZ)   # the gateway refuses event times more than 30 days old
 curl -s -X POST http://127.0.0.1:18080/v1/events \
   -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
   -d '{"event_id":"evt-0001","source_id":"sensor-gw-1","event_type":"device.temperature","schema_version":1,
-       "event_time":"2026-01-15T10:00:05Z","payload":{"device_id":"dev-42","value":71.6,"unit":"F"}}'
+       "event_time":"'"$NOW"'","payload":{"device_id":"dev-42","value":71.6,"unit":"F"}}'
 ```
 
 ```json
-{"result":{"event_id":"evt-0001","outcome":"accepted","partition":2,"offset":41}}
+{"result":{"event_id":"evt-0001","outcome":"accepted","partition":3,"offset":9371}}
 ```
 
-`202` means the broker acknowledged the event. The response shape is from
-[the OpenAPI spec](api/openapi/streamforge.v1.yaml); partition and offset vary. Invalid input gets `422`
+`202` means the broker acknowledged the event. That response is from a run against the compose stack;
+partition and offset vary. Sending the same `event_id` again is accepted too: the aggregator's inbox, not the
+gateway, removes the duplicate. Invalid input gets `422`
 with a field-level code. Overload gets `429` or `503` with `Retry-After`. A publish timeout gets `504`, a
 retryable error: the outcome is unknown, so resend with the same ID. [API reference](docs/api.md).
 
@@ -185,6 +187,7 @@ Image: 38 MB, `scratch`, non-root, read-only root filesystem. Details and measur
   ([details](docs/ci/jenkins.md#local-runs-of-the-stage-commands)).
 - All measurements come from one shared laptop.
 
+Release: [v0.1.0-rc.1](docs/release/v0.1.0-rc.1.md), a pre-release validated from a fresh clone.
 Status and evidence per milestone: [PROJECT_STATUS.md](PROJECT_STATUS.md). Learning material:
 [interview guide](docs/interview/README.md).
 

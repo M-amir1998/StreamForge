@@ -1,10 +1,28 @@
 # Changelog
 
-All notable changes are recorded here. The project has not made a release yet.
+All notable changes are recorded here.
 
 ## [Unreleased]
 
-### Added
+## [0.1.0-rc.1] - 2026-12-05
+
+First pre-release. Tested versus planned features, and the evidence for each, are in the
+[release report](docs/release/v0.1.0-rc.1.md). Not built: the ClickHouse projection (the analytical
+projection runs on PostgreSQL). Not run: a Jenkins controller, a Helm install on a cluster. Open: one
+intermittent end-to-end stall. Study E failed its oracle (documented).
+
+### Fixed (release validation)
+- README and API reference: the one-event `curl` example used a fixed `event_time` older than the gateway's
+  30-day limit and got `422`; it now sends the current time. The README shows the response of a real run.
+- `scripts/dev/compose-smoke.sh` prints the load generator's refusal (for example a disk-reserve shortfall)
+  instead of exiting 1 silently.
+- `scripts/render/plots.py` no longer marks a plot `-dirty` because the previous plot was just written.
+
+### Added (release validation)
+- Release report `docs/release/v0.1.0-rc.1.md`: fresh-clone gate results, feature matrix, versions,
+  resources and Git checks.
+
+### Added (milestones 1-17)
 - Go module, `streamforge` CLI with `version`, `doctor`, `storage status|clean`.
 - Storage guard with per-area budgets, free-disk reserve, symlink-safe dry-run cleanup.
 - Event contracts: envelope, strict JSON decoding (duplicate/case-variant keys rejected), schema registry with
@@ -164,7 +182,7 @@ All notable changes are recorded here. The project has not made a release yet.
 - `scripts/test/doc_links.py`: relative links and heading anchors of every Markdown file are checked in
   `scripts/check.sh` and Jenkins.
 
-### Changed
+### Changed (milestones 1-17)
 - `streamforge_ingest_events_total{outcome="rejected"}` no longer includes broker refusals: they are
   `outcome="unavailable"` (retryable), so invalid input and service failures are told apart.
 - Service logs write times in UTC.
@@ -178,7 +196,7 @@ All notable changes are recorded here. The project has not made a release yet.
   fuzz test (`FuzzCheckKeysMatches`). Interleaved microbenchmarks: envelope decoding -49%, admission -27..-29%,
   a 50-event REST batch -35%, a 500-record aggregator batch -42% (see `docs/benchmarks/results.md`).
 
-### Fixed
+### Fixed (milestones 1-17)
 - PostgreSQL connections force custom plans (`plan_cache_mode=force_custom_plan`). On a fresh database the
   cached generic plan of the inbox lookup, built while the table was empty, compared every inbox row with
   every key until the first autoanalyze. In the compose smoke run, 35 lookups took 0.5–2.6 s and one
@@ -195,5 +213,5 @@ All notable changes are recorded here. The project has not made a release yet.
   could be reported as divergence (`ahead`, `extra`); it now reads the projection first, and live progress
   shows up only as lag.
 
-### Security
+### Security (milestones 1-17)
 - `golang.org/x/net` raised to v0.62.0 (from the version pulled in by gRPC) to clear govulncheck findings.

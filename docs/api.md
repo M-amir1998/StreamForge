@@ -63,15 +63,18 @@ Request-level refusals: 401, 403, 413 `body_too_large` or `batch_too_large`, 415
 listed in the OpenAPI `ErrorBody` schema and explained in [ingestion](architecture/ingestion.md).
 
 ```bash
+NOW=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 curl -sS -X POST http://127.0.0.1:8080/v1/events \
   -H "Authorization: Bearer $(cat tmp/ingest-token)" -H 'Content-Type: application/json' \
   -d '{"event_id":"evt-0001","source_id":"sensor-gw-1","event_type":"device.temperature","schema_version":1,
-       "event_time":"2026-01-15T10:00:05Z","payload":{"device_id":"dev-42","value":71.6,"unit":"F"}}'
+       "event_time":"'"$NOW"'","payload":{"device_id":"dev-42","value":71.6,"unit":"F"}}'
 ```
 
-The body is the example from the OpenAPI file. `tmp/ingest-token` stands for wherever you stored a token with
-the `ingest` scope. Note that the gateway refuses event times more than 30 days old
-(`max_past_age`), so replace the date with a recent one.
+The body is the example from the OpenAPI file with the current time as `event_time`: the gateway refuses
+event times more than 30 days old (`max_past_age`), and the OpenAPI example's fixed date
+(2026-01-15) is now older than that. `tmp/ingest-token` stands for wherever you stored a token with the
+`ingest` scope. Against the compose stack (port 18080, token from `tmp/compose/load-tokens.json`) this returned
+`202` with `{"result":{"event_id":"evt-0001","outcome":"accepted","partition":3,"offset":9371}}`.
 
 ### gRPC
 

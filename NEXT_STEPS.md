@@ -1,13 +1,20 @@
 # Next steps
 
-Milestones 16 and 17 are done. M17: [README](README.md), [ADRs](docs/adr/README.md), [interview guide](docs/interview/README.md). M16: [deployment profiles](docs/deploy/profiles.md), [Jenkins](docs/ci/jenkins.md).
-`scripts/dev/compose-smoke.sh` runs every compose profile and tears it down; `scripts/dev/helm-check.sh`
-validates the chart without a cluster.
+All 18 milestones are done. The pre-release `v0.1.0-rc.1` was validated from a fresh clone; see the
+[release report](docs/release/v0.1.0-rc.1.md) and [PROJECT_STATUS](PROJECT_STATUS.md#validation-evidence-milestone-18).
 
-1. Milestone 18: release validation from a clean clone, final status report, release notes. Watch
-   `TestAggregationScenariosPostgres/event_time_late_events_crash_rebalance`: it stalled once in M16
-   and now reports per-partition progress when it times out. Run the README's `curl` example against
-   the compose stack and record the real response (its shape is taken from the OpenAPI spec so far).
+Open work, in priority order:
+
+1. The intermittent stall of `TestAggregationScenariosPostgres/event_time_late_events_crash_rebalance`
+   (once in M16; clean in 45 reruns and in the M18 run). On a timeout the test now prints per-partition
+   progress. Keep that output when it happens again.
+2. Run the Jenkinsfile on a real Jenkins controller and record the result in [Jenkins](docs/ci/jenkins.md).
+3. ClickHouse projection (P1), when the disk allows its image: the mapping is in
+   [analytics](docs/architecture/analytics.md#what-a-clickhouse-backend-changes).
+4. Confirm in a normal browser that the four Mermaid diagrams listed in the release report render on
+   GitHub (the headless check was inconclusive).
+5. Optional, by the owner: a GitHub Release page for the tag, marked as a pre-release, for example
+   `gh release create v0.1.0-rc.1 --prerelease --title "StreamForge v0.1.0-rc.1" --notes-file docs/release/v0.1.0-rc.1.md`.
 
 Resume commands:
 

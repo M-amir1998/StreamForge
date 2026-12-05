@@ -31,6 +31,10 @@ go run ./cmd/streamforge doctor        # read-only environment checks
 go run ./cmd/streamforge help          # every command
 ```
 
+`doctor` exits non-zero if any check fails. On a host with less free disk than the 30 GiB reserve it
+reports `fail  disk ... headroom=-0.2GiB` (as in the M18 clean-clone run); steps 1 and 2 still work, and
+step 3 needs the reserve lowered explicitly (below).
+
 `streamforge` is not installed on `PATH`. Use `go run ./cmd/streamforge`, or build once with
 `go build -o bin/ ./cmd/streamforge` and call `bin/streamforge`.
 
@@ -104,7 +108,8 @@ SF_SMOKE_KEEP=1 scripts/dev/compose-smoke.sh
 The smoke script uses its own compose project (`streamforge-smoke`). It:
 
 1. refuses to start if free disk is below the reserve: `SF_SMOKE_RESERVE_GIB`, else `SF_BENCH_RESERVE_GIB`,
-   else 30 GiB. Lower it explicitly if you accept less headroom;
+   else 30 GiB. Lower it explicitly if you accept less headroom. The load generator checks the same reserve
+   again after the image build; if it refuses, the script prints why, exits 1 and leaves the stack running;
 2. builds `bin/streamforge` and the `streamforge:dev` image;
 3. writes tokens for `tenant-a` into `tmp/compose/` (an ingest token, and an admin token with the `admin`
    and `query` scopes in `tmp/compose/admin-token`) and a Grafana admin password;

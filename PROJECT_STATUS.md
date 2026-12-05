@@ -23,8 +23,8 @@ Last updated: 2026-12-05. This file is the recovery point for resumed sessions: 
 | 14 | Workload driver, microbenchmarks, system-run harness, Studies A and B, profiling-driven decoder optimisation | done, pushed | f124f44, cb34fb8, 664a05c, 3b968a3, 6d802cd, (review fixes) |
 | 15 | Failure studies C–J on the real stack: failpoint, late events, independent oracle, scenario runner; 7 of 8 runs pass, E fails its oracle (no loss; lateness bound shorter than a partition stall) | done, pushed | cfc6123, ff866ef, e52a246, 91427cc, 2b2e7c4, 3de1e86, c36ee58, 5bf2a3a |
 | 16 | Deployment profiles: container image, compose `app` and `observability` profiles with a smoke test, Helm chart (rendered and schema-validated, not installed), Jenkins stages, Grafana screenshots; PostgreSQL plan-cache fix found by the smoke run | done, pushed | a3884c0, 5fa9dbe |
-| 17 | Measured plots, README rewrite, architecture docs, threat model, methodology, tutorial, API reference, 12 ADRs, interview guide with 10 exercises, Markdown link check | done, pushed | (this commit) |
-| 18 | Release validation | planned | — |
+| 17 | Measured plots, README rewrite, architecture docs, threat model, methodology, tutorial, API reference, 12 ADRs, interview guide with 10 exercises, Markdown link check | done, pushed | 47c7b35, 3508ae6 |
+| 18 | Release validation from a fresh clone of 3508ae6: every required local gate passed; README example fixed; release report; pre-release tag `v0.1.0-rc.1` | done, pushed | (this commit) |
 
 Each pushed SHA was verified with `git ls-remote origin main` after the push.
 
@@ -66,6 +66,8 @@ could continue; the user may veto it:
   so they ran with `SF_SMOKE_RESERVE_GIB=18` and `-reserve-gib 18`. One demo was refused at 17.8 GiB.
   The project Go build cache (2.1 GB, `go clean -cache` with the project-local `GOCACHE`) was cleared to
   make room. Docker's VM disk only grows, so space freed inside Docker does not come back to the host.
+- M18 compose smoke: the first run from the fresh clone stopped because the load generator found 29.9 GiB
+  free, below its 30 GiB default; the rerun used `SF_SMOKE_RESERVE_GIB=20`.
 
 | When | Free on C: |
 |------|-----------|
@@ -89,6 +91,8 @@ could continue; the user may veto it:
 | M16, after image builds and three compose smoke runs (Docker VM disk 18.2 GB; build cache 1.16 GB) | 19.99 GB (19,064 MiB) |
 | M16, after clearing the project Go build cache (2.1 GB) | 21.59 GB (20,587 MiB) |
 | M16, after the review gates (Helm-check images `alpine/helm:4.3.2` 145 MB and `ghcr.io/yannh/kubeconform:v0.8.0` 36.6 MB present since the Helm work) | 21.27 GB (20,288 MiB) |
+| M18, before the release gates | 34 GB |
+| M18, after the clean-clone gates (clone and its caches still present) | 29.8 GiB (`doctor`) |
 
 ## Validation evidence (milestone 1)
 
@@ -391,6 +395,31 @@ Details: [deployment profiles](docs/deploy/profiles.md), [Jenkins](docs/ci/jenki
 | Mermaid diagrams | **not rendered locally** (no Mermaid renderer installed); syntax reviewed by reading only |
 | gates: `scripts/check.sh` (incl. link and asset checks, gitleaks), staticcheck with the integration tag, `go vet -tags exercise ./docs/interview/...` | pass |
 
+## Validation evidence (milestone 18)
+
+Release report: [docs/release/v0.1.0-rc.1.md](docs/release/v0.1.0-rc.1.md). Fresh clone of `3508ae6` into a
+scratch directory. `git ls-files --eol` shows one CRLF file, `scripts/check.ps1`, which is set that way by
+`.gitattributes`.
+
+| Check (fresh clone of `3508ae6`) | Result |
+|-------|--------|
+| `go test -count=1 -json ./...` | 388 tests pass, 0 fail, 1 skip (`TestWritePromQLCheckFile`); 41 packages pass, 5 without tests |
+| `go run ./cmd/streamforge demo native`, and `scripts/test/demo-check.sh bin/streamforge 5000` | output identical to the tutorial; accounting checks pass |
+| `scripts/check.sh` | pass: 698 links, 6 assets, govulncheck clean, gitleaks clean on the tree and on 48 commits |
+| staticcheck `-tags integration`; `scripts/test/fuzz-smoke.sh 10s` (3 targets); `scripts/test/promtool.sh` (125 rules); `scripts/dev/helm-check.sh` | pass |
+| `scripts/test/race.sh` | 41 packages pass (package-level), no race reported |
+| `scripts/test/integration.sh all` | all packages pass (package-level), including `event_time_late_events_crash_rebalance`: one more clean run; the stall stays **open** |
+| compose smoke, first run as the tutorial writes it | **exit 1**: the load generator refused at 29.9 GiB free (30 GiB default reserve), and the reason was only in `load.out`. Fixed: the script now prints it |
+| compose smoke with `SF_SMOKE_RESERVE_GIB=20` (`tmp/compose/smoke-20261205T060115Z` in the clone) | pass: healthy in 34 s; 12,500/12,500 accepted at 500/s, p95 51.7 ms; accounting 15,000 = 15,000; 5 targets up; Grafana healthy; idle memory 11–17 MiB per service |
+| `streamforge doctor` in the clone | `fail disk` (29.8 GiB free against 30 GiB): correct for this host; documented in the tutorial |
+| README `curl` example against the stack | **failed as written**: `422 timestamp_out_of_range`, because the fixed `event_time` (2026-01-15) was more than 30 days old. Now uses the current time: `202` `{"result":{"event_id":"evt-0001","outcome":"accepted","partition":3,"offset":9371}}`. A resend of the same ID was also `202` (dedup is in the aggregator's inbox). Same fix in `docs/api.md` |
+| tutorial query examples (`/v1/analytics/windows`, `streamforge query windows`, `pipeline-status`) | `200`, response shape as documented |
+| plots regenerated in the clone | both PNGs byte-identical. The manifest's `source_revision` was `5fa9dbe-dirty`, because writing the first plot marked the tree dirty for the second. Fixed in `plots.py` (ignores `docs/assets`); the fix was applied after the identical-bytes check and recorded `3508ae6` |
+| Mermaid on github.com (headless Chrome screenshots) | the 2 diagrams in the README and the 6 in delivery semantics rendered. The package graph (overview), outbox states (storage model), trust boundaries (threat model) and dependency graph (SLOs) were **not confirmed**: GitHub's viewer failed to load its own script chunk or did not finish. No parse error was seen |
+| release tree (this commit, before committing): `scripts/check.sh` | pass: 717 links, 6 assets, govulncheck and gitleaks clean |
+| release tree: compose smoke with `SF_SMOKE_RESERVE_GIB=20` (`tmp/compose/smoke-20261205T060957Z`, image revision `3508ae6-dirty`, which is this commit's tree) | pass: healthy in 46 s; 12,500/12,500 accepted, p95 30.5 ms; accounting 15,000 = 15,000; 5 targets up; stack removed |
+| history: authors, trailers, workflows, blobs, private strings, `git diff --check` from the root | 48 commits by the owner's account (one GitHub web initial commit); no co-author or tool trailers; no `.github/workflows` ever; largest blob 67 KB; no private paths; whitespace clean |
+
 ## Blockers / notes
 
 - Analytics projection on PostgreSQL, not ClickHouse (spec §16, P1): disk kept the ClickHouse image out during M11, and the
@@ -402,4 +431,7 @@ Details: [deployment profiles](docs/deploy/profiles.md), [Jenkins](docs/ci/jenki
   commands (all but the extended benchmarks and two NOT RUN stages) are the evidence ([jenkins](docs/ci/jenkins.md)).
 - Kubernetes: the Helm chart is linted, rendered and schema-validated, never installed (no cluster).
 - Open intermittent: one 30 s stall in the e2e crash/rebalance subtest with PostgreSQL (M16, see
-  [jenkins](docs/ci/jenkins.md#local-runs-of-the-stage-commands)). M18's release gates must pass cleanly.
+  [jenkins](docs/ci/jenkins.md#local-runs-of-the-stage-commands)). The M18 clean-clone run passed; the cause is
+  still unknown, so it stays open.
+- Release: `v0.1.0-rc.1` is a pre-release. A stable tag needs at least the open stall explained and a
+  Jenkins run; ClickHouse (P1) stays planned unless built.

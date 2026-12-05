@@ -99,7 +99,7 @@
       "kind": "measured",
       "type": "plot",
       "renderer": "matplotlib 3.10.7",
-      "source_revision": "5fa9dbe-dirty",
+      "source_revision": "3508ae6",
       "size_px": [
         935,
         616
@@ -117,7 +117,7 @@
       "kind": "measured",
       "type": "plot",
       "renderer": "matplotlib 3.10.7",
-      "source_revision": "5fa9dbe-dirty",
+      "source_revision": "3508ae6",
       "size_px": [
         880,
         505

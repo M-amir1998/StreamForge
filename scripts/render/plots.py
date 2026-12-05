@@ -44,7 +44,10 @@ def style(ax):
 
 def revision():
     sha = subprocess.run(["git", "rev-parse", "--short", "HEAD"], capture_output=True, text=True).stdout.strip()
-    dirty = subprocess.run(["git", "status", "--porcelain", "--untracked-files=no"], capture_output=True, text=True).stdout.strip()
+    # docs/assets holds this script's own outputs; writing one plot must not
+    # mark the next one as made from a modified tree.
+    dirty = subprocess.run(["git", "status", "--porcelain", "--untracked-files=no", "--", ".", ":(exclude)docs/assets"],
+                           capture_output=True, text=True).stdout.strip()
     return sha + ("-dirty" if dirty else "")
 
 
