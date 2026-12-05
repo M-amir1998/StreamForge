@@ -21,7 +21,7 @@ func TestSummarizeReadsARunDirectory(t *testing.T) {
 		}
 	}
 	cfg, _ := json.Marshal(map[string]any{"run_id": "r1", "labels": map[string]string{"study": "A"},
-		"load": Config{Mode: ModeOpen, Shape: ShapeSteady, Rate: 1000, Batch: 20, InFlight: 64}})
+		"load": Config{Mode: ModeOpen, Shape: ShapeSteady, Rate: 1000, Batch: 20, InFlight: 64, Warmup: 5 * time.Second}})
 	write("config.json", string(cfg))
 	t0 := time.Date(2026, 12, 5, 1, 0, 0, 0, time.UTC)
 	rep := Report{Started: t0, Finished: t0.Add(30 * time.Second), MeasuredSeconds: 25, OfferedRate: 1000, AcceptedRate: 990,
@@ -36,9 +36,11 @@ func TestSummarizeReadsARunDirectory(t *testing.T) {
 	write("scrape-after/processor.prom", "process_cpu_seconds_total 4\n")
 	write("reconciliation.json", `{"settled":true,"settle_wait":"10s","client_accepted":30000,"classes":{"processed":29990},"zero_loss":false}`)
 	write("samples.txt", "2026-12-05T00:59:55Z container streamforge-bench-postgres-1 cpu=180% mem=1MiB\n"+ // before the load
+		"2026-12-05T01:00:04Z container streamforge-bench-postgres-1 cpu=170% mem=1MiB\n"+ // warm-up
 		"2026-12-05T01:00:05Z container streamforge-bench-postgres-1 cpu=55.5% mem=1MiB\n"+
 		"2026-12-05T01:00:10Z container streamforge-bench-postgres-1 cpu=98.25% mem=1MiB\n"+
 		"2026-12-05T01:00:20Z container streamforge-bench-postgres-1 cpu=90% mem=1MiB\n"+
+		"2026-12-05T01:00:29Z container streamforge-bench-postgres-1 cpu=2% mem=1MiB\n"+ // within StatsSpan of load end
 		"2026-12-05T01:00:45Z container streamforge-bench-postgres-1 cpu=1% mem=1MiB\n") // after the load
 	s, err := Summarize(dir)
 	if err != nil {

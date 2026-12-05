@@ -51,9 +51,9 @@ type RunSummary struct {
 	// Goodput: unique IDs processed / (load duration + time to drain).
 	Goodput float64            `json:"goodput"`
 	CPUSecs map[string]float64 `json:"cpu_seconds,omitempty"` // per service, scrape-after minus scrape-before
-	// Container CPU from the sampler's readings inside the load window
+	// Container CPU from the sampler's readings inside the measured window
 	// (percent of one core): median, maximum and number of readings. Readings
-	// taken before the load starts or after it ends are not used.
+	// stamped during warm-up, or within StatsSpan of load end, are not used.
 	ContainerCPU map[string]CPUReadings `json:"container_cpu_in_load,omitempty"`
 }
 
@@ -119,7 +119,9 @@ func Summarize(dir string) (*RunSummary, error) {
 			s.Goodput = float64(s.ProcessedIDs) / total
 		}
 	}
-	s.ContainerCPU = containerCPU(filepath.Join(dir, "samples.txt"), rep.Started, rep.Finished)
+	// The measured window, less the last StatsSpan: a reading stamped at t
+	// describes roughly [t, t+StatsSpan] (docker stats takes about that long).
+	s.ContainerCPU = containerCPU(filepath.Join(dir, "samples.txt"), rep.Started.Add(cfg.Load.Warmup), rep.Finished.Add(-StatsSpan))
 	return s, nil
 }
 
@@ -184,8 +186,13 @@ func (c CPUReadings) String() string {
 	return fmt.Sprintf("%.0f (%.0f, n=%d)", c.Median, c.Max, c.N)
 }
 
+// StatsSpan is how long after its timestamp a container CPU reading may
+// extend. The sampler stamps a line, then runs docker stats.
+const StatsSpan = 2 * time.Second
+
 // containerCPU summarizes the CPU readings per container whose timestamp lies
-// in the load window [from, to] (seconds resolution, as the sampler writes).
+// in [from, to]. Timestamps have second resolution, so a reading stamped in
+// the second that from falls in is excluded.
 func containerCPU(path string, from, to time.Time) map[string]CPUReadings {
 	f, err := os.Open(path)
 	if err != nil {
@@ -200,7 +207,7 @@ func containerCPU(path string, from, to time.Time) map[string]CPUReadings {
 			continue
 		}
 		at, err := time.Parse(time.RFC3339, fields[0])
-		if err != nil || at.Before(from.Truncate(time.Second)) || at.After(to) {
+		if err != nil || at.Before(from) || at.After(to) {
 			continue
 		}
 		name := fields[2]

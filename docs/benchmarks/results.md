@@ -31,18 +31,18 @@ Measured on 2026-12-05. The plan, matrix and pass criteria were committed before
 | drain s | how long `streamforge accounting` waited for the lag to reach zero. It polls once a second and starts about 1 s after the load ends, so 1.0 means drained by the first check |
 | processed / accepted | IDs the state store applied, out of the IDs the gateway accepted (whole run, warm-up included). Equal numbers mean zero loss for that run |
 | CPU s | `process_cpu_seconds_total` of each service, from before the load to after the drain |
-| CPU % in load | container CPU from `docker stats` readings taken every 5–8 s **inside the load window**: median, maximum and number of readings (100% = one core). Kafka is capped at 2 CPUs, PostgreSQL at 1. Each reading covers about one second |
+| CPU % in load | container CPU from `docker stats` readings taken every 5–8 s **inside the measured window** (after warm-up, and stamped at least 2 s before load end, since a reading extends past its timestamp): median, maximum and number of readings (100% = one core). Kafka is capped at 2 CPUs, PostgreSQL at 1. Three readings per point, so the median is a coarse figure |
 
 ## Study A: offered rate
 
 | point | run | offered/s | n req | p50 / p95 / p99 ms | shed | late starts | lag at end proc/agg/sink | drain s | processed / accepted | CPU s ingest/proc/agg/sink | CPU % in load kafka / pg: median (max, n) |
 |---|---|---|---|---|---|---|---|---|---|---|---|
-| rate=250 | 20261205T014553Z-d9b26f | 250 | 625 | 6.0 / 14.8 / 52.2 | 0 | 2 | 210/230/281 (probe age 2.6 s) | 1.0 | 7500 / 7500 | 1.1/2.0/7.2/2.3 | 74 (204, n=4) / 67 (73, n=4) |
-| rate=500 | 20261205T014701Z-4d52cc | 500 | 1250 | 6.1 / 48.1 / 135.2 | 0 | 0 | 110/220/174 (probe age 2.4 s) | 1.0 | 15000 / 15000 | 2.7/5.0/7.5/2.0 | 100 (203, n=5) / 99 (109, n=5) |
-| rate=1000 | 20261205T014812Z-144a45 | 1000 | 2500 | 11.3 / 93.2 / 133.1 | 0 | 9 | 70/160/1238 (probe age 2.4 s) | 1.0 | 30000 / 30000 | 7.5/9.6/10.8/2.6 | 204 (212, n=4) / 103 (104, n=4) |
-| rate=2000 | 20261205T014920Z-7062b6 | 2000 | 5000 | 23.3 / 98.3 / 155.6 | 0 | 35 | 230/355/884 (probe age 2.5 s) | 1.0 | 60000 / 60000 | 12.8/12.9/10.6/1.9 | 204 (205, n=4) / 102 (103, n=4) |
-| rate=3000 | 20261205T015038Z-136bbe | 3000 | 7500 | 17.7 / 143.4 / 299.0 | 0 | 111 | 2375/1626/583 (probe age 2.7 s) | 1.1 | 90010 / 90010 | 14.8/15.6/13.0/2.0 | 207 (211, n=4) / 103 (104, n=4) |
-| rate=4000 | 20261205T015153Z-42ccd0 | 4000 | 10000 | 58.9 / 188.4 / 217.1 | 0 | 114 | 4109/25011/390 (probe age 3.1 s) | 2.1 | 119700 / 119700 | 24.6/19.8/12.5/2.0 | 207 (211, n=4) / 105 (106, n=4) |
+| rate=250 | 20261205T014553Z-d9b26f | 250 | 625 | 6.0 / 14.8 / 52.2 | 0 | 2 | 210/230/281 (probe age 2.6 s) | 1.0 | 7500 / 7500 | 1.1/2.0/7.2/2.3 | 28 (121, n=3) / 67 (68, n=3) |
+| rate=500 | 20261205T014701Z-4d52cc | 500 | 1250 | 6.1 / 48.1 / 135.2 | 0 | 0 | 110/220/174 (probe age 2.4 s) | 1.0 | 15000 / 15000 | 2.7/5.0/7.5/2.0 | 100 (203, n=3) / 99 (104, n=3) |
+| rate=1000 | 20261205T014812Z-144a45 | 1000 | 2500 | 11.3 / 93.2 / 133.1 | 0 | 9 | 70/160/1238 (probe age 2.4 s) | 1.0 | 30000 / 30000 | 7.5/9.6/10.8/2.6 | 207 (212, n=3) / 103 (104, n=3) |
+| rate=2000 | 20261205T014920Z-7062b6 | 2000 | 5000 | 23.3 / 98.3 / 155.6 | 0 | 35 | 230/355/884 (probe age 2.5 s) | 1.0 | 60000 / 60000 | 12.8/12.9/10.6/1.9 | 205 (205, n=3) / 103 (103, n=3) |
+| rate=3000 | 20261205T015038Z-136bbe | 3000 | 7500 | 17.7 / 143.4 / 299.0 | 0 | 111 | 2375/1626/583 (probe age 2.7 s) | 1.1 | 90010 / 90010 | 14.8/15.6/13.0/2.0 | 203 (211, n=3) / 103 (104, n=3) |
+| rate=4000 | 20261205T015153Z-42ccd0 | 4000 | 10000 | 58.9 / 188.4 / 217.1 | 0 | 114 | 4109/25011/390 (probe age 3.1 s) | 2.1 | 119700 / 119700 | 24.6/19.8/12.5/2.0 | 209 (211, n=3) / 104 (106, n=3) |
 
 **Criterion check** (see [plan](plan.md#sustainability-criterion-study-a)):
 
@@ -53,17 +53,21 @@ Measured on 2026-12-05. The plan, matrix and pass criteria were committed before
 | 1000 | 0.4% | yes | 93.2 | 230 ≤ 5,000 | yes | **yes** |
 | 2000 | 0.7% | yes | 98.3 | 585 ≤ 10,000 | yes | **yes** |
 | 3000 | **1.5%** | yes | 143.4 | 4,001 ≤ 15,000 | yes | no (criterion 1) |
-| 4000 | **1.1%** | yes | 188.4 | **29,120 > 20,000** | yes | no (criteria 1, 4) |
+| 4000 | **1.1%** | yes | 188.4 | 29,120 > 20,000 (unresolved: probe 3.1 s old) | yes | no (criterion 1) |
 
 **Result.** The highest sustainable point on this host is **2000 events/s**.
+
+The lag figures were up to 3.1 s old (probe age, see the table notes). At 4000/s that age covers about 12,400
+events, more than the 9,120 by which the lag exceeded its bound, so criterion 4 is unresolved at 4000/s; the
+point fails on criterion 1 regardless.
 
 **What limits the rate.**
 
 - **Containers at their CPU caps.** From 1000 events/s upward, the median in-load reading put PostgreSQL at
-  its 1-CPU cap (102–105%) and Kafka at its 2-CPU cap (204–207%). At 500/s the medians were 99% and
+  its 1-CPU cap (103–104%) and Kafka at its 2-CPU cap (203–209%). At 500/s the medians were 99% and
   100%.
 - **A cap is not by itself the bottleneck.** At the same 1000 events/s, 200-event requests (B1) brought the
-  medians down to 41% for PostgreSQL and 27% for Kafka, and every rate up to 2000/s kept up and drained in about
+  medians down to 72% for PostgreSQL and 22% for Kafka, and every rate up to 2000/s kept up and drained in about
   1 s. The consumers commit whatever has arrived, so while they keep up they commit many small transactions and
   produce many small requests; container CPU then tracks the number of transactions and requests, not the event
   volume. The cost per transaction is what limits throughput (B2), and these readings cannot separate CPU
@@ -84,10 +88,10 @@ Measured on 2026-12-05. The plan, matrix and pass criteria were committed before
 
 | point | run | offered/s | n req | p50 / p95 / p99 ms | shed | late starts | lag at end proc/agg/sink | drain s | processed / accepted | CPU s ingest/proc/agg/sink | CPU % in load kafka / pg: median (max, n) |
 |---|---|---|---|---|---|---|---|---|---|---|---|
-| batch=1 | 20261205T015311Z-325e56 | 1000 | 24650 | 20.5 / 87.0 / 149.5 | 350 | 245 | 303/1036/379 (probe age 3.1 s) | 1.0 | 27832 / 27832 | 20.6/8.3/7.2/2.2 | 207 (210, n=4) / 96 (102, n=4) |
-| batch=10 | 20261205T015419Z-037b9d | 1000 | 2500 | 10.0 / 85.0 / 122.9 | 0 | 3 | 0/95/977 (probe age 2.5 s) | 1.0 | 30000 / 30000 | 7.4/8.2/9.2/2.5 | 189 (212, n=4) / 104 (107, n=4) |
-| batch=50 | 20261205T015527Z-a16c57 | 1000 | 500 | 8.3 / 19.7 / 39.4 | 0 | 0 | 900/1050/956 (probe age 2.7 s) | 1.0 | 30000 / 30000 | 2.2/5.4/10.4/2.4 | 43 (77, n=5) / 89 (107, n=5) |
-| batch=200 | 20261205T015635Z-bdc70b | 1000 | 125 | 17.2 / 28.7 / 35.3 | 0 | 1 | 200/600/105 (probe age 2.4 s) | 0.0 | 30000 / 30000 | 1.9/2.8/6.0/2.6 | 27 (196, n=5) / 41 (76, n=5) |
+| batch=1 | 20261205T015311Z-325e56 | 1000 | 24650 | 20.5 / 87.0 / 149.5 | 350 | 245 | 303/1036/379 (probe age 3.1 s) | 1.0 | 27832 / 27832 | 20.6/8.3/7.2/2.2 | 207 (210, n=3) / 100 (102, n=3) |
+| batch=10 | 20261205T015419Z-037b9d | 1000 | 2500 | 10.0 / 85.0 / 122.9 | 0 | 3 | 0/95/977 (probe age 2.5 s) | 1.0 | 30000 / 30000 | 7.4/8.2/9.2/2.5 | 171 (206, n=3) / 103 (105, n=3) |
+| batch=50 | 20261205T015527Z-a16c57 | 1000 | 500 | 8.3 / 19.7 / 39.4 | 0 | 0 | 900/1050/956 (probe age 2.7 s) | 1.0 | 30000 / 30000 | 2.2/5.4/10.4/2.4 | 33 (43, n=3) / 98 (107, n=3) |
+| batch=200 | 20261205T015635Z-bdc70b | 1000 | 125 | 17.2 / 28.7 / 35.3 | 0 | 1 | 200/600/105 (probe age 2.4 s) | 0.0 | 30000 / 30000 | 1.9/2.8/6.0/2.6 | 22 (27, n=3) / 72 (76, n=3) |
 
 **Batch 1.**
 
@@ -106,10 +110,10 @@ numbers: events are generated when their batch is due.
 
 | point | run | offered/s | n req | p50 / p95 / p99 ms | shed | late starts | lag at end proc/agg/sink | drain s | processed / accepted | CPU s ingest/proc/agg/sink | CPU % in load kafka / pg: median (max, n) |
 |---|---|---|---|---|---|---|---|---|---|---|---|
-| agg_max_batch=16 | 20261205T015750Z-760da2 | 2000 | 5000 | 31.0 / 124.9 / 172.0 | 0 | 21 | 1360/38294/1297 (probe age 2.6 s) | 31.5 | 60000 / 60000 | 12.1/13.4/15.7/5.0 | 203 (204, n=4) / 100 (107, n=4) |
-| agg_max_batch=64 | 20261205T015940Z-346973 | 2000 | 5000 | 36.9 / 92.2 / 114.7 | 0 | 89 | 1440/19014/753 (probe age 4.7 s) | 6.1 | 60000 / 60000 | 13.9/13.5/8.9/2.3 | 192 (210, n=4) / 103 (106, n=4) |
-| agg_max_batch=256 | 20261205T020105Z-67d458 | 2000 | 5000 | 12.7 / 82.9 / 133.1 | 0 | 21 | 320/1224/1473 (probe age 2.5 s) | 1.0 | 60000 / 60000 | 12.4/13.9/12.0/2.8 | 204 (208, n=4) / 103 (106, n=4) |
-| agg_max_batch=500 | 20261205T020212Z-01af87 | 2000 | 5000 | 49.2 / 141.3 / 172.0 | 0 | 27 | 490/1248/774 (probe age 2.5 s) | 1.0 | 60000 / 60000 | 13.9/13.9/11.1/2.2 | 206 (208, n=4) / 104 (105, n=4) |
+| agg_max_batch=16 | 20261205T015750Z-760da2 | 2000 | 5000 | 31.0 / 124.9 / 172.0 | 0 | 21 | 1360/38294/1297 (probe age 2.6 s) | 31.5 | 60000 / 60000 | 12.1/13.4/15.7/5.0 | 203 (204, n=3) / 100 (107, n=3) |
+| agg_max_batch=64 | 20261205T015940Z-346973 | 2000 | 5000 | 36.9 / 92.2 / 114.7 | 0 | 89 | 1440/19014/753 (probe age 4.7 s) | 6.1 | 60000 / 60000 | 13.9/13.5/8.9/2.3 | 202 (210, n=3) / 104 (106, n=3) |
+| agg_max_batch=256 | 20261205T020105Z-67d458 | 2000 | 5000 | 12.7 / 82.9 / 133.1 | 0 | 21 | 320/1224/1473 (probe age 2.5 s) | 1.0 | 60000 / 60000 | 12.4/13.9/12.0/2.8 | 204 (208, n=3) / 103 (106, n=3) |
+| agg_max_batch=500 | 20261205T020212Z-01af87 | 2000 | 5000 | 49.2 / 141.3 / 172.0 | 0 | 27 | 490/1248/774 (probe age 2.5 s) | 1.0 | 60000 / 60000 | 13.9/13.9/11.1/2.2 | 205 (207, n=3) / 105 (105, n=3) |
 
 This study shows the clearest effect.
 
@@ -130,10 +134,10 @@ events: nothing was lost, it was late.
 
 | point | run | offered/s | n req | p50 / p95 / p99 ms | shed | late starts | lag at end proc/agg/sink | drain s | processed / accepted | CPU s ingest/proc/agg/sink | CPU % in load kafka / pg: median (max, n) |
 |---|---|---|---|---|---|---|---|---|---|---|---|
-| proc_lanes=1 | 20261205T020320Z-09513c | 2000 | 5000 | 38.9 / 128.0 / 172.0 | 0 | 32 | 1270/1944/1546 (probe age 2.6 s) | 1.0 | 60000 / 60000 | 14.4/11.7/11.4/2.6 | 203 (212, n=5) / 103 (107, n=5) |
-| proc_lanes=2 | 20261205T020432Z-bfc102 | 2000 | 5000 | 41.0 / 167.9 / 200.7 | 0 | 30 | 831/718/673 (probe age 2.7 s) | 1.0 | 60000 / 60000 | 13.6/12.5/11.3/2.7 | 204 (207, n=4) / 102 (105, n=4) |
-| proc_lanes=4 | 20261205T020540Z-e9c5ff | 2000 | 5000 | 23.6 / 127.0 / 182.3 | 0 | 20 | 1740/1755/494 (probe age 2.5 s) | 1.0 | 60000 / 60000 | 12.7/13.4/10.6/2.5 | 204 (206, n=4) / 102 (103, n=4) |
-| proc_lanes=8 | 20261205T020649Z-e58cbf | 2000 | 5000 | 28.7 / 105.5 / 157.7 | 0 | 27 | 1610/734/631 (probe age 2.6 s) | 1.0 | 60000 / 60000 | 12.8/12.9/11.9/2.8 | 201 (207, n=4) / 101 (105, n=4) |
+| proc_lanes=1 | 20261205T020320Z-09513c | 2000 | 5000 | 38.9 / 128.0 / 172.0 | 0 | 32 | 1270/1944/1546 (probe age 2.6 s) | 1.0 | 60000 / 60000 | 14.4/11.7/11.4/2.6 | 203 (209, n=3) / 103 (104, n=3) |
+| proc_lanes=2 | 20261205T020432Z-bfc102 | 2000 | 5000 | 41.0 / 167.9 / 200.7 | 0 | 30 | 831/718/673 (probe age 2.7 s) | 1.0 | 60000 / 60000 | 13.6/12.5/11.3/2.7 | 202 (206, n=3) / 103 (105, n=3) |
+| proc_lanes=4 | 20261205T020540Z-e9c5ff | 2000 | 5000 | 23.6 / 127.0 / 182.3 | 0 | 20 | 1740/1755/494 (probe age 2.5 s) | 1.0 | 60000 / 60000 | 12.7/13.4/10.6/2.5 | 204 (206, n=3) / 102 (103, n=3) |
+| proc_lanes=8 | 20261205T020649Z-e58cbf | 2000 | 5000 | 28.7 / 105.5 / 157.7 | 0 | 27 | 1610/734/631 (probe age 2.6 s) | 1.0 | 60000 / 60000 | 12.8/12.9/11.9/2.8 | 206 (207, n=3) / 103 (105, n=3) |
 
 No effect beyond noise. At 2000/s the processor is not the bottleneck: 11.7–13.4 CPU-seconds in all
 cases, and lag at load end below 2000 records. More lanes would matter only for a processor-bound workload.
@@ -148,10 +152,10 @@ remains a null result whose setting was not observed in the run.
 
 | point | run | offered/s | n req | p50 / p95 / p99 ms | shed | late starts | lag at end proc/agg/sink | drain s | processed / accepted | CPU s ingest/proc/agg/sink | CPU % in load kafka / pg: median (max, n) |
 |---|---|---|---|---|---|---|---|---|---|---|---|
-| partitions=1 | 20261205T020756Z-effa47 | 2000 | 5000 | 11.8 / 73.7 / 116.7 | 0 | 102 | 720/782/825 (probe age 3.0 s) | 0.1 | 60000 / 60000 | 12.1/11.7/9.8/1.8 | 204 (207, n=4) / 68 (90, n=4) |
-| partitions=2 | 20261205T020913Z-30434e | 2000 | 5000 | 10.5 / 58.4 / 75.8 | 0 | 4 | 1120/1296/0 (probe age 2.7 s) | 0.0 | 60000 / 60000 | 10.7/13.3/12.1/2.5 | 205 (214, n=4) / 98 (104, n=4) |
-| partitions=4 | 20261205T021030Z-ed65e4 | 2000 | 5000 | 20.5 / 85.0 / 165.9 | 0 | 14 | 259/1900/1256 (probe age 2.9 s) | 0.0 | 60000 / 60000 | 11.5/11.9/10.9/2.1 | 206 (215, n=4) / 100 (110, n=4) |
-| partitions=8 | 20261205T021145Z-f27dfe | 2000 | 5000 | 18.2 / 111.6 / 282.6 | 0 | 21 | 2177/962/423 (probe age 3.5 s) | 1.0 | 60000 / 60000 | 10.7/13.3/11.4/2.5 | 202 (212, n=5) / 101 (103, n=5) |
+| partitions=1 | 20261205T020756Z-effa47 | 2000 | 5000 | 11.8 / 73.7 / 116.7 | 0 | 102 | 720/782/825 (probe age 3.0 s) | 0.1 | 60000 / 60000 | 12.1/11.7/9.8/1.8 | 203 (207, n=3) / 71 (90, n=3) |
+| partitions=2 | 20261205T020913Z-30434e | 2000 | 5000 | 10.5 / 58.4 / 75.8 | 0 | 4 | 1120/1296/0 (probe age 2.7 s) | 0.0 | 60000 / 60000 | 10.7/13.3/12.1/2.5 | 207 (214, n=3) / 100 (104, n=3) |
+| partitions=4 | 20261205T021030Z-ed65e4 | 2000 | 5000 | 20.5 / 85.0 / 165.9 | 0 | 14 | 259/1900/1256 (probe age 2.9 s) | 0.0 | 60000 / 60000 | 11.5/11.9/10.9/2.1 | 211 (215, n=3) / 100 (110, n=3) |
+| partitions=8 | 20261205T021145Z-f27dfe | 2000 | 5000 | 18.2 / 111.6 / 282.6 | 0 | 21 | 2177/962/423 (probe age 3.5 s) | 1.0 | 60000 / 60000 | 10.7/13.3/11.4/2.5 | 202 (212, n=3) / 101 (102, n=3) |
 
 - All four points met the throughput and loss criteria.
 - With one partition the processor and aggregator each run one lane, and the run still kept up.
@@ -228,9 +232,9 @@ Same settings as Study A, new build, one run per point:
 
 | point | run | offered/s | n req | p50 / p95 / p99 ms | shed | late starts | lag at end proc/agg/sink | drain s | processed / accepted | CPU s ingest/proc/agg/sink | CPU % in load kafka / pg: median (max, n) |
 |---|---|---|---|---|---|---|---|---|---|---|---|
-| rate=2000 | 20261205T022246Z-00f8af | 2000 | 5000 | 29.7 / 149.5 / 180.2 | 0 | 9 | 1280/1387/1102 (probe age 2.7 s) | 1.0 | 60000 / 60000 | 11.0/11.2/9.0/2.4 | 201 (205, n=5) / 102 (104, n=5) |
-| rate=3000 | 20261205T022359Z-1da582 | 3000 | 7500 | 53.2 / 172.0 / 200.7 | 0 | 69 | 810/2195/1451 (probe age 2.7 s) | 1.0 | 90010 / 90010 | 16.5/13.2/9.6/2.1 | 207 (209, n=5) / 100 (110, n=5) |
-| rate=4000 | 20261205T022516Z-2a8bfa | 4000 | 10000 | 53.8 / 200.7 / 266.2 | 0 | 127 | 555/19946/1087 (probe age 2.5 s) | 1.0 | 119340 / 119340 | 22.0/15.0/9.1/1.6 | 203 (214, n=5) / 102 (105, n=5) |
+| rate=2000 | 20261205T022246Z-00f8af | 2000 | 5000 | 29.7 / 149.5 / 180.2 | 0 | 9 | 1280/1387/1102 (probe age 2.7 s) | 1.0 | 60000 / 60000 | 11.0/11.2/9.0/2.4 | 201 (201, n=3) / 103 (104, n=3) |
+| rate=3000 | 20261205T022359Z-1da582 | 3000 | 7500 | 53.2 / 172.0 / 200.7 | 0 | 69 | 810/2195/1451 (probe age 2.7 s) | 1.0 | 90010 / 90010 | 16.5/13.2/9.6/2.1 | 207 (209, n=3) / 103 (110, n=3) |
+| rate=4000 | 20261205T022516Z-2a8bfa | 4000 | 10000 | 53.8 / 200.7 / 266.2 | 0 | 127 | 555/19946/1087 (probe age 2.5 s) | 1.0 | 119340 / 119340 | 22.0/15.0/9.1/1.6 | 203 (214, n=3) / 102 (104, n=3) |
 
 | Rate | CPU s ingest / processor / aggregator, before → after |
 |------|----------------------------------------------------------|

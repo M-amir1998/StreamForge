@@ -123,7 +123,7 @@ All notable changes are recorded here. The project has not made a release yet.
 - System-run harness `scripts/bench/system.sh` (isolated compose project, services as separate processes,
   sampler, scrapes, drain and accounting per run) and `scripts/bench/study.sh` for the pre-registered studies.
 - `streamforge report`: one table row per run directory (latency, lag at load end with the lag probe's age, drain,
-  goodput, CPU seconds per service, median in-load container CPU).
+  goodput, CPU seconds per service, median container CPU over the measured window).
 - Processor, aggregator and sink log their consumer lanes and `max_batch` when ready; the harness keeps those
   lines with each run (`setup/service-ready.jsonl`).
 
