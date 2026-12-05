@@ -91,6 +91,11 @@ type Consumer struct {
 	LowWatermark   int      `json:"low_watermark" env:"SF_CONSUMER_LOW_WATERMARK"`
 	CommitInterval Duration `json:"commit_interval" env:"SF_CONSUMER_COMMIT_INTERVAL"`
 	DrainTimeout   Duration `json:"drain_timeout" env:"SF_CONSUMER_DRAIN_TIMEOUT"`
+	// Failpoint arms a controlled crash for failure studies (package
+	// failpoint): "after_handle:N" exits after the Nth successful handler
+	// attempt, before its offsets are marked complete. Empty in every shipped
+	// configuration.
+	Failpoint string `json:"failpoint" env:"SF_FAILPOINT"`
 }
 
 // Validate checks consumer bounds (relationships with the rebalance timeout

@@ -15,6 +15,7 @@ import (
 	"github.com/M-amir1998/StreamForge/internal/config"
 	"github.com/M-amir1998/StreamForge/internal/consumer"
 	"github.com/M-amir1998/StreamForge/internal/event"
+	"github.com/M-amir1998/StreamForge/internal/failpoint"
 	"github.com/M-amir1998/StreamForge/internal/ingress"
 	"github.com/M-amir1998/StreamForge/internal/lifecycle"
 	"github.com/M-amir1998/StreamForge/internal/pipeline"
@@ -41,6 +42,10 @@ func RuntimeConfig(c config.Consumer, log *slog.Logger) consumer.Config {
 // producer close → admin listener closes last.
 func RunProcessor(ctx context.Context, cfg config.Processor, log *slog.Logger) error {
 	if err := cfg.Validate(); err != nil {
+		return err
+	}
+	fp, err := failpoint.Parse(cfg.Consumer.Failpoint, log)
+	if err != nil {
 		return err
 	}
 	health := lifecycle.NewHealth()
@@ -72,6 +77,10 @@ func RunProcessor(ctx context.Context, cfg config.Processor, log *slog.Logger) e
 	rcfg.Observer = m.ConsumerObserver(cfg.Consumer.Group)
 	if t := m.Tracer(); t != nil {
 		rcfg.Around = telemetry.ConsumerAround(t, "processor")
+	}
+	if fp != nil {
+		log.Warn("failpoint armed: this process will exit on purpose", "failpoint", fp.String())
+		rcfg.Around = fp.Wrap(rcfg.Around)
 	}
 	proc := processor.New(pipe, tr.Producer, nil)
 	rt := consumer.New(rcfg, proc, func(l broker.GroupListener) (broker.GroupConsumer, error) {
@@ -111,7 +120,7 @@ func RunProcessor(ctx context.Context, cfg config.Processor, log *slog.Logger) e
 	m.runProbes(gctx, lag)
 	g.Go(func() error {
 		health.SetReady(true)
-		log.Info("processor ready", "group", cfg.Consumer.Group, "transform_version", pipe.TransformVersion(), "lanes", rcfg.Lanes)
+		log.Info("processor ready", "group", cfg.Consumer.Group, "transform_version", pipe.TransformVersion(), "lanes", rcfg.Lanes, "max_batch", rcfg.MaxBatch)
 		err := rt.Run(gctx)
 		health.SetReady(false)
 		log.Info("processor stopped",

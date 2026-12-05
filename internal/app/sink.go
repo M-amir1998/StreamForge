@@ -19,6 +19,7 @@ import (
 	"github.com/M-amir1998/StreamForge/internal/broker"
 	"github.com/M-amir1998/StreamForge/internal/config"
 	"github.com/M-amir1998/StreamForge/internal/consumer"
+	"github.com/M-amir1998/StreamForge/internal/failpoint"
 	"github.com/M-amir1998/StreamForge/internal/ingress"
 	"github.com/M-amir1998/StreamForge/internal/lifecycle"
 	"github.com/M-amir1998/StreamForge/internal/sink"
@@ -36,6 +37,10 @@ import (
 // database pool close → admin listener closes last.
 func RunSink(ctx context.Context, cfg config.Sink, log *slog.Logger) error {
 	if err := cfg.Validate(); err != nil {
+		return err
+	}
+	fp, err := failpoint.Parse(cfg.Consumer.Failpoint, log)
+	if err != nil {
 		return err
 	}
 	health := lifecycle.NewHealth()
@@ -81,6 +86,10 @@ func RunSink(ctx context.Context, cfg config.Sink, log *slog.Logger) error {
 	rcfg.Observer = m.ConsumerObserver(cfg.Consumer.Group)
 	if t := m.Tracer(); t != nil {
 		rcfg.Around = telemetry.ConsumerAround(t, "sink")
+	}
+	if fp != nil {
+		log.Warn("failpoint armed: this process will exit on purpose", "failpoint", fp.String())
+		rcfg.Around = fp.Wrap(rcfg.Around)
 	}
 	sk := sink.New(proj, tr.Producer, nil)
 	rt := consumer.New(rcfg, sk, func(l broker.GroupListener) (broker.GroupConsumer, error) {
@@ -128,7 +137,7 @@ func RunSink(ctx context.Context, cfg config.Sink, log *slog.Logger) error {
 	m.runProbes(gctx, lag)
 	g.Go(func() error {
 		health.SetReady(true)
-		log.Info("sink ready", "group", cfg.Consumer.Group, "topic", topics.Aggregate)
+		log.Info("sink ready", "group", cfg.Consumer.Group, "topic", topics.Aggregate, "lanes", rcfg.Lanes, "max_batch", rcfg.MaxBatch)
 		err := rt.Run(gctx)
 		health.SetReady(false)
 		log.Info("sink stopped", "records", sk.Stats.Records.Load(), "inserted", sk.Stats.Inserted.Load(),

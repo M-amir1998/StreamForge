@@ -19,6 +19,7 @@ import (
 	"github.com/M-amir1998/StreamForge/internal/broker"
 	"github.com/M-amir1998/StreamForge/internal/config"
 	"github.com/M-amir1998/StreamForge/internal/consumer"
+	"github.com/M-amir1998/StreamForge/internal/failpoint"
 	"github.com/M-amir1998/StreamForge/internal/ingress"
 	"github.com/M-amir1998/StreamForge/internal/lifecycle"
 	"github.com/M-amir1998/StreamForge/internal/outbox"
@@ -37,6 +38,10 @@ import (
 // producer and database pool close → admin listener closes last.
 func RunAggregator(ctx context.Context, cfg config.Aggregator, log *slog.Logger) error {
 	if err := cfg.Validate(); err != nil {
+		return err
+	}
+	fp, err := failpoint.Parse(cfg.Consumer.Failpoint, log)
+	if err != nil {
 		return err
 	}
 	health := lifecycle.NewHealth()
@@ -79,6 +84,10 @@ func RunAggregator(ctx context.Context, cfg config.Aggregator, log *slog.Logger)
 	rcfg.Observer = m.ConsumerObserver(cfg.Consumer.Group)
 	if t := m.Tracer(); t != nil {
 		rcfg.Around = telemetry.ConsumerAround(t, "aggregator")
+	}
+	if fp != nil {
+		log.Warn("failpoint armed: this process will exit on purpose", "failpoint", fp.String())
+		rcfg.Around = fp.Wrap(rcfg.Around)
 	}
 	host, _ := os.Hostname()
 	agg, err := aggregator.New(aggregator.Config{StateStage: cfg.StateStage, Topic: topics.Normalized, Window: cfg.Window(),
@@ -166,7 +175,8 @@ func RunAggregator(ctx context.Context, cfg config.Aggregator, log *slog.Logger)
 	g.Go(func() error {
 		health.SetReady(true)
 		log.Info("aggregator ready", "group", cfg.Consumer.Group, "state_stage", cfg.StateStage, "window_size", cfg.WindowSize.String(),
-			"window_slide", cfg.WindowSlide.String(), "out_of_order", cfg.OutOfOrder.String(), "allowed_lateness", cfg.AllowedLateness.String())
+			"window_slide", cfg.WindowSlide.String(), "out_of_order", cfg.OutOfOrder.String(), "allowed_lateness", cfg.AllowedLateness.String(),
+			"lanes", rcfg.Lanes, "max_batch", rcfg.MaxBatch)
 		err := rt.Run(gctx)
 		health.SetReady(false)
 		log.Info("aggregator stopped", "applied", agg.Stats.Applied.Load(), "duplicates", agg.Stats.Duplicates.Load(),
