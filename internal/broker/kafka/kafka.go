@@ -67,6 +67,8 @@ func (c Config) common() []kgo.Opt {
 type Producer struct {
 	cl       *kgo.Client
 	capacity int64
+	// produce is cl.Produce; tests replace it to hold callbacks back.
+	produce func(context.Context, *kgo.Record, func(*kgo.Record, error))
 }
 
 // NewProducer connects a producer. It does not create topics: auto topic
@@ -92,7 +94,7 @@ func NewProducer(cfg Config) (*Producer, error) {
 	if err != nil {
 		return nil, fmt.Errorf("kafka: producer: %w", err)
 	}
-	return &Producer{cl: cl, capacity: int64(cfg.MaxBufferedRecords)}, nil
+	return &Producer{cl: cl, capacity: int64(cfg.MaxBufferedRecords), produce: cl.Produce}, nil
 }
 
 // Buffered implements broker.BufferReporter.
@@ -109,24 +111,59 @@ func (p *Producer) Ping(ctx context.Context) error { return p.cl.Ping(ctx) }
 func (p *Producer) Close() { p.cl.Close() }
 
 // Produce publishes records and returns positional results once each record
-// is acknowledged or failed.
+// is acknowledged or failed, or when ctx ends, whichever comes first.
+//
+// franz-go fails a buffered record when its context ends, but not a record
+// already sent in a produce request: with the idempotent producer it waits for
+// that request's answer. If the broker disappears mid-request (failure study F:
+// Kafka stopped under load), the callback can take far longer than the
+// caller's deadline. Produce therefore stops waiting when ctx ends and reports
+// every unfinished record as ambiguous: it may still be written later. Late
+// callbacks only release their slot; they never touch the returned results or
+// the caller's records.
 func (p *Producer) Produce(ctx context.Context, recs ...*broker.Record) []broker.ProduceResult {
 	res := make([]broker.ProduceResult, len(recs))
-	var wg sync.WaitGroup
-	wg.Add(len(recs))
+	var (
+		mu       sync.Mutex
+		finished = make([]bool, len(recs))
+		returned bool
+		left     = len(recs)
+		all      = make(chan struct{})
+	)
+	if left == 0 {
+		return res
+	}
 	for i, r := range recs {
-		kr := toKgo(r)
-		p.cl.Produce(ctx, kr, func(kr *kgo.Record, err error) {
-			defer wg.Done()
-			if err != nil {
-				res[i].Err = classifyProduce(err)
+		p.produce(ctx, toKgo(r), func(kr *kgo.Record, err error) {
+			mu.Lock()
+			defer mu.Unlock()
+			if returned {
 				return
 			}
-			res[i].Partition, res[i].Offset = kr.Partition, kr.Offset
-			r.Partition, r.Offset = kr.Partition, kr.Offset
+			finished[i] = true
+			if err != nil {
+				res[i].Err = classifyProduce(err)
+			} else {
+				res[i].Partition, res[i].Offset = kr.Partition, kr.Offset
+				r.Partition, r.Offset = kr.Partition, kr.Offset
+			}
+			if left--; left == 0 {
+				close(all)
+			}
 		})
 	}
-	wg.Wait()
+	select {
+	case <-all:
+	case <-ctx.Done():
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	returned = true
+	for i := range res {
+		if !finished[i] {
+			res[i].Err = fmt.Errorf("%w: no acknowledgement before the deadline: %w", broker.ErrAmbiguous, context.Cause(ctx))
+		}
+	}
 	return res
 }
 
