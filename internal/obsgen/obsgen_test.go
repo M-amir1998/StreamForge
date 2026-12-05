@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -226,5 +227,23 @@ func TestAlertsAreDocumented(t *testing.T) {
 		if !bytes.Contains(doc, []byte("`"+a.Name+"`")) {
 			t.Errorf("alert %s is not in docs/architecture/slo.md", a.Name)
 		}
+	}
+}
+
+// With SF_PROMQL_CHECK_FILE set, writes every expression (dashboards
+// included, rendered with concrete windows) as a recording rule, so that
+// promtool can parse them all (scripts/test/promtool.sh).
+func TestWritePromQLCheckFile(t *testing.T) {
+	out := os.Getenv("SF_PROMQL_CHECK_FILE")
+	if out == "" {
+		t.Skip("SF_PROMQL_CHECK_FILE not set")
+	}
+	var b strings.Builder
+	b.WriteString("groups:\n  - name: \"promql-check\"\n    rules:\n")
+	for i, e := range Expressions() {
+		b.WriteString("      - record: " + str("promql_check:expr_"+strconv.Itoa(i)) + "\n        expr: " + str(e.Expr) + "\n")
+	}
+	if err := os.WriteFile(out, []byte(b.String()), 0o644); err != nil {
+		t.Fatal(err)
 	}
 }

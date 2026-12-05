@@ -84,6 +84,13 @@ pipeline {
         sh 'scripts/test/integration.sh up; rc=0; SF_RACE_TAGS=integration SF_RACE_NETWORK=streamforge-it_default scripts/test/race.sh ./internal/broker/... ./internal/consumer/ ./internal/app/ ./internal/state/... ./internal/e2e/ || rc=$?; scripts/test/integration.sh down; exit $rc'
       }
     }
+    stage('Prometheus rules') {
+      when { expression { params.RUN_INTEGRATION } }
+      steps {
+        // promtool from the pinned Prometheus image: config, rules (lint), every expression, alert unit tests.
+        sh 'scripts/test/promtool.sh'
+      }
+    }
     stage('Analytics (ClickHouse)') {
       when { expression { params.RUN_ANALYTICS } }
       steps {

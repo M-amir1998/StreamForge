@@ -206,13 +206,30 @@ The services integration test checks that every metric and every label used by a
 is exposed by the five real services. Its mutation checks are a misspelled metric and a label the
 metric does not have; both fail it.
 
-**Not verified:**
+`scripts/test/promtool.sh` runs `promtool` from the pinned Prometheus image (`prom/prometheus:v3.13.5`,
+no network). It checks:
 
-- **PromQL syntax.** There is no `promtool` or Prometheus parser in this repository. Generation
-  checks balanced brackets, placeholders and references only.
-- **Rendering.** Prometheus and Grafana have not been run against these files: the host's free disk
-  is below the project's 30 GiB reserve, so their images were not pulled. Dashboard screenshots are
-  **pending**. The deployment profiles (milestone 16) start them.
+- the scrape configuration;
+- the rules, with `--lint=all`;
+- every dashboard and rule expression, parsed by Prometheus itself as recording rules (125
+  expressions);
+- the alert unit tests in `prometheus/rules/streamforge.rules.test.yml`.
+
+The alert unit tests use synthetic input series:
+
+- **fast burn:** pages, and its availability ratio is 0.5 with half the eligible events failed;
+- **invalid input:** burns no budget, with a ratio of 1;
+- **sink:** stalled pages, slow does not;
+- **lag:** unknown lag alerts on its own;
+- **disk:** below the reserve pages;
+- **target down:** pages after 2 minutes, not before.
+
+Mutation checks on the recording rules both fail the tests: counting `rejected` as eligible, and
+counting it as failed.
+
+**Not verified: rendering.** Grafana has not been run against these files, so dashboard screenshots
+are **pending**. Free disk was below the project's 30 GiB reserve for most of this milestone. The
+deployment profiles (milestone 16) start Prometheus and Grafana.
 
 **Screenshots from actual metrics** (once the images fit the disk budget):
 

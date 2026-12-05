@@ -42,6 +42,7 @@ moved up when adopted (and verified) in their milestone.
 | apache/kafka (KRaft) | 4.4.0 | 705 MB | Apache-2.0 |
 | postgres | 18.7-alpine (`sha256:0115267ab5a509022df9319c77be365cef335adb71556c75f60f5360ee247e71`) | 434 MB | PostgreSQL License |
 | golang (race tests only) | 1.27.4-bookworm | 1.25 GB | BSD-3-Clause + Debian |
+| prom/prometheus (`promtool` checks; 3.13 LTS, supported until 2027-07-31) | v3.13.5 (`sha256:aafa9d694e6a883c02db516d9f6e5b84e14195f49a2a6456a4cca815edda72b9`) | 362 MB | Apache-2.0 |
 
 ## Tools (separate `tools/go.mod`, invoked with `go tool -modfile=tools/go.mod`)
 

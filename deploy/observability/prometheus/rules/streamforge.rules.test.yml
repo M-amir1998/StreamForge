@@ -1,0 +1,150 @@
+# Alert unit tests for streamforge.rules.yml (synthetic input series).
+# Run: scripts/test/promtool.sh   (promtool test rules, pinned Prometheus image)
+rule_files:
+  - streamforge.rules.yml
+
+evaluation_interval: 30s
+
+tests:
+  # Half of the eligible events fail (invalid input is not eligible): the fast
+  # burn pages, labelled by traffic.
+  - interval: 1m
+    input_series:
+      - series: 'streamforge_ingest_events_total{job="streamforge-ingest",instance="i:9181",traffic="synthetic",outcome="accepted"}'
+        values: '0+100x30'
+      - series: 'streamforge_ingest_events_total{job="streamforge-ingest",instance="i:9181",traffic="synthetic",outcome="rejected"}'
+        values: '0+1000x30'
+      - series: 'streamforge_ingest_events_total{job="streamforge-ingest",instance="i:9181",traffic="synthetic",outcome="unavailable"}'
+        values: '0+100x30'
+    promql_expr_test:
+      - expr: streamforge:ingest_availability:ratio_rate5m
+        eval_time: 10m
+        exp_samples:
+          - labels: 'streamforge:ingest_availability:ratio_rate5m{traffic="synthetic"}'
+            value: 0.5
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: StreamForgeIngestAvailabilityFastBurn
+        exp_alerts:
+          - exp_labels:
+              severity: page
+              traffic: synthetic
+            exp_annotations:
+              summary: "ingest is burning its error budget fast (synthetic traffic)"
+              description: "Failed (unavailable or ambiguous) events exceed 14.4x the 99% example objective's budget over 1h and 5m."
+              runbook_url: "https://github.com/M-amir1998/StreamForge/blob/main/docs/runbooks/broker-down.md"
+
+  # Invalid input is excluded: many rejected events and no failure burn nothing.
+  - interval: 1m
+    input_series:
+      - series: 'streamforge_ingest_events_total{job="streamforge-ingest",instance="i:9181",traffic="synthetic",outcome="accepted"}'
+        values: '0+100x30'
+      - series: 'streamforge_ingest_events_total{job="streamforge-ingest",instance="i:9181",traffic="synthetic",outcome="rejected"}'
+        values: '0+1000x30'
+      - series: 'streamforge_ingest_events_total{job="streamforge-ingest",instance="i:9181",traffic="synthetic",outcome="unavailable"}'
+        values: '0x30'
+    promql_expr_test:
+      - expr: streamforge:ingest_availability:ratio_rate5m
+        eval_time: 10m
+        exp_samples:
+          - labels: 'streamforge:ingest_availability:ratio_rate5m{traffic="synthetic"}'
+            value: 1
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: StreamForgeIngestAvailabilityFastBurn
+        exp_alerts: []
+
+  # Sink with lag and no handled record for 10 minutes: stalled.
+  - interval: 1m
+    input_series:
+      - series: 'streamforge_consumer_lag_records{job="streamforge-sink",instance="s:9184",group="sf-sink",topic="sf.aggregates.v1"}'
+        values: '50x40'
+      - series: 'streamforge_consumer_events_total{job="streamforge-sink",instance="s:9184",group="sf-sink",event="handled"}'
+        values: '7x40'
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: StreamForgeSinkStalled
+        exp_alerts:
+          - exp_labels:
+              severity: page
+              job: streamforge-sink
+              group: sf-sink
+            exp_annotations:
+              summary: "the sink has lag but handles nothing"
+              description: "Aggregate revisions are waiting and the sink handled no record in 10 minutes."
+              runbook_url: "https://github.com/M-amir1998/StreamForge/blob/main/docs/runbooks/slow-sink.md"
+
+  # Sink with lag that keeps handling: slow, not stalled.
+  - interval: 1m
+    input_series:
+      - series: 'streamforge_consumer_lag_records{job="streamforge-sink",instance="s:9184",group="sf-sink",topic="sf.aggregates.v1"}'
+        values: '50x40'
+      - series: 'streamforge_consumer_events_total{job="streamforge-sink",instance="s:9184",group="sf-sink",event="handled"}'
+        values: '0+10x40'
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: StreamForgeSinkStalled
+        exp_alerts: []
+
+  # Unknown lag alerts on its own (the lag value itself is absent).
+  - interval: 1m
+    input_series:
+      - series: 'streamforge_consumer_lag_known{job="streamforge-processor",instance="p:9182",group="sf-processor",topic="sf.raw.v1"}'
+        values: '0x20'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: StreamForgeConsumerLagUnknown
+        exp_alerts:
+          - exp_labels:
+              severity: ticket
+              job: streamforge-processor
+              group: sf-processor
+              topic: sf.raw.v1
+            exp_annotations:
+              summary: "lag of sf-processor is unknown"
+              description: "Some partition's committed or end offset cannot be read."
+              runbook_url: "https://github.com/M-amir1998/StreamForge/blob/main/docs/runbooks/broker-down.md"
+      - eval_time: 12m
+        alertname: StreamForgeConsumerLagHigh
+        exp_alerts: []
+
+  # Free disk below the reserve.
+  - interval: 1m
+    input_series:
+      - series: 'streamforge_disk_free_bytes{job="streamforge-aggregator",instance="a:9183"}'
+        values: '10x10'
+      - series: 'streamforge_disk_reserve_bytes{job="streamforge-aggregator",instance="a:9183"}'
+        values: '100x10'
+    alert_rule_test:
+      - eval_time: 7m
+        alertname: StreamForgeDiskReserve
+        exp_alerts:
+          - exp_labels:
+              severity: page
+              job: streamforge-aggregator
+              instance: a:9183
+            exp_annotations:
+              summary: "free disk of streamforge-aggregator is below its reserve"
+              description: "Free bytes on disk_path's filesystem are below disk_reserve_bytes."
+              runbook_url: "https://github.com/M-amir1998/StreamForge/blob/main/docs/runbooks/disk-reserve.md"
+
+  # A target that cannot be scraped pages after 2 minutes, not before.
+  - interval: 1m
+    input_series:
+      - series: 'up{job="streamforge-query",instance="q:9185"}'
+        values: '0x5'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: StreamForgeTargetDown
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: StreamForgeTargetDown
+        exp_alerts:
+          - exp_labels:
+              severity: page
+              job: streamforge-query
+              instance: q:9185
+            exp_annotations:
+              summary: "streamforge-query on q:9185 is not scraped"
+              description: "Prometheus cannot reach the service's /metrics."
+              runbook_url: "https://github.com/M-amir1998/StreamForge/blob/main/docs/runbooks/service-down.md"
