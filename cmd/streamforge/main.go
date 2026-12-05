@@ -38,6 +38,7 @@ func commands() map[string]command {
 		"serve":      {"serve ingest|processor|aggregator|sink|query [-config file] (run a service)", runServe},
 		"auth":       {"auth gen-token -tenant t -scopes ingest,query,admin", runAuth},
 		"send":       {"send synthetic events with the sample client (SF_TOKEN)", runSend},
+		"report":     {"report [-json] results/<run-id>... (summarize load runs as a table)", runReport},
 		"load":       {"load [-mode open|closed -rate r -duration d ...] (workload run; writes results/<run-id>/)", runLoad},
 		"state":      {"state watermarks | end-of-input [-stage s] [-yes] | outbox (aggregation state and outbox backlog)", runState},
 		"analytics":  {"analytics reconcile [-strict] | latest -tenant t | counts (analytics projection)", runAnalytics},
