@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
-	"net/http"
 	"time"
 
 	"github.com/M-amir1998/StreamForge/internal/broker"
@@ -71,11 +70,6 @@ func OpenTransport(ctx context.Context, cfg config.Broker, log *slog.Logger) (*T
 		return nil, fmt.Errorf("app: unsupported broker kind %q", cfg.Kind)
 	}
 }
-
-// MetricsHandler returns the Prometheus handler (wired in the observability milestone).
-func MetricsHandler() http.Handler { return metricsHandler }
-
-var metricsHandler http.Handler
 
 func kafkaConfig(cfg config.Broker, log *slog.Logger) kafka.Config {
 	return kafka.Config{

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"sync/atomic"
 
 	"golang.org/x/sync/errgroup"
 
@@ -68,7 +69,12 @@ func RunQuery(ctx context.Context, cfg config.Query, log *slog.Logger) error {
 	health := lifecycle.NewHealth()
 	health.AddCheck("state", sdb.Ping)
 	health.AddCheck("projection", pdb.Ping)
-	mux := lifecycle.AdminMux(health, MetricsHandler(), cfg.EnablePprof)
+	m := serviceMetrics("query", health, nil)
+	st := &svc.Stats
+	m.Counters("query_requests_total", "Query API requests by result: ok, client_error, unauthorized, overloaded, timeout, backend_error, too_large.",
+		"result", map[string]*atomic.Int64{"ok": &st.OK, "client_error": &st.ClientErrors, "unauthorized": &st.Unauthorized, "overloaded": &st.Overloaded,
+			"timeout": &st.Timeouts, "backend_error": &st.BackendErrors, "too_large": &st.TooLarge})
+	mux := lifecycle.AdminMux(health, m.Handler(), cfg.EnablePprof)
 	mux.HandleFunc("GET /status", func(w http.ResponseWriter, _ *http.Request) {
 		st := &svc.Stats
 		w.Header().Set("Content-Type", "application/json")
@@ -78,7 +84,7 @@ func RunQuery(ctx context.Context, cfg config.Query, log *slog.Logger) error {
 		}})
 	})
 	admin := ingress.NewServer(cfg.AdminAddr, mux)
-	api := ingress.NewServer(cfg.HTTPAddr, svc.Handler())
+	api := ingress.NewServer(cfg.HTTPAddr, m.NewHTTP().Wrap("query", svc.Handler()))
 	g, gctx := errgroup.WithContext(ctx)
 	for name, srv := range map[string]*http.Server{"admin": admin, "query": api} {
 		g.Go(func() error {

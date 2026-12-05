@@ -69,6 +69,10 @@ func TestIngestProcessorAggregatorKafkaPostgres(t *testing.T) {
 	qcfg.State.DSN, qcfg.State.Password = db.DSN, db.Password
 	qcfg.Postgres.DSN, qcfg.Postgres.Password = db.DSN, db.Password
 
+	for _, c := range []*config.Common{&pcfg.Common, &acfg.Common, &scfg.Common} {
+		c.ProbeInterval = config.Duration{Duration: 200 * time.Millisecond}
+	}
+
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 5)
 	go func() { done <- RunIngest(ctx, icfg, slog.New(slog.DiscardHandler)) }()
@@ -254,6 +258,7 @@ func TestIngestProcessorAggregatorKafkaPostgres(t *testing.T) {
 		t.Fatalf("accounting %+v %v", acc, err)
 	}
 	t.Logf("accounting: %s", acc.Statement)
+	checkServiceMetrics(t, tenant, attempts, icfg.AdminAddr, pcfg, acfg, scfg, qcfg.AdminAddr)
 	t.Logf("serve aggregator: 60 submissions (30 unique), applied %d, duplicates %d, windows equal the oracle; relay published all %d window revisions; serve sink projected them: %d windows reconcile with the state; serve query returned them from both backends",
 		st.Stats["applied"], st.Stats["duplicates"], st.Outbox.Published, rep.Matching)
 }
@@ -274,4 +279,115 @@ func queryGet(t *testing.T, addr, path string, out any) {
 	if err := json.Unmarshal(raw, out); err != nil {
 		t.Fatalf("%s: %v", path, err)
 	}
+}
+
+// checkServiceMetrics scrapes every service's /metrics after the run
+// drained: counters equal the services' own /status numbers (one source),
+// background probes report drained lag and outbox, the query and ingest
+// APIs are counted by route pattern, and no label leaks a tenant or token.
+func checkServiceMetrics(t *testing.T, tenant string, attempts []accounting.Attempt, ingestAdmin string, pcfg config.Processor,
+	acfg config.Aggregator, scfg config.Sink, queryAdmin string) {
+	t.Helper()
+	status := func(addr string) map[string]int64 {
+		var st struct {
+			Stats map[string]int64 `json:"stats"`
+		}
+		resp, err := http.Get("http://" + addr + "/status")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		if err := json.NewDecoder(resp.Body).Decode(&st); err != nil {
+			t.Fatal(err)
+		}
+		return st.Stats
+	}
+	forbidden := []string{tenant, "tok"}
+	accepted := 0
+	for _, a := range attempts {
+		if a.Outcome == accounting.Accepted {
+			accepted++
+		}
+	}
+	// ingest
+	s, names, values := scrape(t, ingestAdmin)
+	checkLabels(t, "ingest", names, values, forbidden...)
+	if s["streamforge_ingest_events_total{outcome=accepted}"] != float64(accepted) || accepted != 60 ||
+		s["streamforge_http_requests_total{code=202,route=POST /v1/events/batch,server=ingest}"] != 2 ||
+		s["streamforge_broker_produce_records_total{outcome=ok,topic="+topics.Raw+"}"] != 60 || s["streamforge_ready"] != 1 ||
+		s["streamforge_build_info{service=ingest,version=dev}"] != 1 {
+		t.Fatalf("ingest metrics: accepted %d, %v", accepted, pick(s, "ingest_", "http_requests", "produce_records", "ready", "build_info"))
+	}
+	// processor: the lag probe sees the group drained.
+	lagKey := func(group, topic string) string {
+		return "streamforge_consumer_lag_records{group=" + group + ",topic=" + topic + "}"
+	}
+	waitMetric(t, pcfg.AdminAddr, lagKey(pcfg.Consumer.Group, topics.Raw), func(v float64, ok bool) bool { return ok && v == 0 })
+	st := status(pcfg.AdminAddr)
+	s, names, values = scrape(t, pcfg.AdminAddr)
+	checkLabels(t, "processor", names, values, forbidden...)
+	g := pcfg.Consumer.Group
+	if s["streamforge_processor_records_total{outcome=accepted}"] != float64(st["accepted"]) || st["accepted"] < 60 ||
+		s["streamforge_consumer_events_total{event=handled,group="+g+"}"] != float64(st["handled"]) ||
+		s["streamforge_consumer_events_total{event=commit,group="+g+"}"] != float64(st["commits"]) ||
+		s["streamforge_consumer_lag_known{group="+g+",topic="+topics.Raw+"}"] != 1 ||
+		s["streamforge_consumer_handle_duration_seconds{group="+g+",outcome=ok}_count"] < 1 ||
+		s["streamforge_consumer_queued_records{group="+g+"}"] != 0 || s["streamforge_probe_up{probe=lag_"+g+"}"] != 1 {
+		t.Fatalf("processor metrics vs status %v: %v", st, pick(s, "processor_", "consumer_", "probe_"))
+	}
+	// aggregator: outbox drained, event-time state observed.
+	waitMetric(t, acfg.AdminAddr, "streamforge_outbox_pending_rows", func(v float64, ok bool) bool { return ok && v == 0 })
+	waitMetric(t, acfg.AdminAddr, lagKey(acfg.Consumer.Group, topics.Normalized), func(v float64, ok bool) bool { return ok && v == 0 })
+	st = status(acfg.AdminAddr)
+	s, names, values = scrape(t, acfg.AdminAddr)
+	checkLabels(t, "aggregator", names, values, forbidden...)
+	if s["streamforge_aggregator_events_total{outcome=applied}"] != float64(st["applied"]) ||
+		s["streamforge_aggregator_events_total{outcome=duplicate}"] != float64(st["duplicates"]) ||
+		s["streamforge_outbox_rows_written_total"] != float64(st["outbox_emitted"]) ||
+		s["streamforge_outbox_relay_rows_total{event=published}"] != float64(st["outbox_emitted"]) ||
+		s["streamforge_probe_up{probe=outbox}"] != 1 || s["streamforge_probe_up{probe=watermarks}"] != 1 ||
+		s["streamforge_eventtime_streams{stage="+acfg.StateStage+",state=all}"] < 1 {
+		t.Fatalf("aggregator metrics vs status %v: %v", st, pick(s, "aggregator_", "outbox_", "probe_", "eventtime", "window_state"))
+	}
+	// sink
+	waitMetric(t, scfg.AdminAddr, lagKey(scfg.Consumer.Group, topics.Aggregate), func(v float64, ok bool) bool { return ok && v == 0 })
+	st = status(scfg.AdminAddr)
+	s, names, values = scrape(t, scfg.AdminAddr)
+	checkLabels(t, "sink", names, values, forbidden...)
+	if s["streamforge_sink_revisions_total{outcome=inserted}"] != float64(st["inserted"]) || st["inserted"] < 1 ||
+		s["streamforge_sink_records_received_total"] != float64(st["records"]) ||
+		s["streamforge_consumer_batch_records{group="+scfg.Consumer.Group+"}_count"] < 1 {
+		t.Fatalf("sink metrics vs status %v: %v", st, pick(s, "sink_", "consumer_batch"))
+	}
+	// query: 2 backends x (timeseries + windows), all 200.
+	s, names, values = scrape(t, queryAdmin)
+	checkLabels(t, "query", names, values, forbidden...)
+	families := map[string]bool{}
+	for _, addr := range []string{ingestAdmin, pcfg.AdminAddr, acfg.AdminAddr, scfg.AdminAddr, queryAdmin} {
+		all, _, _ := scrape(t, addr)
+		for k := range all {
+			name, _, _ := strings.Cut(k, "{")
+			families[strings.TrimSuffix(name, "_count")] = true
+		}
+	}
+	checkMetricsDocumented(t, families)
+	if s["streamforge_http_requests_total{code=200,route=GET /v1/analytics/timeseries,server=query}"] != 2 ||
+		s["streamforge_http_requests_total{code=200,route=GET /v1/analytics/windows,server=query}"] != 2 ||
+		s["streamforge_query_requests_total{result=ok}"] != 4 {
+		t.Fatalf("query metrics: %v", pick(s, "http_requests", "query_"))
+	}
+}
+
+// pick returns the samples whose names contain any of the parts (for
+// failure messages).
+func pick(s map[string]float64, parts ...string) map[string]float64 {
+	out := map[string]float64{}
+	for k, v := range s {
+		for _, p := range parts {
+			if strings.Contains(k, p) {
+				out[k] = v
+			}
+		}
+	}
+	return out
 }

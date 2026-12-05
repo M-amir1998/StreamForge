@@ -109,6 +109,19 @@ type Config struct {
 	// turned into DLQ effects by the handler, not by giving up here.
 	Retry  retry.Policy
 	Logger *slog.Logger
+	// Observer, if set, receives handler and commit timings (telemetry).
+	Observer Observer
+}
+
+// Observer receives the timing of every handler attempt and commit. Calls
+// are synchronous on the runtime's goroutines: implementations must be cheap
+// and must not block.
+type Observer interface {
+	// Handled reports one handler attempt: the batch size, the records it
+	// completed, its duration and its error (nil on success).
+	Handled(batch, handled int, d time.Duration, err error)
+	// Committed reports one commit call over partitions.
+	Committed(partitions int, d time.Duration, err error)
 }
 
 func (c Config) withDefaults() Config {
@@ -275,18 +288,19 @@ func WithAttempt(ctx context.Context, n int, firstFailure time.Time) context.Con
 
 // PartitionStatus is a point-in-time view of one partition session.
 type PartitionStatus struct {
-	Topic         string     `json:"topic"`
-	Partition     int32      `json:"partition"`
-	Session       uint64     `json:"session"`
-	Pending       int        `json:"pending"`
-	OldestPending string     `json:"oldest_pending_age,omitempty"`
-	Paused        bool       `json:"paused"`
-	Committed     int64      `json:"committed"`
-	Committable   int64      `json:"committable"`
-	Fenced        bool       `json:"fenced,omitempty"`
-	FailingSince  *time.Time `json:"failing_since,omitempty"`
-	Attempts      int        `json:"attempts,omitempty"`
-	LastError     string     `json:"last_error,omitempty"`
+	Topic         string        `json:"topic"`
+	Partition     int32         `json:"partition"`
+	Session       uint64        `json:"session"`
+	Pending       int           `json:"pending"`
+	OldestPending string        `json:"oldest_pending_age,omitempty"`
+	OldestAge     time.Duration `json:"-"` // OldestPending as a duration (0 if none)
+	Paused        bool          `json:"paused"`
+	Committed     int64         `json:"committed"`
+	Committable   int64         `json:"committable"`
+	Fenced        bool          `json:"fenced,omitempty"`
+	FailingSince  *time.Time    `json:"failing_since,omitempty"`
+	Attempts      int           `json:"attempts,omitempty"`
+	LastError     string        `json:"last_error,omitempty"`
 }
 
 // Status reports every live partition session (queue depth, oldest queued
@@ -300,7 +314,8 @@ func (rt *Runtime) Status() []PartitionStatus {
 			Paused: p.paused.Load(), Committed: p.lastCommitted.Load(), Committable: p.trk.committable(),
 			Attempts: p.attempts, LastError: p.lastErr, Fenced: p.fenced}
 		if t, ok := p.trk.oldest(); ok {
-			st.OldestPending = now.Sub(t).Round(time.Millisecond).String()
+			st.OldestAge = now.Sub(t)
+			st.OldestPending = st.OldestAge.Round(time.Millisecond).String()
 		}
 		if !p.failingSince.IsZero() {
 			fs := p.failingSince
@@ -547,8 +562,12 @@ func (rt *Runtime) lane(p *part, i int) {
 		var first time.Time
 		for attempt := 1; len(batch) > 0; attempt++ {
 			actx := context.WithValue(p.ctx, attemptKey{}, attemptInfo{n: attempt, firstFailure: first})
+			hstart := time.Now()
 			handled, err := rt.h.Handle(actx, p.tp, batch)
 			handled = max(0, min(handled, len(batch)))
+			if rt.cfg.Observer != nil {
+				rt.cfg.Observer.Handled(len(batch), handled, time.Since(hstart), err)
+			}
 			if handled > 0 {
 				p.mu.Lock()
 				for _, r := range batch[:handled] {
@@ -795,7 +814,12 @@ func (rt *Runtime) commit(ctx context.Context, ps []*part, final bool) {
 	}
 	cctx, cancel := context.WithTimeout(ctx, rt.cfg.CommitTimeout)
 	defer cancel()
-	if err := box.c.Commit(cctx, offsets); err != nil {
+	cstart := time.Now()
+	err := box.c.Commit(cctx, offsets)
+	if rt.cfg.Observer != nil {
+		rt.cfg.Observer.Committed(len(offsets), time.Since(cstart), err)
+	}
+	if err != nil {
 		rt.Stats.CommitErrors.Add(1)
 		lvl := slog.LevelWarn
 		if !final && (errors.Is(err, broker.ErrStaleGeneration) || errors.Is(err, broker.ErrNotOwner)) {

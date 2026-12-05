@@ -84,6 +84,12 @@ type Stats struct {
 	Accepted, Rejected, Unknown, RateLimited, Overloaded, Backpressured atomic.Int64
 }
 
+// InFlight returns the number of admitted requests not yet answered.
+func (s *Service) InFlight() int { return len(s.sem) }
+
+// InFlightCapacity returns the bound on admitted requests.
+func (s *Service) InFlightCapacity() int { return cap(s.sem) }
+
 // Service is safe for concurrent use.
 type Service struct {
 	cfg      Config

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"sync/atomic"
 
 	"golang.org/x/sync/errgroup"
 
@@ -59,14 +60,23 @@ func RunProcessor(ctx context.Context, cfg config.Processor, log *slog.Logger) e
 	if err := tr.EnsureTopics(ctx, topics.Local(cfg.Broker.Partitions)); err != nil {
 		return err
 	}
+	health := lifecycle.NewHealth()
+	health.AddCheck("broker", tr.Ping)
+	m := serviceMetrics("processor", health, tr)
+	rcfg.Observer = m.ConsumerObserver(cfg.Consumer.Group)
 	proc := processor.New(pipe, tr.Producer, nil)
 	rt := consumer.New(rcfg, proc, func(l broker.GroupListener) (broker.GroupConsumer, error) {
 		return tr.NewConsumer(cfg.Consumer.Group, []string{topics.Raw}, l)
 	})
-
-	health := lifecycle.NewHealth()
-	health.AddCheck("broker", tr.Ping)
-	mux := lifecycle.AdminMux(health, MetricsHandler(), cfg.EnablePprof)
+	m.RegisterConsumer(cfg.Consumer.Group, rt)
+	ps := &proc.Stats
+	m.Counters("processor_records_received_total", "Raw records received.", "", map[string]*atomic.Int64{"": &ps.Received})
+	m.Counters("processor_records_total", "Raw records by outcome: accepted (normalized), filtered, rejected, dead_lettered (terminal error with a decodable envelope), quarantined (no trustworthy envelope).",
+		"outcome", map[string]*atomic.Int64{"accepted": &ps.Accepted, "filtered": &ps.Filtered, "rejected": &ps.Rejected, "dead_lettered": &ps.Terminal, "quarantined": &ps.Quarantined})
+	m.Counters("processor_output_rejected_total", "Effects the broker refused permanently (dead-lettered instead).", "", map[string]*atomic.Int64{"": &ps.OutputRejected})
+	m.Counters("processor_publish_failures_total", "Effect publications not acknowledged (the batch is retried).", "", map[string]*atomic.Int64{"": &ps.PublishFailures})
+	lag := lagProbe(m, tr, cfg.Common, cfg.Consumer.Group, topics.Raw, log)
+	mux := lifecycle.AdminMux(health, m.Handler(), cfg.EnablePprof)
 	// Per-partition queue depth, oldest pending age, pause and failure state.
 	mux.HandleFunc("GET /status", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -89,6 +99,7 @@ func RunProcessor(ctx context.Context, cfg config.Processor, log *slog.Logger) e
 		}
 		return nil
 	})
+	runProbes(gctx, lag)
 	g.Go(func() error {
 		health.SetReady(true)
 		log.Info("processor ready", "group", cfg.Consumer.Group, "transform_version", pipe.TransformVersion(), "lanes", rcfg.Lanes)

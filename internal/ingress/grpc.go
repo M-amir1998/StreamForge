@@ -28,7 +28,8 @@ const GRPCMaxRecvBytes = 4 << 20
 func NewGRPCServer(s *Service, authn auth.Authenticator, opts ...grpc.ServerOption) *grpc.Server {
 	opts = append([]grpc.ServerOption{
 		grpc.MaxRecvMsgSize(GRPCMaxRecvBytes),
-		grpc.UnaryInterceptor(authInterceptor(authn)),
+		// Chained, so a caller's grpc.UnaryInterceptor (metrics) runs outside it.
+		grpc.ChainUnaryInterceptor(authInterceptor(authn)),
 	}, opts...)
 	srv := grpc.NewServer(opts...)
 	sfv1.RegisterIngestServiceServer(srv, &grpcIngest{s: s})

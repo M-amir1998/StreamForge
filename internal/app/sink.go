@@ -63,16 +63,28 @@ func RunSink(ctx context.Context, cfg config.Sink, log *slog.Logger) error {
 	if err := tr.EnsureTopics(ctx, topics.Local(cfg.Broker.Partitions)); err != nil {
 		return err
 	}
+	health := lifecycle.NewHealth()
+	health.AddCheck("broker", tr.Ping)
+	health.AddCheck("postgres", db.Ping)
+	m := serviceMetrics("sink", health, tr)
+	// The sink's insert transaction is its handler: consumer_handle_duration_seconds
+	// is the flush latency and consumer_batch_records the batch size.
+	rcfg.Observer = m.ConsumerObserver(cfg.Consumer.Group)
 	sk := sink.New(proj, tr.Producer, nil)
 	rt := consumer.New(rcfg, sk, func(l broker.GroupListener) (broker.GroupConsumer, error) {
 		return tr.NewConsumer(cfg.Consumer.Group, []string{topics.Aggregate}, l)
 	})
-
+	m.RegisterConsumer(cfg.Consumer.Group, rt)
 	var pruned, pruneErrors atomic.Int64
-	health := lifecycle.NewHealth()
-	health.AddCheck("broker", tr.Ping)
-	health.AddCheck("postgres", db.Ping)
-	mux := lifecycle.AdminMux(health, MetricsHandler(), cfg.EnablePprof)
+	ss := &sk.Stats
+	m.Counters("sink_records_received_total", "Aggregate records received.", "", map[string]*atomic.Int64{"": &ss.Records})
+	m.Counters("sink_revisions_total", "Aggregate records by outcome: inserted, duplicate (already projected), invalid, divergent (same output ID, other content).",
+		"outcome", map[string]*atomic.Int64{"inserted": &ss.Inserted, "duplicate": &ss.Duplicates, "invalid": &ss.Invalid, "divergent": &ss.Divergent})
+	m.Counters("sink_errors_total", "Sink batch failures by kind: store, dlq.", "kind", map[string]*atomic.Int64{"store": &ss.StoreErrors, "dlq": &ss.DLQFailures})
+	m.Counters("projection_pruned_revisions_total", "Superseded projection revisions deleted.", "", map[string]*atomic.Int64{"": &pruned})
+	m.Counters("projection_prune_errors_total", "Failed prune rounds.", "", map[string]*atomic.Int64{"": &pruneErrors})
+	lag := lagProbe(m, tr, cfg.Common, cfg.Consumer.Group, topics.Aggregate, log)
+	mux := lifecycle.AdminMux(health, m.Handler(), cfg.EnablePprof)
 	mux.HandleFunc("GET /status", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
@@ -101,6 +113,7 @@ func RunSink(ctx context.Context, cfg config.Sink, log *slog.Logger) error {
 			return nil
 		})
 	}
+	runProbes(gctx, lag)
 	g.Go(func() error {
 		health.SetReady(true)
 		log.Info("sink ready", "group", cfg.Consumer.Group, "topic", topics.Aggregate)

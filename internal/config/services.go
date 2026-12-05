@@ -18,6 +18,10 @@ type Common struct {
 	AllowPublicBind bool     `json:"allow_public_bind" env:"SF_ALLOW_PUBLIC_BIND"`
 	ShutdownTimeout Duration `json:"shutdown_timeout" env:"SF_SHUTDOWN_TIMEOUT"`
 	EnablePprof     bool     `json:"enable_pprof" env:"SF_ENABLE_PPROF"`
+	// ProbeInterval is how often background telemetry probes (consumer lag,
+	// outbox backlog, watermarks) observe the broker and the database; a
+	// /metrics scrape never does.
+	ProbeInterval Duration `json:"probe_interval" env:"SF_PROBE_INTERVAL"`
 }
 
 // Broker selects and configures the transport.
@@ -296,7 +300,7 @@ type Ingest struct {
 
 // DefaultCommon returns safe defaults (loopback binds).
 func DefaultCommon(adminAddr string) Common {
-	return Common{LogLevel: "info", AdminAddr: adminAddr, ShutdownTimeout: Duration{20 * time.Second}}
+	return Common{LogLevel: "info", AdminAddr: adminAddr, ShutdownTimeout: Duration{20 * time.Second}, ProbeInterval: Duration{15 * time.Second}}
 }
 
 // DefaultBroker returns local defaults.
@@ -326,6 +330,9 @@ func (c *Common) ValidateCommon() error {
 	}
 	if c.ShutdownTimeout.Duration <= 0 || c.ShutdownTimeout.Duration > 10*time.Minute {
 		return errors.New("config: shutdown_timeout must be in (0,10m]")
+	}
+	if c.ProbeInterval.Duration < 100*time.Millisecond || c.ProbeInterval.Duration > 10*time.Minute {
+		return errors.New("config: probe_interval must be in [100ms,10m]")
 	}
 	return CheckListenAddr("admin_addr", c.AdminAddr, c.AllowPublicBind)
 }

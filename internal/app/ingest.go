@@ -10,8 +10,10 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"sync/atomic"
 
 	"golang.org/x/sync/errgroup"
+	"google.golang.org/grpc"
 
 	"github.com/M-amir1998/StreamForge/internal/auth"
 	"github.com/M-amir1998/StreamForge/internal/config"
@@ -44,6 +46,9 @@ func RunIngest(ctx context.Context, cfg config.Ingest, log *slog.Logger) error {
 	if err := tr.EnsureTopics(ctx, topics.Local(cfg.Broker.Partitions)); err != nil {
 		return err
 	}
+	health := lifecycle.NewHealth()
+	health.AddCheck("broker", tr.Ping)
+	m := serviceMetrics("ingest", health, tr)
 	var lim *ratelimit.Limiter
 	if cfg.TenantRate > 0 || cfg.GlobalRate > 0 {
 		if lim, err = ratelimit.New(ratelimit.Config{TenantRate: cfg.TenantRate, TenantBurst: cfg.TenantBurst, GlobalRate: cfg.GlobalRate, GlobalBurst: cfg.GlobalBurst}); err != nil {
@@ -57,9 +62,15 @@ func RunIngest(ctx context.Context, cfg config.Ingest, log *slog.Logger) error {
 	if err != nil {
 		return err
 	}
-	health := lifecycle.NewHealth()
-	health.AddCheck("broker", tr.Ping)
-	admin := ingress.NewServer(cfg.AdminAddr, lifecycle.AdminMux(health, MetricsHandler(), cfg.EnablePprof))
+	is := &svc.Stats
+	m.Counters("ingest_events_total", "Submitted events by outcome: accepted (acknowledged by the broker), rejected (invalid), unknown (publication outcome ambiguous).",
+		"outcome", map[string]*atomic.Int64{"accepted": &is.Accepted, "rejected": &is.Rejected, "unknown": &is.Unknown})
+	m.Counters("ingest_requests_refused_total", "Requests refused before admission by reason: rate_limited, overloaded (in-flight bound), backpressured (producer buffer near capacity).",
+		"reason", map[string]*atomic.Int64{"rate_limited": &is.RateLimited, "overloaded": &is.Overloaded, "backpressured": &is.Backpressured})
+	m.GaugeFunc("ingest_in_flight_requests", "Requests admitted and not yet answered.", nil, func() float64 { return float64(svc.InFlight()) })
+	m.GaugeFunc("ingest_in_flight_capacity", "Bound on admitted requests (max_in_flight).", nil, func() float64 { return float64(svc.InFlightCapacity()) })
+	admin := ingress.NewServer(cfg.AdminAddr, lifecycle.AdminMux(health, m.Handler(), cfg.EnablePprof))
+	apiMetrics := m.NewHTTP()
 
 	g, gctx := errgroup.WithContext(ctx)
 	serve := func(name string, srv *http.Server) {
@@ -76,10 +87,11 @@ func RunIngest(ctx context.Context, cfg config.Ingest, log *slog.Logger) error {
 	}
 	var api *http.Server
 	if cfg.HTTPAddr != "" {
-		api = ingress.NewServer(cfg.HTTPAddr, ingress.HTTPHandler(svc, authn, ingress.HTTPConfig{MaxBatchBytes: cfg.MaxBatchBytes}, log))
+		api = ingress.NewServer(cfg.HTTPAddr, apiMetrics.Wrap("ingest", ingress.HTTPHandler(svc, authn, ingress.HTTPConfig{MaxBatchBytes: cfg.MaxBatchBytes}, log)))
 		serve("http", api)
 	}
-	grpcSrv := ingress.NewGRPCServer(svc, authn)
+	// The metrics interceptor is outermost, so refused authentication counts.
+	grpcSrv := ingress.NewGRPCServer(svc, authn, grpc.UnaryInterceptor(m.GRPC()))
 	if cfg.GRPCAddr != "" {
 		lis, err := net.Listen("tcp", cfg.GRPCAddr)
 		if err != nil {

@@ -88,6 +88,11 @@ All notable changes are recorded here. The project has not made a release yet.
 - Versioned aggregate records (`internal/aggregate`): deterministic `output_id`, strict decoding, and the
   consumer reduction `View` (highest revision wins, identical duplicates, divergence detection).
 - Local quality gate scripts, containerized race tests, fuzz smoke runner, Jenkinsfile.
+- Prometheus metrics on every service's admin listener (`internal/telemetry`): one registry per service;
+  counters read the components' own stats; HTTP and gRPC request metrics by route pattern; produce outcomes
+  and latency; consumer queue depth, oldest queued age, handle and commit latency, batch sizes; background
+  probes (`probe_interval`) for consumer lag (unknown kept distinct from zero), outbox backlog and event-time
+  state, so a scrape never touches Kafka or PostgreSQL. Metric catalog in `docs/architecture/observability.md`.
 
 ### Changed
 - Undecodable records in the aggregator (`invalid_normalized`) and the sink (`invalid_aggregate`) go to the
