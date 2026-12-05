@@ -111,11 +111,19 @@ All notable changes are recorded here. The project has not made a release yet.
 - `scripts/test/promtool.sh`: promtool from the pinned Prometheus image checks the scrape configuration, lints the
   rules, parses every dashboard and rule expression and runs the alert unit tests
   (`deploy/observability/prometheus/rules/streamforge.rules.test.yml`).
+- Workload driver (`internal/loadgen`, `streamforge load`): open-loop scheduled arrivals (steady, ramp, burst) with a
+  bounded number of requests in flight and shedding instead of queueing, closed-loop workers, latency from the
+  scheduled time (coordinated omission visible) plus service time and start lag, a fixed-size log-linear histogram,
+  outcome classes per event, run directories `results/<run-id>/` (manifest, redacted config, non-sensitive system
+  info, metrics JSON/CSV, histogram, accounting input). Methodology in `docs/benchmarks/README.md`.
+- Workload generator: run-scoped event ID prefix, event time from the schedule (`NextAt`), valid filler up to 400
+  bytes (`PadBytes`); hot keys now share one source and so one partition.
 
 ### Changed
 - `streamforge_ingest_events_total{outcome="rejected"}` no longer includes broker refusals: they are
   `outcome="unavailable"` (retryable), so invalid input and service failures are told apart.
 - Service logs write times in UTC.
+- `workload.Spec.PayloadPadding` (unused) is replaced by `PadBytes`.
 - Undecodable records in the aggregator (`invalid_normalized`) and the sink (`invalid_aggregate`) go to the
   restricted quarantine topic instead of the DLQ, like the processor's malformed envelopes: no tenant can be
   trusted for them.
