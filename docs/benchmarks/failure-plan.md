@@ -59,13 +59,17 @@ rule, accounting counts as above, zero loss, and `analytics reconcile -strict` e
 
 Same workload and oracle as G, 60 s.
 
-- **D1, processor failpoint.** The processor starts with `SF_FAILPOINT=after_handle:300`: it exits right after
+- **D1, processor failpoint.** The processor starts with `SF_FAILPOINT=after_handle:2500`: it exits right after
   its 300th successful handler attempt, when that batch's normalized records are acknowledged by Kafka but its
   offsets are not committed. The harness restarts it without the failpoint as soon as it exits.
-- **D2, aggregator failpoint.** The same for the aggregator with `after_handle:150`: the state transaction has
+- **D2, aggregator failpoint.** The same for the aggregator with `after_handle:1500`: the state transaction has
   committed, the offsets have not.
 - **D3, hard kills.** `taskkill /F` of the aggregator 20 s into the load, of the processor at 35 s and of the
   sink at 50 s, each restarted at once.
+
+The counts aim at about 20–30 s into the load. They come from the 10 s gRPC smoke run at 500 events/s
+(`20261205T023803Z-b5092c`: 859 processor and 577 aggregator handler attempts). The first version of this plan
+said 300 and 150, which would have fired during warm-up; it was corrected before any run.
 
 **Pass (D1, D2):**
 
